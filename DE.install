@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Colors for terminal output
+GREEN='\033[0;32m'
+CYAN='\033[0;36m'
+YELLOW='\033[1;33m'
+RED='\033[0;31m'
+NC='\033[0m' # No Color
+
+echo -e "${CYAN}:: Checking for available AUR helper...${NC}"
+
+# 1. Detect AUR Helper
+AUR_HELPER=""
+for helper in paru yay baph pikaur trizen aura; do
+    if command -v "$helper" &>/dev/null; then
+        AUR_HELPER="$helper"
+        break
+    fi
+done
+
+if [[ -z "$AUR_HELPER" ]]; then
+    echo -e "${RED}Error: No supported AUR helper (paru, yay, baph, pikaur, trizen, aura) found.${NC}"
+    echo "Please install yay or paru first."
+    exit 1
+fi
+
+echo -e "${GREEN}:: Found AUR helper: $AUR_HELPER${NC}"
+
+# 2. Install AUR Wallpaper Packages
+PACKAGES=(
+    "wallpaperx-bin"
+    "linux-wallpaperengine-git"
+)
+
+echo -e "${CYAN}:: Installing AUR packages: ${PACKAGES[*]}...${NC}"
+"$AUR_HELPER" -S --needed "${PACKAGES[@]}"
+
+# 3. Interactive Prompt for Environment Presets
+echo ""
+echo -e "${YELLOW}Would you like to install an environment preset?${NC}"
+echo "  1) DMS (DankLinux)"
+echo "  2) RYOKU (ryoku-arch)"
+echo "  3) ml4u / ML4W (ML4W OS Rolling)"
+echo "  4) Yami"
+echo "  5) Skip / None"
+echo ""
+
+read -rp "Select an option [1-5 or type the name]: " user_choice
+
+# Normalize input to lowercase for flexible matching
+choice_clean=$(echo "$user_choice" | tr '[:upper:]' '[:lower:]' | xargs)
+
+case "$choice_clean" in
+    1|dms)
+        echo -e "${GREEN}:: Selected DMS. Running DankLinux installer...${NC}"
+        curl -fsSL https://install.danklinux.com | sh
+        ;;
+    2|ryoku)
+        echo -e "${GREEN}:: Selected RYOKU. Running ryoku-arch installer...${NC}"
+        curl -fsSL https://raw.githubusercontent.com/neur0map/ryoku-arch/main/ryoku-shell-installer/install.sh | bash
+        ;;
+    3|ml4u|ml4w)
+        echo -e "${GREEN}:: Selected ml4u / ML4W. Running ML4W OS Rolling installer...${NC}"
+        bash <(curl -s https://ml4w.com/os/rolling)
+        ;;
+    4|yami)
+        echo -e "${GREEN}:: Selected Yami. Running Yami installer...${NC}"
+        bash <(curl -fsSL https://raw.githubusercontent.com/Trendorin/yami/main/install.sh)
+        ;;
+    5|skip|none|n|"")
+        echo -e "${CYAN}:: Skipping environment installation.${NC}"
+        ;;
+    *)
+        echo -e "${RED}:: Invalid choice '$user_choice'. Skipping step.${NC}"
+        ;;
+esac
+
+echo -e "${GREEN}:: Setup complete!${NC}"
