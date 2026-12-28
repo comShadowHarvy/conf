@@ -1,0 +1,1273 @@
+#!/usr/bin/env python3
+"""
+storm — Terminal Storm Simulator
+--------------------------------
+A real-time, true-color terminal weather simulation featuring:
+  • Layered parallax storm clouds that darken & illuminate on lightning
+  • Dynamic wind & gusts that tilt rain, push clouds, and blow mist
+  • 3-depth parallax rain with splashes & ripples
+  • Shallow-water build-up & wave physics with sub-cell (▁▂▃▄▅▆▇█) rendering
+  • Branching lightning bolts, double-stroke flashes, water reflections & screen shake
+  • Distance-delayed thunder rumbles (+ optional procedural audio via pw-play/paplay/aplay)
+
+Zero external dependencies (Python 3 standard library only).
+"""
+
+from __future__ import annotations
+
+import argparse
+import math
+import os
+import random
+import select
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import termios
+import threading
+import time
+import tty
+from dataclasses import dataclass, field
+from typing import List, Optional, Tuple
+
+RGB = Tuple[int, int, int]
+
+# Fractional vertical blocks for smooth 8-sublevel water rise per row
+WATER_BLOCKS = (" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█")
+RUMBLE_BARS = (" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█")
+
+
+def clamp(v: float, lo: float, hi: float) -> float:
+    return lo if v < lo else (hi if v > hi else v)
+
+
+def lerp(a: float, b: float, t: float) -> float:
+    return a + (b - a) * t
+
+
+def lerp_rgb(c1: RGB, c2: RGB, t: float) -> RGB:
+    t = clamp(t, 0.0, 1.0)
+    return (
+        int(c1[0] + (c2[0] - c1[0]) * t),
+        int(c1[1] + (c2[1] - c1[1]) * t),
+        int(c1[2] + (c2[2] - c1[2]) * t),
+    )
+
+
+def add_rgb(c1: RGB, c2: RGB, scale: float = 1.0) -> RGB:
+    return (
+        int(clamp(c1[0] + c2[0] * scale, 0, 255)),
+        int(clamp(c1[1] + c2[1] * scale, 0, 255)),
+        int(clamp(c1[2] + c2[2] * scale, 0, 255)),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Optional Procedural Thunder Audio (Zero-dependency PCM -> pw-play/paplay/aplay)
+# ---------------------------------------------------------------------------
+
+class ThunderAudio:
+    """Synthesizes low-pass filtered rolling thunder cracks on demand."""
+
+    def __init__(self, enabled: bool = False) -> None:
+        self.enabled = enabled
+        self.player: Optional[List[str]] = self._detect_player()
+        self._lock = threading.Lock()
+        self._active = 0
+
+    @staticmethod
+    def _detect_player() -> Optional[List[str]]:
+        if shutil.which("pw-play"):
+            return ["pw-play", "--raw", "--rate=22050", "--channels=1", "--format=s16", "-"]
+        if shutil.which("paplay"):
+            return ["paplay", "--raw", "--rate=22050", "--channels=1", "--format=s16le"]
+        if shutil.which("aplay"):
+            return ["aplay", "-q", "-t", "raw", "-r", "22050", "-c", "1", "-f", "S16_LE"]
+        return None
+
+    @property
+    def available(self) -> bool:
+        return self.player is not None
+
+    def play_thunder(self, proximity: float) -> None:
+        """Play procedural thunder asynchronously. proximity in [0.15, 1.0]."""
+        if not self.enabled or not self.player:
+            return
+        with self._lock:
+            if self._active >= 2:
+                return
+            self._active += 1
+        t = threading.Thread(
+            target=self._synth_and_play,
+            args=(clamp(proximity, 0.15, 1.0),),
+            daemon=True,
+        )
+        t.start()
+
+    def _synth_and_play(self, proximity: float) -> None:
+        try:
+            rate = 22050
+            duration = lerp(3.4, 2.2, proximity)
+            n = int(rate * duration)
+            # 2-pole cascaded low-pass filter for deep rolling bass rumble
+            lp1 = 0.0
+            lp2 = 0.0
+            # Closer strikes have sharper initial crack (higher cutoff early on)
+            base_alpha = lerp(0.018, 0.055, proximity)
+            gain = lerp(11000.0, 26000.0, proximity)
+
+            # Random rolling sub-peaks so thunder rumbles instead of smooth decay
+            sub_peaks = [
+                (random.uniform(0.08, 0.25), random.uniform(0.4, 0.9)),
+                (random.uniform(0.28, 0.55), random.uniform(0.3, 0.75)),
+                (random.uniform(0.55, 0.80), random.uniform(0.15, 0.45)),
+            ]
+
+            buf = bytearray(n * 2)
+            pack_into = struct.pack_into
+            rand = random.random
+
+            for i in range(n):
+                u = i / n
+                # Sharp attack, exponential tail + rolling swells
+                if u < 0.02:
+                    env = u / 0.02
+                else:
+                    env = math.exp(-3.2 * (u - 0.02))
+                for center, amp in sub_peaks:
+                    d = (u - center) * 9.0
+                    env += amp * math.exp(-(d * d))
+
+                noise = rand() * 2.0 - 1.0
+                # Crack brightness early for close strikes, deep bass later
+                alpha = base_alpha * (1.8 if u < 0.08 else (1.0 - 0.55 * u))
+                lp1 += alpha * (noise - lp1)
+                lp2 += (alpha * 0.7) * (lp1 - lp2)
+                sample = lp2 * env * gain
+                if sample > 32767:
+                    sample = 32767
+                elif sample < -32768:
+                    sample = -32768
+                pack_into("<h", buf, i * 2, int(sample))
+
+            proc = subprocess.Popen(
+                self.player,  # type: ignore[arg-type]
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if proc.stdin:
+                proc.stdin.write(buf)
+                proc.stdin.close()
+            proc.wait(timeout=duration + 2.0)
+        except Exception:
+            pass
+        finally:
+            with self._lock:
+                self._active = max(0, self._active - 1)
+
+
+# ---------------------------------------------------------------------------
+# Simulation Entities
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Cloud:
+    x: float
+    y: float
+    rx: float
+    ry: float
+    layer: int  # 0 = background, 1 = foreground
+    lobes: List[Tuple[float, float, float, float]]  # (dx, dy, rx, ry)
+    speed_mult: float
+    density: float
+
+
+@dataclass
+class Raindrop:
+    x: float
+    y: float
+    layer: int  # 0 = far, 1 = mid, 2 = near
+    vy: float
+    vx_jitter: float
+
+
+@dataclass
+class Splash:
+    x: float
+    y: float
+    age: int
+    max_age: int
+    big: bool = False
+
+
+@dataclass
+class WindStreak:
+    x: float
+    y: float
+    length: int
+    speed: float
+    life: int
+    max_life: int
+
+
+@dataclass
+class LightningStrike:
+    segments: List[Tuple[int, int, str, bool]]  # (x, y, char, is_core)
+    origin_x: int
+    origin_y: int
+    strike_x: int
+    strike_y: int
+    age: int = 0
+    max_age: int = 11
+    double_flash_at: int = 4
+    brightness: float = 1.0
+
+
+@dataclass
+class ThunderEvent:
+    trigger_time: float
+    proximity: float  # 0.2 (far) .. 1.0 (very close)
+    distance_km: float
+    started: bool = False
+    age: float = 0.0
+    duration: float = 2.6
+
+
+# ---------------------------------------------------------------------------
+# Storm Simulator Engine
+# ---------------------------------------------------------------------------
+
+class StormSimulator:
+    def __init__(
+        self,
+        width: int,
+        height: int,
+        fixed_intensity: Optional[float] = None,
+        initial_wind: Optional[float] = None,
+        flat_ground: bool = False,
+        show_hud: bool = True,
+        audio: Optional[ThunderAudio] = None,
+    ) -> None:
+        self.width = max(40, width)
+        self.height = max(14, height)
+        self.flat_ground = flat_ground
+        self.show_hud = show_hud
+        self.audio = audio or ThunderAudio(enabled=False)
+
+        # Weather state
+        self.sim_time = random.uniform(0.0, 20.0)
+        self.auto_cycle = fixed_intensity is None
+        self.manual_intensity = clamp(fixed_intensity if fixed_intensity is not None else 0.65, 0.05, 1.0)
+        self.intensity = self.manual_intensity
+
+        self.wind_bias = clamp(initial_wind, -1.0, 1.0) if initial_wind is not None else 0.25
+        self.wind = self.wind_bias  # effective wind in [-1.5, 1.5]
+        self.gust = 0.0
+        self.gust_target = 0.0
+        self.gust_timer = random.uniform(2.0, 6.0)
+
+        self.paused = False
+
+        # Terrain & shallow-water simulation arrays (indexed by column x)
+        self.terrain: List[float] = []
+        self.water: List[float] = []
+        self.wave: List[float] = []
+        self.wave_v: List[float] = []
+
+        # Dynamic entities
+        self.clouds: List[Cloud] = []
+        self.raindrops: List[Raindrop] = []
+        self.splashes: List[Splash] = []
+        self.streaks: List[WindStreak] = []
+        self.bolts: List[LightningStrike] = []
+        self.thunders: List[ThunderEvent] = []
+
+        # Atmospheric effects
+        self.flash_level = 0.0
+        self.flash_origin_x = self.width // 2
+        self.shake_x = 0
+        self.rumble_level = 0.0
+        self.last_strike_dist: Optional[float] = None
+
+        self._init_geometry()
+        self._init_clouds()
+        self._seed_initial_rain()
+
+    @property
+    def view_height(self) -> int:
+        return self.height - (1 if self.show_hud else 0)
+
+    def _init_geometry(self) -> None:
+        vh = self.view_height
+        self.terrain = [1.0] * self.width
+        if not self.flat_ground:
+            # Subtle rolling ground with 2-3 natural catch basins so pools form & merge
+            p1 = random.uniform(0, math.tau)
+            p2 = random.uniform(0, math.tau)
+            for x in range(self.width):
+                u = x / max(1, self.width - 1)
+                h = (
+                    1.35
+                    + 0.70 * math.sin(u * math.tau * 1.5 + p1)
+                    + 0.35 * math.cos(u * math.tau * 3.2 + p2)
+                )
+                # Slightly raise edges to form a natural basin
+                edge = ((u - 0.5) * 2.0) ** 4
+                self.terrain[x] = clamp(h + edge * 0.9, 0.6, min(3.2, vh * 0.14))
+        else:
+            self.terrain = [1.0] * self.width
+
+        self.water = [0.0] * self.width
+        self.wave = [0.0] * self.width
+        self.wave_v = [0.0] * self.width
+
+    def resize(self, new_w: int, new_h: int) -> None:
+        new_w = max(40, new_w)
+        new_h = max(14, new_h)
+        if new_w == self.width and new_h == self.height:
+            return
+        old_w = self.width
+        old_water = self.water
+        self.width = new_w
+        self.height = new_h
+        self._init_geometry()
+        # Resample existing water level across the new width
+        if old_water and old_w > 0:
+            for x in range(new_w):
+                src = min(old_w - 1, int(x * old_w / new_w))
+                self.water[x] = min(old_water[src], self.view_height * 0.32)
+        self._init_clouds()
+        self.raindrops = [r for r in self.raindrops if 0 <= r.x < new_w and r.y < self.view_height]
+        self.bolts.clear()
+        self.splashes.clear()
+
+    def _make_cloud(self, layer: int, x: Optional[float] = None) -> Cloud:
+        vh = self.view_height
+        sky_band = max(4, int(vh * 0.24))
+        if layer == 0:
+            rx = random.uniform(8.0, 16.0)
+            ry = random.uniform(1.6, 2.8)
+            y = random.uniform(1.0, max(2.0, sky_band * 0.55))
+            speed_mult = random.uniform(0.35, 0.6)
+            density = random.uniform(0.55, 0.78)
+        else:
+            rx = random.uniform(10.0, 20.0)
+            ry = random.uniform(2.0, 3.6)
+            y = random.uniform(max(1.5, sky_band * 0.25), max(2.8, sky_band * 0.85))
+            speed_mult = random.uniform(0.75, 1.2)
+            density = random.uniform(0.78, 1.0)
+
+        if x is None:
+            x = random.uniform(-rx, self.width + rx)
+
+        # Build billowy multi-lobe cloud silhouette
+        lobes: List[Tuple[float, float, float, float]] = [(0.0, 0.0, rx, ry)]
+        num_lobes = random.randint(3, 6)
+        for _ in range(num_lobes):
+            dx = random.uniform(-rx * 0.75, rx * 0.75)
+            dy = random.uniform(-ry * 0.55, ry * 0.35)
+            lrx = random.uniform(rx * 0.35, rx * 0.65)
+            lry = random.uniform(ry * 0.50, ry * 0.90)
+            lobes.append((dx, dy, lrx, lry))
+
+        return Cloud(x=x, y=y, rx=rx, ry=ry, layer=layer, lobes=lobes, speed_mult=speed_mult, density=density)
+
+    def _init_clouds(self) -> None:
+        self.clouds.clear()
+        bg_count = max(4, self.width // 22)
+        fg_count = max(5, self.width // 18)
+        for _ in range(bg_count):
+            self.clouds.append(self._make_cloud(0))
+        for _ in range(fg_count):
+            self.clouds.append(self._make_cloud(1))
+
+    def _seed_initial_rain(self) -> None:
+        vh = self.view_height
+        target = self._target_raindrops() // 2
+        for _ in range(target):
+            layer = random.choices([0, 1, 2], weights=[0.35, 0.40, 0.25])[0]
+            vy = (0.55, 0.95, 1.45)[layer] * random.uniform(0.85, 1.15)
+            self.raindrops.append(
+                Raindrop(
+                    x=random.uniform(0, self.width - 1),
+                    y=random.uniform(2, max(3, vh - 3)),
+                    layer=layer,
+                    vy=vy,
+                    vx_jitter=random.uniform(-0.12, 0.12),
+                )
+            )
+
+    def _target_raindrops(self) -> int:
+        area = self.width * self.view_height
+        density = lerp(0.015, 0.095, self.intensity ** 1.15)
+        return max(12, int(area * density))
+
+    def cloud_deck_bottom(self, x: int) -> float:
+        """Approximate cloud bottom row at column x for spawning rain/lightning."""
+        bottom = max(2.0, self.view_height * 0.14)
+        for c in self.clouds:
+            if abs(x - c.x) <= c.rx * 1.1:
+                b = c.y + c.ry * 0.7
+                if b > bottom:
+                    bottom = b
+        return min(bottom, self.view_height * 0.34)
+
+    def surface_y(self, x: int) -> float:
+        """Y coordinate (from top) of the water/ground surface at column x."""
+        ix = int(clamp(x, 0, self.width - 1))
+        total_h = self.terrain[ix] + self.water[ix] + self.wave[ix]
+        return self.view_height - total_h
+
+    def trigger_lightning(self, forced: bool = False) -> None:
+        """Spawn a jagged branching lightning bolt from a foreground cloud to the surface."""
+        vh = self.view_height
+        fg_clouds = [c for c in self.clouds if c.layer == 1 and 4 <= c.x <= self.width - 5]
+        if fg_clouds:
+            cloud = random.choice(fg_clouds)
+            ox = int(clamp(cloud.x + random.uniform(-cloud.rx * 0.45, cloud.rx * 0.45), 3, self.width - 4))
+            oy = int(clamp(cloud.y + cloud.ry * 0.35, 1, max(2, int(vh * 0.26))))
+        else:
+            ox = random.randint(4, max(4, self.width - 5))
+            oy = max(1, int(vh * 0.14))
+
+        segments: List[Tuple[int, int, str, bool]] = []
+        x = float(ox)
+        y = oy
+        target_y = int(clamp(self.surface_y(ox), oy + 3, vh - 1))
+
+        # Main stepped leader downward
+        while y < target_y:
+            dx = random.choices([-2, -1, 0, 1, 2], weights=[0.10, 0.30, 0.20, 0.30, 0.10])[0]
+            # Slight drift with strong wind
+            if abs(self.wind) > 0.7 and random.random() < 0.25:
+                dx += 1 if self.wind > 0 else -1
+            nx = int(clamp(x + dx, 1, self.width - 2))
+            if nx > int(x):
+                ch = "╲"
+            elif nx < int(x):
+                ch = "╱"
+            else:
+                ch = "│"
+            segments.append((int(x), y, ch, True))
+            if abs(nx - int(x)) == 2:
+                mid = (nx + int(x)) // 2
+                segments.append((mid, y, ch, True))
+
+            # Occasional side fork branch
+            if y > oy + 1 and y < target_y - 3 and random.random() < 0.22:
+                bx = float(nx)
+                by = y + 1
+                bdir = -1 if random.random() < 0.5 else 1
+                blen = random.randint(3, max(4, (target_y - y) // 2))
+                for _ in range(blen):
+                    if by >= target_y:
+                        break
+                    bdx = bdir if random.random() < 0.65 else 0
+                    bnx = int(clamp(bx + bdx, 1, self.width - 2))
+                    bch = "╲" if bnx > int(bx) else ("╱" if bnx < int(bx) else "┆")
+                    segments.append((int(bx), by, bch, False))
+                    bx = float(bnx)
+                    by += 1
+
+            x = float(nx)
+            y += 1
+            target_y = int(clamp(self.surface_y(int(x)), oy + 3, vh - 1))
+
+        strike_x = int(clamp(x, 1, self.width - 2))
+        strike_y = int(clamp(target_y, 1, vh - 1))
+        segments.append((strike_x, strike_y, "*", True))
+
+        # Impact splash & shockwave ripple on the water surface!
+        self.splashes.append(Splash(x=strike_x, y=strike_y, age=0, max_age=5, big=True))
+        for dx in range(-4, 5):
+            ix = strike_x + dx
+            if 0 <= ix < self.width:
+                self.wave_v[ix] += (0.55 if dx == 0 else -0.25 / (abs(dx) + 0.5))
+
+        bolt = LightningStrike(
+            segments=segments,
+            origin_x=ox,
+            origin_y=oy,
+            strike_x=strike_x,
+            strike_y=strike_y,
+            max_age=random.randint(9, 13),
+            double_flash_at=random.choice([3, 4, 5]),
+        )
+        self.bolts.append(bolt)
+        self.flash_level = 1.0
+        self.flash_origin_x = ox
+
+        # Schedule realistic speed-of-sound delayed thunder
+        dist_km = random.uniform(0.3, 1.4) if forced else random.uniform(0.35, 3.8)
+        proximity = clamp(1.05 - (dist_km / 4.2), 0.2, 1.0)
+        # Compressed acoustic delay (0.15s..2.2s) so it feels responsive yet clearly delayed
+        delay = clamp(dist_km * 0.55, 0.12, 2.2)
+        self.last_strike_dist = dist_km
+        self.thunders.append(
+            ThunderEvent(
+                trigger_time=time.monotonic() + delay,
+                proximity=proximity,
+                distance_km=dist_km,
+                duration=lerp(3.2, 2.0, proximity),
+            )
+        )
+
+    def drain_water(self) -> None:
+        for x in range(self.width):
+            self.water[x] *= 0.25
+            self.wave[x] *= 0.3
+            self.wave_v[x] *= 0.3
+
+    def step(self, dt: float) -> None:
+        if self.paused:
+            return
+
+        now = time.monotonic()
+        self.sim_time += dt
+        vh = self.view_height
+
+        # 1. Storm intensity & organic gusting wind
+        if self.auto_cycle:
+            # Smooth wave oscillating between light rain (0.2) and heavy storm (0.98)
+            cycle = 0.58 + 0.36 * math.sin(self.sim_time * 0.08) + 0.10 * math.sin(self.sim_time * 0.23 + 1.3)
+            self.intensity = clamp(cycle, 0.12, 1.0)
+        else:
+            self.intensity = self.manual_intensity
+
+        self.gust_timer -= dt
+        if self.gust_timer <= 0.0:
+            self.gust_timer = random.uniform(1.8, 5.5)
+            gust_strength = (0.25 + 0.75 * self.intensity) * random.uniform(-0.45, 0.65)
+            # Bias gusts toward prevailing wind direction
+            if self.wind_bias != 0 and random.random() < 0.7:
+                gust_strength = math.copysign(abs(gust_strength), self.wind_bias)
+            self.gust_target = gust_strength
+
+        self.gust += (self.gust_target - self.gust) * min(1.0, dt * 1.4)
+        base_wave = 0.22 * math.sin(self.sim_time * 0.19)
+        self.wind = clamp(self.wind_bias * (0.65 + 0.65 * self.intensity) + base_wave + self.gust, -1.6, 1.6)
+
+        # 2. Move clouds with parallax wind speed
+        for c in self.clouds:
+            drift = (self.wind * 4.5 + (0.9 if self.wind >= 0 else -0.9)) * c.speed_mult * dt
+            c.x += drift
+            margin = c.rx * 1.6 + 4
+            if c.x > self.width + margin:
+                c.x = -margin
+            elif c.x < -margin:
+                c.x = self.width + margin
+
+        # 3. Wind mist streaks during strong gusts
+        if abs(self.wind) > 0.65 and random.random() < (abs(self.wind) - 0.55) * 0.45:
+            sx = 0.0 if self.wind > 0 else float(self.width - 1)
+            sy = random.uniform(max(3, vh * 0.22), max(4, vh * 0.78))
+            self.streaks.append(
+                WindStreak(
+                    x=sx,
+                    y=sy,
+                    length=random.randint(4, 11),
+                    speed=self.wind * random.uniform(35.0, 62.0),
+                    life=0,
+                    max_life=random.randint(10, 22),
+                )
+            )
+        next_streaks: List[WindStreak] = []
+        for s in self.streaks:
+            s.x += s.speed * dt
+            s.life += 1
+            if s.life < s.max_life and -s.length <= s.x < self.width + s.length:
+                next_streaks.append(s)
+        self.streaks = next_streaks
+
+        # 4. Spawn & advance rain
+        target_drops = self._target_raindrops()
+        spawn_budget = max(2, int((target_drops - len(self.raindrops)) * 0.35) + int(self.intensity * 10))
+        if len(self.raindrops) < target_drops:
+            for _ in range(min(spawn_budget, target_drops - len(self.raindrops))):
+                layer = random.choices([0, 1, 2], weights=[0.32, 0.42, 0.26])[0]
+                vy = (0.52, 0.92, 1.42)[layer] * (0.75 + 0.45 * self.intensity) * random.uniform(0.88, 1.14)
+                # Spawn wider than screen edges when wind is strong so rain enters from upwind side
+                pad = int(abs(self.wind) * vh * 0.55)
+                if self.wind >= 0:
+                    rx = random.uniform(-pad, self.width - 1)
+                else:
+                    rx = random.uniform(0, self.width - 1 + pad)
+                ry = self.cloud_deck_bottom(int(clamp(rx, 0, self.width - 1))) - random.uniform(0.0, 1.5)
+                self.raindrops.append(Raindrop(x=rx, y=max(1.0, ry), layer=layer, vy=vy, vx_jitter=random.uniform(-0.10, 0.10)))
+
+        next_drops: List[Raindrop] = []
+        wind_mult = (0.55, 0.90, 1.25)
+        max_water_h = max(2.2, vh * 0.30)
+
+        for drop in self.raindrops:
+            drop.y += drop.vy
+            drop.x += (self.wind * wind_mult[drop.layer] + drop.vx_jitter) * drop.vy * 0.95
+
+            ix = int(drop.x)
+            if 0 <= ix < self.width:
+                surf = self.surface_y(ix)
+                if drop.y >= surf:
+                    # Add water volume to this column (near drops carry more water)
+                    gain = (0.012, 0.022, 0.036)[drop.layer] * (0.65 + 0.65 * self.intensity)
+                    if self.water[ix] < max_water_h:
+                        self.water[ix] = min(max_water_h, self.water[ix] + gain)
+
+                    # Kick tiny ripple into the water surface
+                    if self.water[ix] > 0.15:
+                        self.wave_v[ix] -= (0.04, 0.08, 0.13)[drop.layer]
+
+                    # Spawn visible splash on near/mid drops
+                    if drop.layer >= 1 and random.random() < (0.35 if drop.layer == 1 else 0.70):
+                        self.splashes.append(Splash(x=drop.x, y=surf, age=0, max_age=random.randint(2, 4)))
+                    continue
+                next_drops.append(drop)
+            else:
+                # Keep offscreen upwind drops while they drift in
+                if drop.y < vh and ((self.wind > 0 and drop.x < 0) or (self.wind < 0 and drop.x >= self.width)):
+                    next_drops.append(drop)
+        self.raindrops = next_drops
+
+        # 5. Update splashes
+        self.splashes = [Splash(s.x, s.y, s.age + 1, s.max_age, s.big) for s in self.splashes if s.age + 1 < s.max_age]
+
+        # 6. Shallow-water hydrostatic flow + 1D surface wave physics
+        w = self.width
+        water = self.water
+        terrain = self.terrain
+        wave = self.wave
+        wave_v = self.wave_v
+
+        # Hydrostatic leveling (multiple light passes so pools flatten realistically)
+        for _ in range(3):
+            new_water = water[:]
+            for x in range(w):
+                if water[x] <= 0.0005:
+                    continue
+                h_cur = terrain[x] + water[x]
+                if x > 0:
+                    diff = h_cur - (terrain[x - 1] + water[x - 1])
+                    if diff > 0.002:
+                        flow = min(water[x] * 0.25, diff * 0.22)
+                        new_water[x] -= flow
+                        new_water[x - 1] += flow
+                if x + 1 < w:
+                    diff = h_cur - (terrain[x + 1] + water[x + 1])
+                    if diff > 0.002:
+                        flow = min(water[x] * 0.25, diff * 0.22)
+                        new_water[x] -= flow
+                        new_water[x + 1] += flow
+            water = new_water
+
+        # Slow evaporation / drainage (stronger when rain eases or near full basin)
+        evap = lerp(0.010, 0.0018, self.intensity) * dt
+        for x in range(w):
+            overflow = max(0.0, water[x] - max_water_h * 0.85) * 0.08 * dt
+            water[x] = max(0.0, water[x] - evap - overflow)
+        self.water = water
+
+        # 1D damped wave equation + subtle wind chop across water surface
+        new_wave = wave[:]
+        wind_chop = abs(self.wind) * 0.055 * (0.4 + 0.6 * self.intensity)
+        for x in range(w):
+            if water[x] < 0.12:
+                wave[x] = 0.0
+                wave_v[x] = 0.0
+                new_wave[x] = 0.0
+                continue
+            left = wave[x - 1] if x > 0 else wave[x]
+            right = wave[x + 1] if x + 1 < w else wave[x]
+            # Wave propagation + restoring spring + wind ripple forcing
+            accel = 0.24 * (left + right - 2.0 * wave[x]) - 0.14 * wave[x]
+            if wind_chop > 0.01:
+                phase = x * 0.42 - self.sim_time * (3.5 + self.wind * 5.0)
+                accel += math.sin(phase) * wind_chop * 0.18
+            wave_v[x] = (wave_v[x] + accel) * 0.88
+            new_wave[x] = clamp(wave[x] + wave_v[x], -0.45, 0.45)
+        self.wave = new_wave
+
+        # 7. Lightning spawning & animation
+        if self.intensity > 0.30 and not self.bolts:
+            # Probability increases dramatically in thunderstorm / supercell intensities
+            prob_per_sec = ((self.intensity - 0.28) ** 2.1) * 0.42
+            if random.random() < prob_per_sec * dt:
+                self.trigger_lightning(forced=False)
+
+        next_bolts: List[LightningStrike] = []
+        for b in self.bolts:
+            b.age += 1
+            if b.age == b.double_flash_at:
+                # Realistic secondary re-strike flicker
+                b.brightness = 0.92
+                self.flash_level = max(self.flash_level, 0.72)
+            else:
+                b.brightness = max(0.0, 1.0 - (b.age / b.max_age) ** 0.85)
+            if b.age < b.max_age:
+                next_bolts.append(b)
+        self.bolts = next_bolts
+
+        self.flash_level = max(0.0, self.flash_level - dt * 3.4)
+
+        # 8. Delayed thunder rumbles & close-strike micro screen shake
+        self.shake_x = 0
+        self.rumble_level = 0.0
+        next_thunders: List[ThunderEvent] = []
+        for th in self.thunders:
+            if not th.started:
+                if now >= th.trigger_time:
+                    th.started = True
+                    th.age = 0.0
+                    self.audio.play_thunder(th.proximity)
+                next_thunders.append(th)
+            else:
+                th.age += dt
+                if th.age < th.duration:
+                    u = th.age / th.duration
+                    # Rolling thunder envelope with secondary swells
+                    env = math.exp(-2.4 * u) * (0.7 + 0.3 * math.sin(th.age * 16.0))
+                    level = clamp(env * th.proximity * 1.25, 0.0, 1.0)
+                    if level > self.rumble_level:
+                        self.rumble_level = level
+                    # Close strikes jolt the screen briefly
+                    if th.proximity > 0.62 and th.age < 0.22:
+                        self.shake_x = random.choice((-1, 1))
+                    next_thunders.append(th)
+        self.thunders = next_thunders
+
+    # -----------------------------------------------------------------------
+    # Frame Rendering (Single-write True-Color ANSI Buffer)
+    # -----------------------------------------------------------------------
+
+    def _rain_char(self, layer: int) -> str:
+        w = self.wind
+        if layer == 0:
+            return "·" if abs(w) < 0.9 else ("`" if w > 0 else "´")
+        if abs(w) < 0.22:
+            return "│" if layer == 2 else "┆"
+        if w > 0:
+            # Moving right as it falls -> top-left to bottom-right (\)
+            return "╲" if abs(w) > 0.55 else "\\"
+        # Moving left as it falls -> top-right to bottom-left (/)
+        return "╱" if abs(w) > 0.55 else "/"
+
+    def _weather_label(self) -> str:
+        i = self.intensity
+        if i < 0.28:
+            return "Light Drizzle"
+        if i < 0.50:
+            return "Steady Rain"
+        if i < 0.72:
+            return "Heavy Squall"
+        if i < 0.88:
+            return "Thunderstorm"
+        return "Severe Supercell"
+
+    def render(self) -> str:
+        w = self.width
+        vh = self.view_height
+        flash = self.flash_level
+        intensity = self.intensity
+
+        # Cell buffers: char, fg RGB, bg RGB
+        chars = [[" "] * w for _ in range(vh)]
+        fgs: List[List[RGB]] = [[(180, 200, 220)] * w for _ in range(vh)]
+        bgs: List[List[RGB]] = [[(10, 14, 24)] * w for _ in range(vh)]
+
+        # 1. Sky background gradient (darker when storm intensifies, lit by lightning)
+        sky_top = lerp_rgb((14, 20, 36), (6, 9, 18), intensity)
+        sky_bot = lerp_rgb((24, 34, 54), (13, 18, 30), intensity)
+        flash_sky = (155, 175, 220)
+
+        for y in range(vh):
+            t = y / max(1, vh - 1)
+            base_bg = lerp_rgb(sky_top, sky_bot, t)
+            if flash > 0.01:
+                row_flash = flash * (0.72 - 0.35 * t)
+                base_bg = lerp_rgb(base_bg, flash_sky, row_flash)
+            row_bg = bgs[y]
+            for x in range(w):
+                row_bg[x] = base_bg
+
+        # 2. Volumetric layered clouds
+        cloud_max_y = min(vh - 3, max(4, int(vh * 0.35)))
+        for layer in (0, 1):
+            layer_clouds = [c for c in self.clouds if c.layer == layer]
+            for c in layer_clouds:
+                # Bounding box around all lobes
+                min_x = max(0, int(c.x - c.rx * 1.6))
+                max_x = min(w - 1, int(c.x + c.rx * 1.6))
+                min_y = max(0, int(c.y - c.ry * 1.4))
+                max_y = min(cloud_max_y, int(c.y + c.ry * 1.4))
+
+                # Illumination from nearby lightning origin
+                dist_flash = abs(c.x - self.flash_origin_x) / max(12.0, w * 0.35)
+                local_flash = flash * clamp(1.15 - dist_flash * 0.75, 0.25, 1.0)
+
+                for y in range(min_y, max_y + 1):
+                    for x in range(min_x, max_x + 1):
+                        # Soft metaball-like density from overlapping lobes
+                        d_sum = 0.0
+                        for dx, dy, lrx, lry in c.lobes:
+                            nx = (x - (c.x + dx)) / lrx
+                            ny = (y - (c.y + dy)) / lry
+                            dist2 = nx * nx + ny * ny
+                            if dist2 < 1.0:
+                                d_sum += (1.0 - dist2)
+                        if d_sum < 0.22:
+                            continue
+
+                        val = d_sum * c.density
+                        # Vertical shading: brighter cloud crown, darker stormy belly
+                        vert = clamp((y - (c.y - c.ry)) / max(1.0, c.ry * 2.0), 0.0, 1.0)
+                        if layer == 0:
+                            base_c = lerp_rgb((66, 76, 98), (34, 40, 56), vert)
+                            base_c = lerp_rgb(base_c, (22, 26, 38), intensity * 0.55)
+                        else:
+                            base_c = lerp_rgb((82, 92, 114), (26, 31, 46), vert)
+                            base_c = lerp_rgb(base_c, (16, 20, 32), intensity * 0.6)
+
+                        if local_flash > 0.02:
+                            glow = (210, 224, 255) if vert > 0.45 else (180, 198, 245)
+                            base_c = lerp_rgb(base_c, glow, local_flash * (0.78 if layer == 1 else 0.55))
+
+                        if val > 0.85:
+                            glyph = "█"
+                        elif val > 0.55:
+                            glyph = "▓"
+                        elif val > 0.35:
+                            glyph = "▒"
+                        else:
+                            glyph = "░"
+
+                        chars[y][x] = glyph
+                        fgs[y][x] = base_c
+
+        # 3. Wind mist streaks
+        for s in self.streaks:
+            iy = int(s.y)
+            if 0 <= iy < vh:
+                fade = math.sin((s.life / max(1, s.max_life)) * math.pi)
+                col = lerp_rgb(bgs[iy][int(clamp(s.x, 0, w - 1))], (160, 195, 225), fade * 0.45)
+                for k in range(s.length):
+                    ix = int(s.x) - (k if s.speed > 0 else -k)
+                    if 0 <= ix < w and chars[iy][ix] == " ":
+                        chars[iy][ix] = "~" if (k % 3 == 0) else "-"
+                        fgs[iy][ix] = col
+
+        # 4. Raindrops (back to front)
+        rain_colors = (
+            lerp_rgb((65, 92, 128), (160, 190, 230), flash * 0.7),
+            lerp_rgb((95, 148, 200), (205, 228, 255), flash * 0.75),
+            lerp_rgb((145, 208, 248), (240, 248, 255), flash * 0.8),
+        )
+        for drop in self.raindrops:
+            ix = int(drop.x)
+            iy = int(drop.y)
+            if 0 <= ix < w and 0 <= iy < vh:
+                # Don't overwrite solid cloud tops with far rain
+                if drop.layer == 0 and chars[iy][ix] in ("█", "▓"):
+                    continue
+                chars[iy][ix] = self._rain_char(drop.layer)
+                fgs[iy][ix] = rain_colors[drop.layer]
+
+        # 5. Water accumulation, ripples & wet terrain
+        active_strike_xs = [b.strike_x for b in self.bolts]
+        for x in range(w):
+            t_h = self.terrain[x]
+            w_h = self.water[x]
+            wave_off = self.wave[x]
+            ground_top = vh - t_h
+            water_top = vh - (t_h + w_h + wave_off)
+
+            # Check lightning reflection intensity at this column
+            refl = 0.0
+            if flash > 0.05:
+                for sx in active_strike_xs:
+                    d = abs(x - sx)
+                    if d < 12:
+                        refl = max(refl, flash * (1.0 - d / 12.0))
+                refl = max(refl, flash * 0.22)
+
+            # Draw terrain from bottom up
+            ground_row_start = max(0, int(math.floor(ground_top)))
+            for y in range(ground_row_start, vh):
+                depth = y - ground_top
+                wetness = clamp(w_h * 2.5 + intensity * 0.5, 0.0, 1.0)
+                earth = lerp_rgb((46, 42, 38), (22, 26, 36), wetness)
+                if depth < 0.7:
+                    # Subtle stone/earth top texture
+                    chars[y][x] = "▓" if (x + y) % 3 == 0 else "█"
+                    fgs[y][x] = add_rgb(earth, (12, 16, 22), 0.6 if flash < 0.1 else 1.5)
+                else:
+                    chars[y][x] = "█"
+                    fgs[y][x] = lerp_rgb(earth, (10, 12, 18), clamp(depth * 0.3, 0.0, 0.7))
+
+            # Draw accumulated water on top of terrain with 8-sublevel fractional surface
+            if w_h > 0.04:
+                surf_row = int(math.floor(water_top))
+                frac = 1.0 - (water_top - surf_row)  # fraction filled in surf_row (0..1)
+                sub_idx = int(clamp(round(frac * 8), 0, 8))
+
+                # Surface row (sub-cell fractional block + shimmering crest)
+                if 0 <= surf_row < vh:
+                    # Surface color: crisp translucent cyan-blue, brightening on wave crests & lightning
+                    crest = clamp(wave_off * 2.5 + 0.35, 0.0, 1.0)
+                    surf_fg = lerp_rgb((42, 122, 182), (120, 212, 245), crest)
+                    if refl > 0.02:
+                        surf_fg = lerp_rgb(surf_fg, (225, 245, 255), refl * 0.85)
+
+                    if sub_idx > 0:
+                        chars[surf_row][x] = WATER_BLOCKS[sub_idx]
+                        fgs[surf_row][x] = surf_fg
+                        # If terrain partially occupies this same cell, blend bg as dark wet earth
+                        if surf_row >= ground_row_start:
+                            bgs[surf_row][x] = (20, 24, 34)
+                    elif w_h > 0.12 and surf_row + 1 < vh:
+                        chars[surf_row][x] = "~" if abs(wave_off) > 0.08 else "·"
+                        fgs[surf_row][x] = surf_fg
+
+                # Submerged water body rows between surf_row+1 and ground_row_start
+                body_end = min(vh, int(math.ceil(ground_top)))
+                for y in range(max(0, surf_row + 1), body_end):
+                    depth_t = clamp((y - water_top) / max(1.5, w_h + 1.0), 0.0, 1.0)
+                    deep_bg = lerp_rgb((24, 72, 124), (8, 22, 48), depth_t)
+                    if refl > 0.02:
+                        deep_bg = lerp_rgb(deep_bg, (110, 165, 220), refl * (1.0 - depth_t * 0.65) * 0.65)
+                    bgs[y][x] = deep_bg
+
+                    # Subtle subsurface ripple highlights
+                    ripple_wave = math.sin(x * 0.35 + y * 1.4 - self.sim_time * (2.5 + self.wind * 2.0))
+                    if depth_t < 0.45 and ripple_wave > 0.72:
+                        chars[y][x] = "≈" if depth_t < 0.22 else "~"
+                        fgs[y][x] = lerp_rgb((88, 178, 228), (210, 238, 255), refl)
+                    elif y < ground_row_start:
+                        chars[y][x] = " "
+                        fgs[y][x] = deep_bg
+
+        # 6. Splashes on the water/ground surface
+        for s in self.splashes:
+            ix = int(s.x)
+            iy = int(s.y) - 1
+            if 0 <= iy < vh:
+                col = lerp_rgb((140, 215, 250), (255, 255, 255), 1.0 - s.age / max(1, s.max_age))
+                if s.big:
+                    spread = s.age + 1
+                    for dx in (-spread, 0, spread):
+                        px = ix + dx
+                        if 0 <= px < w:
+                            chars[iy][px] = "*" if s.age == 0 else ("∘" if dx == 0 else "·")
+                            fgs[iy][px] = col
+                elif 0 <= ix < w:
+                    if s.age == 0:
+                        chars[iy][ix] = "∘"
+                        fgs[iy][ix] = col
+                    else:
+                        for dx, g in ((-1, "'"), (1, "'")):
+                            px = ix + dx
+                            if 0 <= px < w and chars[iy][px] == " ":
+                                chars[iy][px] = g
+                                fgs[iy][px] = col
+
+        # 7. Branching lightning bolts + electric glow halo
+        for b in self.bolts:
+            br = b.brightness
+            if br <= 0.02:
+                continue
+            halo_col = lerp_rgb((40, 58, 110), (135, 175, 255), br)
+            core_col = lerp_rgb((130, 175, 255), (255, 255, 255), br)
+            branch_col = lerp_rgb((90, 130, 215), (215, 235, 255), br)
+
+            # Soft halo around core segments
+            for sx, sy, _, is_core in b.segments:
+                if not is_core or br < 0.35:
+                    continue
+                for dx in (-1, 1):
+                    hx = sx + dx
+                    if 0 <= hx < w and 0 <= sy < vh:
+                        bgs[sy][hx] = lerp_rgb(bgs[sy][hx], halo_col, br * 0.45)
+
+            for sx, sy, ch, is_core in b.segments:
+                if 0 <= sx < w and 0 <= sy < vh:
+                    chars[sy][sx] = ch
+                    fgs[sy][sx] = core_col if is_core else branch_col
+                    if is_core:
+                        bgs[sy][sx] = lerp_rgb(bgs[sy][sx], (175, 205, 255), br * 0.55)
+
+        # 8. Assemble ANSI frame in one pass with color run-length compression
+        out: List[str] = ["\033[H"]
+        last_fg: Optional[RGB] = None
+        last_bg: Optional[RGB] = None
+        shake = self.shake_x
+
+        for y in range(vh):
+            row_ch = chars[y]
+            row_fg = fgs[y]
+            row_bg = bgs[y]
+            for x in range(w):
+                src_x = x - shake
+                if src_x < 0:
+                    src_x = 0
+                elif src_x >= w:
+                    src_x = w - 1
+                fg = row_fg[src_x]
+                bg = row_bg[src_x]
+                if fg != last_fg:
+                    out.append(f"\033[38;2;{fg[0]};{fg[1]};{fg[2]}m")
+                    last_fg = fg
+                if bg != last_bg:
+                    out.append(f"\033[48;2;{bg[0]};{bg[1]};{bg[2]}m")
+                    last_bg = bg
+                out.append(row_ch[src_x])
+            if y < vh - 1 or self.show_hud:
+                out.append("\r\n")
+
+        # 9. Compact Status & Thunder HUD Bar
+        if self.show_hud:
+            out.append(self._render_hud(w))
+
+        return "".join(out)
+
+    def _render_hud(self, w: int) -> str:
+        avg_water = sum(self.water) / max(1, self.width)
+        max_water = max(2.2, self.view_height * 0.30)
+        water_pct = int(clamp((avg_water / max_water) * 100.0, 0.0, 100.0))
+
+        knots = int(abs(self.wind) * 32)
+        wind_arrow = "→" if self.wind > 0.12 else ("←" if self.wind < -0.12 else "•")
+        mode_tag = "AUTO" if self.auto_cycle else "MAN"
+        if self.paused:
+            mode_tag = "PAUSED"
+
+        # Animated thunder acoustic bar when rumbling
+        if self.rumble_level > 0.04:
+            bars = []
+            for i in range(9):
+                env = math.sin((i + 1) / 10.0 * math.pi)
+                jitter = random.uniform(0.55, 1.15)
+                lvl = clamp(self.rumble_level * env * jitter, 0.0, 1.0)
+                bars.append(RUMBLE_BARS[int(lvl * 8)])
+            dist_s = f"{self.last_strike_dist:.1f}km" if self.last_strike_dist is not None else ""
+            thunder_str = f"  THUNDER {''.join(bars)} {dist_s}"
+        else:
+            thunder_str = ""
+
+        snd = "ON" if (self.audio.enabled and self.audio.available) else "OFF"
+        left = (
+            f" {self._weather_label()} ({int(self.intensity * 100)}% {mode_tag})"
+            f" │ Wind {knots:2d}kt {wind_arrow}"
+            f" │ Water {water_pct:2d}%"
+            f" │ Snd:{snd}"
+            f"{thunder_str}"
+        )
+        right = "↑↓:storm ←→:wind Space:strike d:drain s:snd a:auto h:hud q:quit "
+
+        if len(left) + len(right) + 1 <= w:
+            line = left + (" " * (w - len(left) - len(right))) + right
+        else:
+            line = left[:w].ljust(w)
+
+        bg = (22, 26, 40) if self.rumble_level < 0.2 else (42, 34, 58)
+        fg = (185, 205, 230) if self.rumble_level < 0.2 else (255, 232, 165)
+        return f"\033[48;2;{bg[0]};{bg[1]};{bg[2]}m\033[38;2;{fg[0]};{fg[1]};{fg[2]}m{line}\033[0m"
+
+
+# ---------------------------------------------------------------------------
+# Input & Main Loop
+# ---------------------------------------------------------------------------
+
+def read_key_nonblocking() -> Optional[str]:
+    if not sys.stdin.isatty():
+        return None
+    r, _, _ = select.select([sys.stdin], [], [], 0.0)
+    if not r:
+        return None
+    ch = os.read(sys.stdin.fileno(), 1)
+    if not ch:
+        return None
+    if ch == b"\x1b":
+        # Check for arrow key escape sequence (\x1b[A/B/C/D)
+        r2, _, _ = select.select([sys.stdin], [], [], 0.015)
+        if r2:
+            seq = os.read(sys.stdin.fileno(), 2)
+            if seq == b"[A":
+                return "UP"
+            if seq == b"[B":
+                return "DOWN"
+            if seq == b"[C":
+                return "RIGHT"
+            if seq == b"[D":
+                return "LEFT"
+        return "ESC"
+    return ch.decode("utf-8", errors="ignore")
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        prog="storm",
+        description="Real-time terminal storm simulator (clouds, wind, rain, water build-up, thunder & lightning).",
+    )
+    p.add_argument(
+        "--intensity",
+        type=float,
+        default=None,
+        help="Fix starting storm intensity (0.05..1.0). Omit for organic auto-cycling weather.",
+    )
+    p.add_argument(
+        "--wind",
+        type=float,
+        default=None,
+        help="Initial prevailing wind (-1.0 left .. +1.0 right).",
+    )
+    p.add_argument(
+        "--fps",
+        type=int,
+        default=24,
+        help="Target frames per second (default: 24).",
+    )
+    p.add_argument(
+        "--flat",
+        action="store_true",
+        help="Use a flat floor instead of rolling catch basins.",
+    )
+    p.add_argument(
+        "--no-hud",
+        action="store_true",
+        help="Start with the bottom status bar hidden (toggle with 'h').",
+    )
+    p.add_argument(
+        "--sound",
+        action="store_true",
+        help="Enable procedural thunder audio via pw-play/paplay/aplay.",
+    )
+    p.add_argument(
+        "--frames",
+        type=int,
+        default=0,
+        help="Render a fixed number of frames and exit (useful for testing).",
+    )
+    return p.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    fps = int(clamp(args.fps, 5, 60))
+    frame_dt = 1.0 / fps
+
+    ts = shutil.get_terminal_size(fallback=(100, 30))
+    audio = ThunderAudio(enabled=args.sound)
+    sim = StormSimulator(
+        width=ts.columns,
+        height=ts.lines,
+        fixed_intensity=args.intensity,
+        initial_wind=args.wind,
+        flat_ground=args.flat,
+        show_hud=not args.no_hud,
+        audio=audio,
+    )
+
+    resized = False
+    running = True
+
+    def on_winch(_signum: int, _frame: object) -> None:
+        nonlocal resized
+        resized = True
+
+    def on_stop(_signum: int, _frame: object) -> None:
+        nonlocal running
+        running = False
+
+    signal.signal(signal.SIGWINCH, on_winch)
+    signal.signal(signal.SIGINT, on_stop)
+    signal.signal(signal.SIGTERM, on_stop)
+
+    stdin_fd = sys.stdin.fileno() if sys.stdin.isatty() else -1
+    old_termios = None
+    is_tty_out = sys.stdout.isatty()
+
+    try:
+        if stdin_fd >= 0:
+            old_termios = termios.tcgetattr(stdin_fd)
+            tty.setcbreak(stdin_fd)
+        if is_tty_out:
+            # Enter alternate screen buffer, hide cursor, clear
+            sys.stdout.write("\033[?1049h\033[?25l\033[2J\033[H")
+            sys.stdout.flush()
+
+        frame_count = 0
+        last_time = time.monotonic()
+
+        while running:
+            if resized:
+                resized = False
+                ts = shutil.get_terminal_size(fallback=(100, 30))
+                sim.resize(ts.columns, ts.lines)
+
+            # Drain all pending keypresses
+            while True:
+                key = read_key_nonblocking()
+                if key is None:
+                    break
+                if key in ("q", "Q", "\x03"):
+                    running = False
+                    break
+                elif key in (" ", "l", "L"):
+                    sim.trigger_lightning(forced=True)
+                elif key in ("UP", "+", "="):
+                    sim.auto_cycle = False
+                    sim.manual_intensity = clamp(sim.intensity + 0.1, 0.05, 1.0)
+                elif key in ("DOWN", "-", "_"):
+                    sim.auto_cycle = False
+                    sim.manual_intensity = clamp(sim.intensity - 0.1, 0.05, 1.0)
+                elif key == "RIGHT":
+                    sim.wind_bias = clamp(sim.wind_bias + 0.25, -1.2, 1.2)
+                elif key == "LEFT":
+                    sim.wind_bias = clamp(sim.wind_bias - 0.25, -1.2, 1.2)
+                elif key in ("a", "A"):
+                    sim.auto_cycle = not sim.auto_cycle
+                    if not sim.auto_cycle:
+                        sim.manual_intensity = sim.intensity
+                elif key in ("d", "D"):
+                    sim.drain_water()
+                elif key in ("h", "H"):
+                    sim.show_hud = not sim.show_hud
+                elif key in ("s", "S"):
+                    if audio.available:
+                        audio.enabled = not audio.enabled
+                elif key in ("p", "P"):
+                    sim.paused = not sim.paused
+
+            if not running:
+                break
+
+            now = time.monotonic()
+            dt = clamp(now - last_time, 0.005, 0.15)
+            last_time = now
+
+            sim.step(dt)
+            frame = sim.render()
+            sys.stdout.write(frame)
+            sys.stdout.flush()
+
+            frame_count += 1
+            if args.frames > 0 and frame_count >= args.frames:
+                break
+
+            elapsed = time.monotonic() - now
+            sleep_for = frame_dt - elapsed
+            if sleep_for > 0:
+                time.sleep(sleep_for)
+
+    finally:
+        if old_termios is not None and stdin_fd >= 0:
+            termios.tcsetattr(stdin_fd, termios.TCSADRAIN, old_termios)
+        if is_tty_out:
+            sys.stdout.write("\033[0m\033[?25h\033[?1049l")
+            sys.stdout.flush()
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
