@@ -3,15 +3,17 @@
 storm — Terminal Storm Simulator
 --------------------------------
 A real-time, true-color terminal weather & landscape simulation featuring:
-  • Distant misty mountain silhouettes revealed during lightning flashes
-  • Sculpted rolling hills, catch basins & wind-swaying ridge pines
-  • Downhill runoff streams, frothy cascades & overflowing mountain pools
-  • Shallow-water pooling & 1D wave physics with smooth sub-cell (▁▂▃▄▅▆▇█) edges
-  • Layered volumetric parallax storm clouds that illuminate on lightning
-  • Dynamic wind & gusts that tilt rain, bend trees, push clouds & blow mist
-  • 3-depth parallax rain with splashes & ripples
-  • Branching lightning bolts, double-stroke flashes, reflections & micro shake
-  • Distance-delayed thunder rumbles (+ optional procedural audio via pw-play/paplay/aplay)
+  • Faint moon & twinkling stars revealed through breaks in light drizzle
+  • Distant misty mountain silhouettes backlit dramatically during lightning
+  • Sculpted rolling hills, catch basins, wind-swaying pines & a warm hillside cabin
+    with drifting chimney smoke (flickering briefly on close strikes)
+  • Downhill runoff streams, arcing waterfall droplets, cascade mist & rising pools
+  • Drifting low valley fog & shallow-water 1D wave physics with smooth sub-cell edges
+  • Layered volumetric parallax storm clouds with internal sheet-lightning pulses
+  • Dynamic wind & gusts that tilt rain, bend trees, strip leaves & blow mist
+  • 3-depth parallax rain, splashes, branching bolts, water reflections & screen shake
+  • Distance-delayed thunder + optional live procedural rain/wind/thunder audio
+  • 4 atmospheric color themes (night, dusk, dawn, neon)
 
 Zero external dependencies (Python 3 standard library only).
 """
@@ -33,13 +35,104 @@ import threading
 import time
 import tty
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 RGB = Tuple[int, int, int]
 
-# Fractional vertical blocks for smooth 8-sublevel hills & water surfaces
 BLOCKS = (" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█")
 RUMBLE_BARS = (" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█")
+
+THEMES: Dict[str, Dict[str, RGB]] = {
+    "night": {
+        "sky_top_calm": (16, 24, 44),
+        "sky_top_storm": (6, 9, 18),
+        "sky_bot_calm": (28, 40, 66),
+        "sky_bot_storm": (13, 18, 32),
+        "flash_sky": (155, 178, 225),
+        "mtn": (17, 24, 40),
+        "cloud_hi": (84, 96, 120),
+        "cloud_lo": (24, 30, 46),
+        "cloud_glow": (210, 226, 255),
+        "rain_far": (68, 96, 134),
+        "rain_mid": (100, 152, 206),
+        "rain_near": (150, 212, 250),
+        "water_surf_lo": (40, 120, 184),
+        "water_surf_hi": (148, 226, 252),
+        "water_deep_hi": (24, 74, 128),
+        "water_deep_lo": (7, 20, 46),
+        "bolt_core": (255, 255, 255),
+        "bolt_branch": (205, 232, 255),
+        "bolt_halo": (135, 175, 255),
+        "fog": (95, 118, 148),
+    },
+    "dusk": {
+        "sky_top_calm": (26, 18, 46),
+        "sky_top_storm": (12, 8, 24),
+        "sky_bot_calm": (86, 48, 64),
+        "sky_bot_storm": (34, 20, 36),
+        "flash_sky": (195, 165, 230),
+        "mtn": (28, 18, 36),
+        "cloud_hi": (106, 78, 108),
+        "cloud_lo": (34, 22, 42),
+        "cloud_glow": (235, 205, 255),
+        "rain_far": (110, 92, 136),
+        "rain_mid": (148, 134, 194),
+        "rain_near": (206, 192, 244),
+        "water_surf_lo": (66, 94, 156),
+        "water_surf_hi": (178, 184, 236),
+        "water_deep_hi": (38, 48, 94),
+        "water_deep_lo": (14, 14, 34),
+        "bolt_core": (255, 248, 255),
+        "bolt_branch": (228, 198, 255),
+        "bolt_halo": (172, 122, 238),
+        "fog": (130, 102, 136),
+    },
+    "dawn": {
+        "sky_top_calm": (22, 38, 56),
+        "sky_top_storm": (11, 20, 32),
+        "sky_bot_calm": (96, 82, 74),
+        "sky_bot_storm": (34, 36, 44),
+        "flash_sky": (210, 220, 235),
+        "mtn": (24, 34, 46),
+        "cloud_hi": (112, 114, 124),
+        "cloud_lo": (34, 42, 52),
+        "cloud_glow": (240, 238, 226),
+        "rain_far": (92, 114, 132),
+        "rain_mid": (132, 170, 196),
+        "rain_near": (188, 222, 240),
+        "water_surf_lo": (48, 122, 160),
+        "water_surf_hi": (166, 220, 234),
+        "water_deep_hi": (28, 74, 104),
+        "water_deep_lo": (10, 26, 40),
+        "bolt_core": (255, 255, 246),
+        "bolt_branch": (224, 238, 248),
+        "bolt_halo": (160, 198, 228),
+        "fog": (138, 152, 162),
+    },
+    "neon": {
+        "sky_top_calm": (16, 8, 34),
+        "sky_top_storm": (7, 4, 16),
+        "sky_bot_calm": (44, 14, 62),
+        "sky_bot_storm": (20, 8, 34),
+        "flash_sky": (190, 120, 255),
+        "mtn": (24, 10, 42),
+        "cloud_hi": (96, 52, 130),
+        "cloud_lo": (28, 12, 46),
+        "cloud_glow": (248, 150, 255),
+        "rain_far": (110, 62, 168),
+        "rain_mid": (74, 196, 240),
+        "rain_near": (110, 250, 255),
+        "water_surf_lo": (36, 134, 200),
+        "water_surf_hi": (100, 250, 248),
+        "water_deep_hi": (30, 44, 118),
+        "water_deep_lo": (12, 8, 42),
+        "bolt_core": (255, 255, 255),
+        "bolt_branch": (255, 132, 238),
+        "bolt_halo": (196, 78, 255),
+        "fog": (132, 74, 176),
+    },
+}
+THEME_ORDER = ("night", "dusk", "dawn", "neon")
 
 
 def clamp(v: float, lo: float, hi: float) -> float:
@@ -68,17 +161,25 @@ def add_rgb(c1: RGB, c2: RGB, scale: float = 1.0) -> RGB:
 
 
 # ---------------------------------------------------------------------------
-# Optional Procedural Thunder Audio (Zero-dependency PCM -> pw-play/paplay/aplay)
+# Procedural Storm Audio Engine (Rain + Wind Bed + Rolling Thunder)
 # ---------------------------------------------------------------------------
 
-class ThunderAudio:
-    """Synthesizes low-pass filtered rolling thunder cracks on demand."""
+class StormAudio:
+    """Zero-dependency procedural rain, wind & thunder synthesizer."""
 
     def __init__(self, enabled: bool = False) -> None:
-        self.enabled = enabled
+        self._enabled = False
         self.player: Optional[List[str]] = self._detect_player()
         self._lock = threading.Lock()
-        self._active = 0
+        self._active_thunder = 0
+        self._stop_event = threading.Event()
+        self._ambient_proc: Optional[subprocess.Popen[bytes]] = None
+        self._ambient_thread: Optional[threading.Thread] = None
+        # Live parameters updated by the simulator loop
+        self.intensity = 0.5
+        self.wind = 0.2
+        if enabled:
+            self.set_enabled(True)
 
     @staticmethod
     def _detect_player() -> Optional[List[str]]:
@@ -94,21 +195,127 @@ class ThunderAudio:
     def available(self) -> bool:
         return self.player is not None
 
+    @property
+    def enabled(self) -> bool:
+        return self._enabled and self.available
+
+    def set_enabled(self, state: bool) -> None:
+        if not self.available:
+            self._enabled = False
+            return
+        if state == self._enabled:
+            return
+        self._enabled = state
+        if state:
+            self._start_ambient()
+        else:
+            self._stop_ambient()
+
+    def close(self) -> None:
+        self._enabled = False
+        self._stop_ambient()
+
+    def _start_ambient(self) -> None:
+        self._stop_ambient()
+        self._stop_event.clear()
+        self._ambient_thread = threading.Thread(target=self._ambient_loop, daemon=True)
+        self._ambient_thread.start()
+
+    def _stop_ambient(self) -> None:
+        self._stop_event.set()
+        with self._lock:
+            proc = self._ambient_proc
+            self._ambient_proc = None
+        if proc is not None:
+            try:
+                if proc.stdin:
+                    proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                proc.terminate()
+                proc.wait(timeout=0.5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    def _ambient_loop(self) -> None:
+        if not self.player:
+            return
+        try:
+            proc = subprocess.Popen(
+                self.player,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            with self._lock:
+                self._ambient_proc = proc
+
+            rate = 22050
+            chunk_n = 2205  # 100ms chunks for responsive intensity/wind tracking
+            buf = bytearray(chunk_n * 2)
+            pack_into = struct.pack_into
+            rand = random.random
+
+            # Simple pink-ish rain filter + deep wind resonance filter
+            rain_lp = 0.0
+            rain_hp = 0.0
+            wind_lp1 = 0.0
+            wind_lp2 = 0.0
+            phase = 0.0
+
+            while not self._stop_event.is_set() and proc.poll() is None:
+                inten = clamp(self.intensity, 0.05, 1.0)
+                wmag = clamp(abs(self.wind), 0.0, 1.5)
+                rain_gain = lerp(900.0, 4600.0, inten ** 1.1)
+                wind_gain = lerp(250.0, 3800.0, clamp(wmag / 1.4, 0.0, 1.0) ** 1.4)
+                wind_alpha = lerp(0.015, 0.048, clamp(wmag / 1.4, 0.0, 1.0))
+
+                for i in range(chunk_n):
+                    n = rand() * 2.0 - 1.0
+                    # Soft pattering rain (band-shaped noise)
+                    rain_lp += 0.34 * (n - rain_lp)
+                    rain_hp += 0.04 * (rain_lp - rain_hp)
+                    rain_sig = (rain_lp - rain_hp) * rain_gain
+
+                    # Low howling wind swell
+                    phase += 0.00018
+                    swell = 0.65 + 0.35 * math.sin(phase)
+                    wind_lp1 += wind_alpha * (n - wind_lp1)
+                    wind_lp2 += (wind_alpha * 0.65) * (wind_lp1 - wind_lp2)
+                    wind_sig = wind_lp2 * wind_gain * swell
+
+                    s = int(rain_sig + wind_sig)
+                    if s > 32767:
+                        s = 32767
+                    elif s < -32768:
+                        s = -32768
+                    pack_into("<h", buf, i * 2, s)
+
+                if proc.stdin:
+                    proc.stdin.write(buf)
+                    proc.stdin.flush()
+        except Exception:
+            pass
+
     def play_thunder(self, proximity: float) -> None:
         if not self.enabled or not self.player:
             return
         with self._lock:
-            if self._active >= 2:
+            if self._active_thunder >= 2:
                 return
-            self._active += 1
+            self._active_thunder += 1
         t = threading.Thread(
-            target=self._synth_and_play,
+            target=self._synth_thunder,
             args=(clamp(proximity, 0.15, 1.0),),
             daemon=True,
         )
         t.start()
 
-    def _synth_and_play(self, proximity: float) -> None:
+    def _synth_thunder(self, proximity: float) -> None:
         try:
             rate = 22050
             duration = lerp(3.4, 2.2, proximity)
@@ -130,10 +337,7 @@ class ThunderAudio:
 
             for i in range(n):
                 u = i / n
-                if u < 0.02:
-                    env = u / 0.02
-                else:
-                    env = math.exp(-3.2 * (u - 0.02))
+                env = (u / 0.02) if u < 0.02 else math.exp(-3.2 * (u - 0.02))
                 for center, amp in sub_peaks:
                     d = (u - center) * 9.0
                     env += amp * math.exp(-(d * d))
@@ -163,12 +367,20 @@ class ThunderAudio:
             pass
         finally:
             with self._lock:
-                self._active = max(0, self._active - 1)
+                self._active_thunder = max(0, self._active_thunder - 1)
 
 
 # ---------------------------------------------------------------------------
 # Simulation Entities
 # ---------------------------------------------------------------------------
+
+@dataclass
+class Star:
+    x: int
+    y: int
+    phase: float
+    bright: float
+
 
 @dataclass
 class Cloud:
@@ -185,8 +397,53 @@ class Cloud:
 @dataclass
 class PineTree:
     x: int
-    height: int  # 2..4 rows
+    height: int
     phase: float
+
+
+@dataclass
+class Cabin:
+    x: int  # center column (width ~7 cols)
+
+
+@dataclass
+class SmokePuff:
+    x: float
+    y: float
+    age: float
+    max_age: float
+
+
+@dataclass
+class BlowingLeaf:
+    x: float
+    y: float
+    vx: float
+    vy: float
+    age: int
+    max_age: int
+    phase: float
+
+
+@dataclass
+class CascadeDrop:
+    """Water droplet arcing off a steep hillside ledge into a pool below."""
+    x: float
+    y: float
+    vx: float
+    vy: float
+    life: int
+
+
+@dataclass
+class MistPuff:
+    """Rising spray mist where waterfalls plunge into standing water."""
+    x: float
+    y: float
+    vx: float
+    vy: float
+    age: int
+    max_age: int
 
 
 @dataclass
@@ -219,7 +476,7 @@ class WindStreak:
 
 @dataclass
 class LightningStrike:
-    segments: List[Tuple[int, int, str, bool]]  # (x, y, char, is_core)
+    segments: List[Tuple[int, int, str, bool]]
     origin_x: int
     origin_y: int
     strike_x: int
@@ -228,6 +485,17 @@ class LightningStrike:
     max_age: int = 11
     double_flash_at: int = 4
     brightness: float = 1.0
+
+
+@dataclass
+class SheetFlash:
+    """In-cloud lightning glow pulsing inside a storm cloud bank."""
+    x: float
+    y: float
+    radius: float
+    age: int = 0
+    max_age: int = 10
+    brightness: float = 0.9
 
 
 @dataclass
@@ -253,14 +521,18 @@ class StormSimulator:
         initial_wind: Optional[float] = None,
         flat_ground: bool = False,
         show_hud: bool = True,
+        show_cabin: bool = True,
+        theme: str = "night",
         seed: Optional[int] = None,
-        audio: Optional[ThunderAudio] = None,
+        audio: Optional[StormAudio] = None,
     ) -> None:
         self.width = max(40, width)
         self.height = max(14, height)
         self.flat_ground = flat_ground
         self.show_hud = show_hud
-        self.audio = audio or ThunderAudio(enabled=False)
+        self.show_cabin = show_cabin
+        self.theme_idx = THEME_ORDER.index(theme) if theme in THEME_ORDER else 0
+        self.audio = audio or StormAudio(enabled=False)
         self.terrain_seed = seed if seed is not None else random.randint(1, 999999)
 
         # Weather state
@@ -277,52 +549,97 @@ class StormSimulator:
 
         self.paused = False
 
-        # Landscape & hydrology arrays (indexed by column x)
+        # Celestial & landscape
+        self.stars: List[Star] = []
+        self.moon_pos: Tuple[int, int] = (12, 3)
         self.bg_mountains: List[float] = []
         self.terrain: List[float] = []
         self.slope: List[float] = []
         self.water: List[float] = []
-        self.flux: List[float] = []     # smoothed horizontal runoff flow (+right, -left)
-        self.wetness: List[float] = []  # hillside soil moisture 0..1
+        self.flux: List[float] = []
+        self.wetness: List[float] = []
         self.wave: List[float] = []
         self.wave_v: List[float] = []
         self.trees: List[PineTree] = []
+        self.cabin: Optional[Cabin] = None
+        self.cabin_flicker = 0.0
 
         # Dynamic entities
         self.clouds: List[Cloud] = []
         self.raindrops: List[Raindrop] = []
         self.splashes: List[Splash] = []
         self.streaks: List[WindStreak] = []
+        self.smoke: List[SmokePuff] = []
+        self.leaves: List[BlowingLeaf] = []
+        self.cascade_drops: List[CascadeDrop] = []
+        self.mist_puffs: List[MistPuff] = []
         self.bolts: List[LightningStrike] = []
+        self.sheet_flashes: List[SheetFlash] = []
         self.thunders: List[ThunderEvent] = []
 
-        # Atmospheric effects
+        # Atmospheric state
         self.flash_level = 0.0
         self.flash_origin_x = self.width // 2
         self.shake_x = 0
         self.rumble_level = 0.0
         self.last_strike_dist: Optional[float] = None
 
+        self._init_sky()
         self._init_landscape()
         self._init_clouds()
         self._seed_initial_rain()
 
     @property
+    def theme_name(self) -> str:
+        return THEME_ORDER[self.theme_idx]
+
+    @property
+    def palette(self) -> Dict[str, RGB]:
+        return THEMES[self.theme_name]
+
+    @property
     def view_height(self) -> int:
         return self.height - (1 if self.show_hud else 0)
 
+    def cycle_theme(self) -> None:
+        self.theme_idx = (self.theme_idx + 1) % len(THEME_ORDER)
+
     def regenerate_landscape(self) -> None:
         self.terrain_seed = random.randint(1, 999999)
+        self._init_sky()
         self._init_landscape()
         self.splashes.clear()
         self.bolts.clear()
+        self.smoke.clear()
+        self.leaves.clear()
+        self.cascade_drops.clear()
+        self.mist_puffs.clear()
+
+    def _init_sky(self) -> None:
+        rng = random.Random(self.terrain_seed + 17)
+        vh = self.view_height
+        sky_h = max(4, int(vh * 0.45))
+        self.stars = []
+        count = max(10, (self.width * sky_h) // 90)
+        for _ in range(count):
+            self.stars.append(
+                Star(
+                    x=rng.randint(1, max(1, self.width - 2)),
+                    y=rng.randint(0, max(1, sky_h - 1)),
+                    phase=rng.uniform(0.0, math.tau),
+                    bright=rng.uniform(0.45, 1.0),
+                )
+            )
+        mx = rng.randint(max(6, int(self.width * 0.12)), max(7, int(self.width * 0.85)))
+        my = rng.randint(max(2, int(vh * 0.20)), max(4, int(vh * 0.38)))
+        self.moon_pos = (mx, my)
 
     def _init_landscape(self) -> None:
         w = self.width
         vh = self.view_height
         rng = random.Random(self.terrain_seed)
 
-        # Distant mountain range silhouette (visible in atmospheric perspective & flashes)
+        # Distant mountain range silhouette
         self.bg_mountains = [0.0] * w
         if not self.flat_ground:
             mp1 = rng.uniform(0, math.tau)
@@ -339,48 +656,37 @@ class StormSimulator:
                 )
                 self.bg_mountains[x] = lerp(min_mtn, max_mtn, clamp(ridge, 0.0, 1.0))
 
-        # Foreground sculpted hills with steep runoff slopes, a perched upper pocket & main valley
+        # Foreground sculpted hills + perched upper pocket + deep valley
         self.terrain = [1.2] * w
         if not self.flat_ground:
             max_hill = max(4.5, vh * 0.40)
             min_valley = max(1.2, vh * 0.05)
 
-            # Compose 3-4 smooth Gaussian hills + gentle undulations so valleys catch water cleanly
-            hills: List[Tuple[float, float, float]] = []
-            # Main left/side peak, central/offset ridge, and outer flank so there's a dramatic valley + perched shelf
             flip = rng.choice((False, True))
             centers = [
-                (rng.uniform(0.06, 0.18), rng.uniform(0.68, 0.96), rng.uniform(0.11, 0.17)),
-                (rng.uniform(0.32, 0.44), rng.uniform(0.34, 0.58), rng.uniform(0.09, 0.14)),
-                (rng.uniform(0.76, 0.92), rng.uniform(0.58, 0.88), rng.uniform(0.12, 0.19)),
+                (rng.uniform(0.07, 0.19), rng.uniform(0.70, 0.96), rng.uniform(0.11, 0.17)),
+                (rng.uniform(0.34, 0.46), rng.uniform(0.36, 0.58), rng.uniform(0.09, 0.14)),
+                (rng.uniform(0.76, 0.91), rng.uniform(0.60, 0.88), rng.uniform(0.12, 0.18)),
             ]
             if flip:
                 centers = [(1.0 - c, a, s) for (c, a, s) in centers]
-            hills.extend(centers)
 
-            # Carve a perched highland tarn (small bowl) into the tallest hill so it fills & cascades!
-            tall_c = hills[0][0]
+            tall_c = centers[0][0]
             tarn_c = clamp(tall_c + (0.06 if tall_c < 0.5 else -0.06), 0.10, 0.90)
-
             p1 = rng.uniform(0, math.tau)
             p2 = rng.uniform(0, math.tau)
 
             for x in range(w):
                 u = x / max(1, w - 1)
                 h = 0.0
-                for hc, amp, sigma in hills:
+                for hc, amp, sigma in centers:
                     d = (u - hc) / sigma
                     h += amp * math.exp(-0.5 * d * d)
-                # Subtle natural micro-undulation
-                h += 0.06 * math.sin(u * math.tau * 4.5 + p1) + 0.03 * math.cos(u * math.tau * 9.0 + p2)
-                # Carve a slight upper pocket on the main hill flank
+                h += 0.055 * math.sin(u * math.tau * 4.5 + p1) + 0.03 * math.cos(u * math.tau * 9.0 + p2)
                 td = (u - tarn_c) / 0.045
-                h -= 0.16 * math.exp(-0.5 * td * td)
-
-                h = clamp(h, 0.0, 1.05)
+                h -= 0.17 * math.exp(-0.5 * td * td)
                 self.terrain[x] = lerp(min_valley, max_hill, clamp(h, 0.0, 1.0))
 
-            # Light smoothing pass to eliminate noisy spikes while keeping crisp hill slopes
             smoothed = self.terrain[:]
             for x in range(1, w - 1):
                 smoothed[x] = 0.2 * self.terrain[x - 1] + 0.6 * self.terrain[x] + 0.2 * self.terrain[x + 1]
@@ -388,7 +694,7 @@ class StormSimulator:
         else:
             self.terrain = [1.5] * w
 
-        # Precompute terrain slope (derivative) per column
+        # Precompute terrain slope
         self.slope = [0.0] * w
         for x in range(w):
             l = self.terrain[x - 1] if x > 0 else self.terrain[x]
@@ -401,7 +707,34 @@ class StormSimulator:
         self.wave = [0.0] * w
         self.wave_v = [0.0] * w
 
-        # Place pine trees on elevated hills / ridges (avoiding the lowest valley floor)
+        # Find a cozy elevated perch for the hillside cabin
+        self.cabin = None
+        if not self.flat_ground and vh >= 20 and w >= 55:
+            t_min = min(self.terrain)
+            t_max = max(self.terrain)
+            t_span = max(0.5, t_max - t_min)
+            best_score = -1.0
+            best_cx = -1
+            for cx in range(10, w - 10):
+                rel_h = (self.terrain[cx] - t_min) / t_span
+                if not (0.42 <= rel_h <= 0.88):
+                    continue
+                # Prefer a relatively level 5-column knoll
+                local_span = max(self.terrain[cx - 2 : cx + 3]) - min(self.terrain[cx - 2 : cx + 3])
+                if local_span > 1.0:
+                    continue
+                score = (1.0 - local_span) * 2.0 + (1.0 - abs(rel_h - 0.68))
+                if score > best_score:
+                    best_score = score
+                    best_cx = cx
+            if best_cx >= 0:
+                self.cabin = Cabin(x=best_cx)
+                # Gently level the 5-column cabin foundation pad
+                pad_h = self.terrain[best_cx]
+                for px in range(best_cx - 2, best_cx + 3):
+                    self.terrain[px] = lerp(self.terrain[px], pad_h, 0.75)
+
+        # Place ridge pine trees (keeping clear of the cabin)
         self.trees = []
         if not self.flat_ground and vh >= 18:
             t_min = min(self.terrain)
@@ -409,9 +742,11 @@ class StormSimulator:
             t_span = max(0.5, t_max - t_min)
             x = rng.randint(3, 7)
             while x < w - 4:
+                if self.cabin and abs(x - self.cabin.x) <= 5:
+                    x += 2
+                    continue
                 rel_h = (self.terrain[x] - t_min) / t_span
-                # Favor mid-to-upper hillsides and ridges, not too steep
-                if rel_h > 0.35 and abs(self.slope[x]) < 0.55 and rng.random() < 0.55:
+                if rel_h > 0.34 and abs(self.slope[x]) < 0.55 and rng.random() < 0.58:
                     th = rng.choice((2, 3, 3, 4)) if rel_h > 0.55 else rng.choice((2, 3))
                     self.trees.append(PineTree(x=x, height=th, phase=rng.uniform(0, math.tau)))
                     x += rng.randint(4, 9)
@@ -427,6 +762,7 @@ class StormSimulator:
         old_water = self.water
         self.width = new_w
         self.height = new_h
+        self._init_sky()
         self._init_landscape()
         if old_water and old_w > 0:
             cap = self.view_height * 0.28
@@ -436,7 +772,10 @@ class StormSimulator:
         self._init_clouds()
         self.raindrops = [r for r in self.raindrops if 0 <= r.x < new_w and r.y < self.view_height]
         self.bolts.clear()
+        self.sheet_flashes.clear()
         self.splashes.clear()
+        self.cascade_drops.clear()
+        self.mist_puffs.clear()
 
     def _make_cloud(self, layer: int, x: Optional[float] = None) -> Cloud:
         vh = self.view_height
@@ -475,7 +814,6 @@ class StormSimulator:
             self.clouds.append(self._make_cloud(1))
 
     def _seed_initial_rain(self) -> None:
-        vh = self.view_height
         target = self._target_raindrops() // 2
         for _ in range(target):
             layer = random.choices([0, 1, 2], weights=[0.35, 0.40, 0.25])[0]
@@ -494,8 +832,8 @@ class StormSimulator:
 
     def _target_raindrops(self) -> int:
         area = self.width * self.view_height
-        density = lerp(0.016, 0.095, self.intensity ** 1.15)
-        return max(14, int(area * density))
+        density = lerp(0.014, 0.095, self.intensity ** 1.15)
+        return max(12, int(area * density))
 
     def cloud_deck_bottom(self, x: int) -> float:
         bottom = max(2.0, self.view_height * 0.13)
@@ -511,8 +849,32 @@ class StormSimulator:
         total_h = self.terrain[ix] + self.water[ix] + self.wave[ix]
         return self.view_height - total_h
 
+    def trigger_sheet_lightning(self) -> None:
+        """Internal cloud-to-cloud glow pulse with distant muffled thunder."""
+        fg_clouds = [c for c in self.clouds if 2 <= c.x <= self.width - 3]
+        if not fg_clouds:
+            return
+        c = random.choice(fg_clouds)
+        self.sheet_flashes.append(
+            SheetFlash(x=c.x, y=c.y, radius=c.rx * 1.4, max_age=random.randint(8, 13), brightness=0.85)
+        )
+        self.flash_level = max(self.flash_level, 0.42)
+        self.flash_origin_x = int(clamp(c.x, 0, self.width - 1))
+
+        dist_km = random.uniform(2.2, 4.8)
+        proximity = clamp(1.0 - dist_km / 5.4, 0.16, 0.55)
+        self.last_strike_dist = dist_km
+        self.thunders.append(
+            ThunderEvent(
+                trigger_time=time.monotonic() + clamp(dist_km * 0.52, 0.6, 2.5),
+                proximity=proximity,
+                distance_km=dist_km,
+                duration=lerp(3.6, 2.5, proximity),
+            )
+        )
+
     def trigger_lightning(self, forced: bool = False) -> None:
-        """Spawn a jagged branching lightning bolt targeting hills, ridges, or pools."""
+        """Spawn a jagged branching ground strike preferring nearby ridges."""
         vh = self.view_height
         fg_clouds = [c for c in self.clouds if c.layer == 1 and 4 <= c.x <= self.width - 5]
         if fg_clouds:
@@ -523,7 +885,6 @@ class StormSimulator:
             ox = random.randint(4, max(4, self.width - 5))
             oy = max(1, int(vh * 0.13))
 
-        # Lightning naturally prefers nearby higher ridges / peaks
         best_x = ox
         best_h = self.terrain[ox]
         for tx in range(max(2, ox - 12), min(self.width - 2, ox + 13)):
@@ -538,17 +899,15 @@ class StormSimulator:
 
         while y < target_y:
             dx = random.choices([-2, -1, 0, 1, 2], weights=[0.10, 0.30, 0.20, 0.30, 0.10])[0]
-            # Slight electrostatic attraction toward taller nearby ridge
             if random.random() < 0.30 and best_x != int(x):
                 dx += 1 if best_x > int(x) else -1
             nx = int(clamp(x + dx, 1, self.width - 2))
             ch = "╲" if nx > int(x) else ("╱" if nx < int(x) else "│")
             segments.append((int(x), y, ch, True))
             if abs(nx - int(x)) >= 2:
-                mid = (nx + int(x)) // 2
-                segments.append((mid, y, ch, True))
+                segments.append(((nx + int(x)) // 2, y, ch, True))
 
-            if y > oy + 1 and y < target_y - 3 and random.random() < 0.22:
+            if y > oy + 1 and y < target_y - 3 and random.random() < 0.24:
                 bx = float(nx)
                 by = y + 1
                 bdir = -1 if random.random() < 0.5 else 1
@@ -590,10 +949,15 @@ class StormSimulator:
         self.flash_level = 1.0
         self.flash_origin_x = ox
 
-        dist_km = random.uniform(0.3, 1.4) if forced else random.uniform(0.35, 3.8)
+        dist_km = random.uniform(0.3, 1.3) if forced else random.uniform(0.35, 3.6)
         proximity = clamp(1.05 - (dist_km / 4.2), 0.2, 1.0)
-        delay = clamp(dist_km * 0.55, 0.12, 2.2)
+        delay = clamp(dist_km * 0.55, 0.12, 2.1)
         self.last_strike_dist = dist_km
+
+        # Very close strikes momentarily flicker the hillside cabin's lights!
+        if proximity > 0.72 and self.cabin is not None:
+            self.cabin_flicker = 0.65
+
         self.thunders.append(
             ThunderEvent(
                 trigger_time=time.monotonic() + delay,
@@ -621,8 +985,8 @@ class StormSimulator:
 
         # 1. Storm intensity & organic gusting wind
         if self.auto_cycle:
-            cycle = 0.58 + 0.36 * math.sin(self.sim_time * 0.08) + 0.10 * math.sin(self.sim_time * 0.23 + 1.3)
-            self.intensity = clamp(cycle, 0.12, 1.0)
+            cycle = 0.56 + 0.38 * math.sin(self.sim_time * 0.08) + 0.10 * math.sin(self.sim_time * 0.23 + 1.3)
+            self.intensity = clamp(cycle, 0.10, 1.0)
         else:
             self.intensity = self.manual_intensity
 
@@ -638,6 +1002,13 @@ class StormSimulator:
         base_wave = 0.22 * math.sin(self.sim_time * 0.19)
         self.wind = clamp(self.wind_bias * (0.65 + 0.65 * self.intensity) + base_wave + self.gust, -1.6, 1.6)
 
+        # Feed live weather params to ambient audio engine
+        self.audio.intensity = self.intensity
+        self.audio.wind = self.wind
+
+        if self.cabin_flicker > 0.0:
+            self.cabin_flicker = max(0.0, self.cabin_flicker - dt)
+
         # 2. Move parallax clouds
         for c in self.clouds:
             drift = (self.wind * 4.5 + (0.9 if self.wind >= 0 else -0.9)) * c.speed_mult * dt
@@ -648,7 +1019,48 @@ class StormSimulator:
             elif c.x < -margin:
                 c.x = w + margin
 
-        # 3. Wind mist streaks during strong gusts
+        # 3. Cabin chimney smoke whipped by wind
+        if self.show_cabin and self.cabin is not None:
+            cx = self.cabin.x + 2
+            cy = vh - self.terrain[self.cabin.x] - 3.0
+            if random.random() < 0.38:
+                self.smoke.append(SmokePuff(x=float(cx), y=cy, age=0.0, max_age=random.uniform(1.3, 2.2)))
+        next_smoke: List[SmokePuff] = []
+        for sp in self.smoke:
+            sp.age += dt
+            if sp.age < sp.max_age:
+                sp.y -= lerp(2.2, 0.7, sp.age / sp.max_age) * dt
+                sp.x += (self.wind * 8.5 + math.sin(self.sim_time * 4.0 + sp.age * 5.0) * 0.9) * dt
+                next_smoke.append(sp)
+        self.smoke = next_smoke
+
+        # 4. Wind-blown leaves stripped from ridge pines during strong gusts
+        if abs(self.wind) > 0.65 and self.trees and len(self.leaves) < 16:
+            if random.random() < (abs(self.wind) - 0.55) * 0.35:
+                tr = random.choice(self.trees)
+                ty = max(2.0, vh - self.terrain[tr.x] - tr.height)
+                self.leaves.append(
+                    BlowingLeaf(
+                        x=float(tr.x),
+                        y=ty,
+                        vx=self.wind * random.uniform(10.0, 20.0),
+                        vy=random.uniform(-1.5, 2.5),
+                        age=0,
+                        max_age=random.randint(24, 52),
+                        phase=random.uniform(0.0, math.tau),
+                    )
+                )
+        next_leaves: List[BlowingLeaf] = []
+        for lf in self.leaves:
+            lf.age += 1
+            lf.x += lf.vx * dt
+            lf.y += (lf.vy + math.sin(self.sim_time * 7.0 + lf.phase) * 3.0) * dt
+            ix = int(lf.x)
+            if lf.age < lf.max_age and 0 <= ix < w and lf.y < self.surface_y(ix):
+                next_leaves.append(lf)
+        self.leaves = next_leaves
+
+        # 5. Wind mist streaks during strong gusts
         if abs(self.wind) > 0.65 and random.random() < (abs(self.wind) - 0.55) * 0.45:
             sx = 0.0 if self.wind > 0 else float(w - 1)
             sy = random.uniform(max(3, vh * 0.20), max(4, vh * 0.72))
@@ -670,7 +1082,7 @@ class StormSimulator:
                 next_streaks.append(s)
         self.streaks = next_streaks
 
-        # 4. Spawn & advance rain
+        # 6. Spawn & advance rain
         target_drops = self._target_raindrops()
         spawn_budget = max(2, int((target_drops - len(self.raindrops)) * 0.35) + int(self.intensity * 10))
         if len(self.raindrops) < target_drops:
@@ -680,7 +1092,9 @@ class StormSimulator:
                 pad = int(abs(self.wind) * vh * 0.55)
                 rx = random.uniform(-pad, w - 1) if self.wind >= 0 else random.uniform(0, w - 1 + pad)
                 ry = self.cloud_deck_bottom(int(clamp(rx, 0, w - 1))) - random.uniform(0.0, 1.5)
-                self.raindrops.append(Raindrop(x=rx, y=max(1.0, ry), layer=layer, vy=vy, vx_jitter=random.uniform(-0.10, 0.10)))
+                self.raindrops.append(
+                    Raindrop(x=rx, y=max(1.0, ry), layer=layer, vy=vy, vx_jitter=random.uniform(-0.10, 0.10))
+                )
 
         next_drops: List[Raindrop] = []
         wind_mult = (0.55, 0.90, 1.25)
@@ -694,7 +1108,6 @@ class StormSimulator:
             if 0 <= ix < w:
                 surf = self.surface_y(ix)
                 if drop.y >= surf:
-                    # Rain saturates hillside soil and builds surface runoff / pools
                     gain = (0.015, 0.028, 0.044)[drop.layer] * (0.65 + 0.70 * self.intensity)
                     self.wetness[ix] = min(1.0, self.wetness[ix] + gain * 1.4)
                     if self.terrain[ix] + self.water[ix] < max_total_h:
@@ -703,7 +1116,7 @@ class StormSimulator:
                     if self.water[ix] > 0.18:
                         self.wave_v[ix] -= (0.04, 0.08, 0.13)[drop.layer]
 
-                    if drop.layer >= 1 and random.random() < (0.32 if drop.layer == 1 else 0.65):
+                    if drop.layer >= 1 and random.random() < (0.30 if drop.layer == 1 else 0.62):
                         self.splashes.append(Splash(x=drop.x, y=surf, age=0, max_age=random.randint(2, 4)))
                     continue
                 next_drops.append(drop)
@@ -712,17 +1125,15 @@ class StormSimulator:
                     next_drops.append(drop)
         self.raindrops = next_drops
 
-        # 5. Update splashes
+        # 7. Update splashes
         self.splashes = [Splash(s.x, s.y, s.age + 1, s.max_age, s.big) for s in self.splashes if s.age + 1 < s.max_age]
 
-        # 6. Downhill Runoff, Cascades & Shallow-Water Basin Physics
+        # 8. Downhill Runoff, Arcing Cascades & Shallow-Water Basin Physics
         water = self.water
         terrain = self.terrain
         wetness = self.wetness
         frame_flux = [0.0] * w
 
-        # 6 fast gravity-driven flow iterations per frame so water runs briskly down hills
-        # and pools level out smoothly in valleys!
         for _ in range(6):
             new_water = water[:]
             for x in range(w):
@@ -739,7 +1150,6 @@ class StormSimulator:
                 total_out = out_l + out_r
 
                 if total_out > 0.0:
-                    # Steeper gradients drive faster downhill runoff; cap at available column water
                     avail = min(wx * 0.48, total_out * 0.34)
                     if out_l > 0.0:
                         fl = avail * (out_l / total_out)
@@ -755,17 +1165,70 @@ class StormSimulator:
                         frame_flux[x + 1] += fr * 0.5
             water = new_water
 
-        # Smooth directional flux for animated downhill streams & cascades
         for x in range(w):
             self.flux[x] = self.flux[x] * 0.62 + frame_flux[x] * 0.38
-            if abs(self.flux[x]) > 0.012:
+            abs_f = abs(self.flux[x])
+            if abs_f > 0.012:
                 wetness[x] = min(1.0, wetness[x] + 0.08)
 
-            # Spawn foam/mist splash where a fast cascade plunges into a standing pool!
-            if abs(self.flux[x]) > 0.045 and water[x] > 0.25 and random.random() < 0.22:
-                self.splashes.append(Splash(x=float(x), y=self.surface_y(x), age=0, max_age=2))
+            # Spawn arcing waterfall droplets off steep ledges!
+            if abs_f > 0.028 and abs(self.slope[x]) > 0.42 and len(self.cascade_drops) < 35:
+                if random.random() < min(0.45, abs_f * 6.0):
+                    direction = 1.0 if self.flux[x] > 0 else -1.0
+                    self.cascade_drops.append(
+                        CascadeDrop(
+                            x=float(x),
+                            y=self.surface_y(x) - 0.2,
+                            vx=direction * random.uniform(3.5, 7.5),
+                            vy=random.uniform(-0.8, 0.8),
+                            life=0,
+                        )
+                    )
 
-        # Slow evaporation, soil absorption, and gentle edge outflow so basins reach natural equilibrium
+            # Rising cascade mist where fast streams plunge into standing pools
+            if abs_f > 0.040 and water[x] > 0.25:
+                if random.random() < 0.20:
+                    self.splashes.append(Splash(x=float(x), y=self.surface_y(x), age=0, max_age=2))
+                if len(self.mist_puffs) < 28 and random.random() < 0.22:
+                    self.mist_puffs.append(
+                        MistPuff(
+                            x=float(x) + random.uniform(-0.8, 0.8),
+                            y=self.surface_y(x) - 0.5,
+                            vx=self.wind * 2.5 + random.uniform(-1.0, 1.0),
+                            vy=random.uniform(-2.6, -1.2),
+                            age=0,
+                            max_age=random.randint(6, 12),
+                        )
+                    )
+
+        # Advance arcing waterfall droplets
+        next_cdrops: List[CascadeDrop] = []
+        for cd in self.cascade_drops:
+            cd.life += 1
+            cd.vy += 26.0 * dt
+            cd.x += cd.vx * dt
+            cd.y += cd.vy * dt
+            ix = int(cd.x)
+            if 0 <= ix < w and cd.life < 28:
+                if cd.y >= self.surface_y(ix):
+                    if water[ix] > 0.15:
+                        self.wave_v[ix] -= 0.08
+                    self.splashes.append(Splash(x=cd.x, y=self.surface_y(ix), age=0, max_age=2))
+                else:
+                    next_cdrops.append(cd)
+        self.cascade_drops = next_cdrops
+
+        # Advance waterfall spray mist
+        next_mist: List[MistPuff] = []
+        for mp in self.mist_puffs:
+            mp.age += 1
+            mp.x += mp.vx * dt
+            mp.y += mp.vy * dt
+            if mp.age < mp.max_age and 0 <= mp.x < w and mp.y >= 1:
+                next_mist.append(mp)
+        self.mist_puffs = next_mist
+
+        # Slow evaporation, soil drying, and gentle edge outflow
         evap = lerp(0.011, 0.0016, self.intensity) * dt
         dry_rate = lerp(0.04, 0.003, self.intensity) * dt
         water[0] = max(0.0, water[0] - water[0] * 0.14 * dt)
@@ -780,7 +1243,7 @@ class StormSimulator:
                 wetness[x] = min(1.0, wetness[x] + 0.05)
         self.water = water
 
-        # 7. 1D damped surface waves in pooled water
+        # 9. 1D damped surface waves in pooled water
         wave = self.wave
         wave_v = self.wave_v
         new_wave = wave[:]
@@ -797,18 +1260,20 @@ class StormSimulator:
             if wind_chop > 0.01:
                 phase = x * 0.42 - self.sim_time * (3.5 + self.wind * 5.0)
                 accel += math.sin(phase) * wind_chop * 0.18
-            # Incoming cascade churns the edge of a pool
             if abs(self.flux[x]) > 0.03:
                 accel += math.sin(self.sim_time * 18.0 + x) * min(0.18, abs(self.flux[x]) * 2.0)
             wave_v[x] = (wave_v[x] + accel) * 0.88
             new_wave[x] = clamp(wave[x] + wave_v[x], -0.42, 0.42)
         self.wave = new_wave
 
-        # 8. Lightning spawning & double-flash decay
-        if self.intensity > 0.30 and not self.bolts:
-            prob_per_sec = ((self.intensity - 0.28) ** 2.1) * 0.42
+        # 10. Ground lightning & internal sheet-lightning pulses
+        if self.intensity > 0.30 and not self.bolts and not self.sheet_flashes:
+            prob_per_sec = ((self.intensity - 0.28) ** 2.0) * 0.48
             if random.random() < prob_per_sec * dt:
-                self.trigger_lightning(forced=False)
+                if random.random() < 0.35:
+                    self.trigger_sheet_lightning()
+                else:
+                    self.trigger_lightning(forced=False)
 
         next_bolts: List[LightningStrike] = []
         for b in self.bolts:
@@ -822,9 +1287,19 @@ class StormSimulator:
                 next_bolts.append(b)
         self.bolts = next_bolts
 
+        next_sheets: List[SheetFlash] = []
+        for sf in self.sheet_flashes:
+            sf.age += 1
+            # Pulsing internal flicker
+            pulse = 1.0 if sf.age in (1, 4) else (0.55 if sf.age == 2 else max(0.0, 1.0 - sf.age / sf.max_age))
+            sf.brightness = pulse * 0.88
+            if sf.age < sf.max_age:
+                next_sheets.append(sf)
+        self.sheet_flashes = next_sheets
+
         self.flash_level = max(0.0, self.flash_level - dt * 3.4)
 
-        # 9. Delayed thunder rumbles & close-strike micro screen shake
+        # 11. Delayed thunder rumbles & close-strike micro screen shake
         self.shake_x = 0
         self.rumble_level = 0.0
         next_thunders: List[ThunderEvent] = []
@@ -849,7 +1324,7 @@ class StormSimulator:
         self.thunders = next_thunders
 
     # -----------------------------------------------------------------------
-    # Frame Rendering (Single-write True-Color ANSI Buffer)
+    # Frame Rendering
     # -----------------------------------------------------------------------
 
     def _rain_char(self, layer: int) -> str:
@@ -879,15 +1354,16 @@ class StormSimulator:
         vh = self.view_height
         flash = self.flash_level
         intensity = self.intensity
+        pal = self.palette
 
         chars = [[" "] * w for _ in range(vh)]
         fgs: List[List[RGB]] = [[(180, 200, 220)] * w for _ in range(vh)]
         bgs: List[List[RGB]] = [[(10, 14, 24)] * w for _ in range(vh)]
 
-        # 1. Sky background gradient
-        sky_top = lerp_rgb((14, 20, 36), (6, 9, 18), intensity)
-        sky_bot = lerp_rgb((24, 34, 54), (13, 18, 30), intensity)
-        flash_sky = (155, 175, 220)
+        # 1. Sky gradient (theme-aware + lightning illumination)
+        sky_top = lerp_rgb(pal["sky_top_calm"], pal["sky_top_storm"], intensity)
+        sky_bot = lerp_rgb(pal["sky_bot_calm"], pal["sky_bot_storm"], intensity)
+        flash_sky = pal["flash_sky"]
 
         for y in range(vh):
             t = y / max(1, vh - 1)
@@ -898,15 +1374,33 @@ class StormSimulator:
             for x in range(w):
                 row_bg[x] = base_bg
 
-        # 2. Distant misty mountain range silhouette (backlit dramatically on lightning!)
+        # 2. Faint twinkling stars & pale moon when storm eases (occluded by clouds later!)
+        celestial_vis = clamp(1.0 - (intensity - 0.15) * 1.9, 0.0, 1.0)
+        if celestial_vis > 0.05:
+            for st in self.stars:
+                if 0 <= st.x < w and 0 <= st.y < vh:
+                    twinkle = 0.65 + 0.35 * math.sin(self.sim_time * 2.4 + st.phase)
+                    vis = celestial_vis * st.bright * twinkle
+                    if vis > 0.18:
+                        chars[st.y][st.x] = "·" if vis < 0.65 else "✦"
+                        fgs[st.y][st.x] = lerp_rgb(bgs[st.y][st.x], (220, 232, 255), vis)
+            mx, my = self.moon_pos
+            if 1 <= mx < w - 1 and 0 <= my < vh:
+                moon_col = lerp_rgb(bgs[my][mx], (242, 238, 210), celestial_vis * 0.92)
+                chars[my][mx] = "☾"
+                fgs[my][mx] = moon_col
+                # Soft lunar halo
+                for dx in (-1, 1):
+                    bgs[my][mx + dx] = lerp_rgb(bgs[my][mx + dx], (160, 172, 200), celestial_vis * 0.22)
+
+        # 3. Distant misty mountain range silhouette (backlit dramatically on lightning)
         if not self.flat_ground:
-            mtn_col = lerp_rgb((17, 23, 38), (11, 15, 26), intensity)
+            mtn_col = lerp_rgb(pal["mtn"], (8, 10, 18), intensity * 0.45)
             if flash > 0.02:
-                # Dark dramatic silhouette against bright lightning sky, with faint silver rim
-                mtn_rim = lerp_rgb((42, 54, 82), (95, 118, 165), flash)
-                mtn_col = lerp_rgb(mtn_col, (24, 32, 52), flash * 0.5)
+                mtn_rim = lerp_rgb((46, 56, 84), pal["flash_sky"], flash * 0.62)
+                mtn_col = lerp_rgb(mtn_col, (26, 34, 54), flash * 0.45)
             else:
-                mtn_rim = add_rgb(mtn_col, (8, 12, 18), 0.7)
+                mtn_rim = add_rgb(mtn_col, (10, 14, 20), 0.7)
 
             for x in range(w):
                 mh = self.bg_mountains[x]
@@ -923,7 +1417,30 @@ class StormSimulator:
                 for y in range(max(0, m_row + 1), vh):
                     bgs[y][x] = mtn_col
 
-        # 3. Volumetric layered clouds
+        # 4. Drifting low valley fog bank hovering above mountain valleys & pools
+        if not self.flat_ground:
+            fog_col = pal["fog"]
+            if flash > 0.04:
+                fog_col = lerp_rgb(fog_col, (215, 232, 255), flash * 0.65)
+            fog_strength = lerp(0.32, 0.18, clamp(abs(self.wind) / 1.4, 0.0, 1.0))
+            t_min = min(self.terrain)
+            for x in range(w):
+                surf = self.surface_y(x)
+                # Fog settles primarily in lower hollows and above standing water
+                in_valley = clamp(1.0 - (self.terrain[x] - t_min) / max(3.5, vh * 0.20), 0.0, 1.0)
+                if in_valley < 0.20 and self.water[x] < 0.3:
+                    continue
+                drift = math.sin(x * 0.11 - self.sim_time * (0.45 + self.wind * 0.8))
+                local_fog = fog_strength * max(in_valley, min(1.0, self.water[x] * 0.5)) * (0.65 + 0.35 * drift)
+                base_y = int(math.floor(surf))
+                for dy in range(1, 5):
+                    fy = base_y - dy
+                    if 2 <= fy < vh:
+                        alpha = local_fog * (1.0 - (dy - 1) * 0.25)
+                        if alpha > 0.03:
+                            bgs[fy][x] = lerp_rgb(bgs[fy][x], fog_col, alpha)
+
+        # 5. Volumetric layered storm clouds (with sheet-lightning internal glow!)
         cloud_max_y = min(vh - 4, max(4, int(vh * 0.32)))
         for layer in (0, 1):
             for c in self.clouds:
@@ -935,7 +1452,13 @@ class StormSimulator:
                 max_y = min(cloud_max_y, int(c.y + c.ry * 1.4))
 
                 dist_flash = abs(c.x - self.flash_origin_x) / max(12.0, w * 0.35)
-                local_flash = flash * clamp(1.15 - dist_flash * 0.75, 0.25, 1.0)
+                local_flash = flash * clamp(1.15 - dist_flash * 0.75, 0.22, 1.0)
+
+                # Add internal sheet-lightning glow if a sheet flash is inside/near this cloud
+                for sf in self.sheet_flashes:
+                    d_sf = math.hypot(c.x - sf.x, (c.y - sf.y) * 2.5) / max(8.0, sf.radius)
+                    if d_sf < 1.2:
+                        local_flash = max(local_flash, sf.brightness * (1.0 - d_sf * 0.75))
 
                 for y in range(min_y, max_y + 1):
                     for x in range(min_x, max_x + 1):
@@ -946,21 +1469,20 @@ class StormSimulator:
                             dist2 = nx * nx + ny * ny
                             if dist2 < 1.0:
                                 d_sum += 1.0 - dist2
-                        if d_sum < 0.22:
+                        if d_sum < lerp(0.42, 0.20, intensity):
                             continue
 
-                        val = d_sum * c.density
+                        val = d_sum * c.density * lerp(0.62, 1.12, intensity)
                         vert = clamp((y - (c.y - c.ry)) / max(1.0, c.ry * 2.0), 0.0, 1.0)
                         if layer == 0:
-                            base_c = lerp_rgb((66, 76, 98), (34, 40, 56), vert)
-                            base_c = lerp_rgb(base_c, (22, 26, 38), intensity * 0.55)
+                            base_c = lerp_rgb(lerp_rgb(pal["cloud_hi"], pal["cloud_lo"], 0.25), pal["cloud_lo"], vert)
+                            base_c = lerp_rgb(base_c, (16, 20, 32), intensity * 0.50)
                         else:
-                            base_c = lerp_rgb((82, 92, 114), (26, 31, 46), vert)
-                            base_c = lerp_rgb(base_c, (16, 20, 32), intensity * 0.6)
+                            base_c = lerp_rgb(pal["cloud_hi"], pal["cloud_lo"], vert)
+                            base_c = lerp_rgb(base_c, (12, 16, 28), intensity * 0.55)
 
                         if local_flash > 0.02:
-                            glow = (210, 224, 255) if vert > 0.45 else (180, 198, 245)
-                            base_c = lerp_rgb(base_c, glow, local_flash * (0.78 if layer == 1 else 0.55))
+                            base_c = lerp_rgb(base_c, pal["cloud_glow"], local_flash * (0.82 if layer == 1 else 0.58))
 
                         if val > 0.85:
                             glyph = "█"
@@ -974,23 +1496,23 @@ class StormSimulator:
                         chars[y][x] = glyph
                         fgs[y][x] = base_c
 
-        # 4. Wind mist streaks
+        # 6. Wind mist streaks
         for s in self.streaks:
             iy = int(s.y)
             if 0 <= iy < vh:
                 fade = math.sin((s.life / max(1, s.max_life)) * math.pi)
-                col = lerp_rgb(bgs[iy][int(clamp(s.x, 0, w - 1))], (160, 195, 225), fade * 0.45)
+                col = lerp_rgb(bgs[iy][int(clamp(s.x, 0, w - 1))], (175, 205, 232), fade * 0.45)
                 for k in range(s.length):
                     ix = int(s.x) - (k if s.speed > 0 else -k)
                     if 0 <= ix < w and chars[iy][ix] == " ":
                         chars[iy][ix] = "~" if (k % 3 == 0) else "-"
                         fgs[iy][ix] = col
 
-        # 5. Far & Mid Raindrops (behind foreground hills & trees)
+        # 7. Far & Mid Raindrops
         rain_colors = (
-            lerp_rgb((65, 92, 128), (160, 190, 230), flash * 0.7),
-            lerp_rgb((95, 148, 200), (205, 228, 255), flash * 0.75),
-            lerp_rgb((145, 208, 248), (240, 248, 255), flash * 0.8),
+            lerp_rgb(pal["rain_far"], (185, 210, 240), flash * 0.7),
+            lerp_rgb(pal["rain_mid"], (215, 235, 255), flash * 0.75),
+            lerp_rgb(pal["rain_near"], (244, 250, 255), flash * 0.8),
         )
         for drop in self.raindrops:
             if drop.layer == 2:
@@ -1003,24 +1525,32 @@ class StormSimulator:
                 chars[iy][ix] = self._rain_char(drop.layer)
                 fgs[iy][ix] = rain_colors[drop.layer]
 
-        # 6. Wind-swaying ridge pine trees
-        tree_foliage = lerp_rgb((22, 48, 36), (14, 30, 26), intensity * 0.6)
-        tree_trunk = (38, 30, 24)
+        # 8. Chimney smoke wisps from hillside cabin
+        for sp in self.smoke:
+            ix = int(sp.x)
+            iy = int(sp.y)
+            if 0 <= ix < w and 0 <= iy < vh and chars[iy][ix] == " ":
+                u = sp.age / sp.max_age
+                glyph = "░" if u < 0.45 else ("·" if u < 0.8 else ".")
+                col = lerp_rgb((150, 160, 178), bgs[iy][ix], u * 0.85)
+                chars[iy][ix] = glyph
+                fgs[iy][ix] = col
+
+        # 9. Wind-swaying ridge pine trees
+        tree_foliage = lerp_rgb((22, 50, 38), (13, 30, 26), intensity * 0.6)
+        tree_trunk = (40, 30, 24)
         if flash > 0.05:
-            tree_foliage = lerp_rgb(tree_foliage, (48, 72, 74), flash * 0.65)
+            tree_foliage = lerp_rgb(tree_foliage, (54, 80, 82), flash * 0.65)
         for tr in self.trees:
             tx = tr.x
             if tx < 1 or tx >= w - 1:
                 continue
             base_y = int(math.floor(vh - self.terrain[tx]))
-            # Subtle wind sway at treetop
             sway_f = self.wind * 0.55 + math.sin(self.sim_time * 3.8 + tr.phase) * abs(self.wind) * 0.35
             sway = 1 if sway_f > 0.55 else (-1 if sway_f < -0.55 else 0)
-            # Trunk
             if 0 <= base_y - 1 < vh:
                 chars[base_y - 1][tx] = "│"
                 fgs[base_y - 1][tx] = tree_trunk
-            # Layered evergreen boughs
             for level in range(1, tr.height + 1):
                 ty = base_y - 1 - level
                 if ty < 1 or ty >= vh:
@@ -1040,7 +1570,58 @@ class StormSimulator:
                         chars[ty][cx + 1] = "╲"
                         fgs[ty][cx + 1] = tree_foliage
 
-        # 7. Sculpted Foreground Hills + Downhill Runoff Streams + Valley Water Pools
+        # 10. Cozy Hillside Cabin (warm glowing lantern window + subtle light spill!)
+        cabin_light_x: Optional[int] = None
+        cabin_light_strength = 0.0
+        if self.show_cabin and self.cabin is not None:
+            cx = self.cabin.x
+            base_y = int(math.floor(vh - self.terrain[cx]))
+            if 3 <= cx < w - 3 and 4 <= base_y < vh:
+                roof_col = lerp_rgb((58, 42, 36), (34, 28, 32), intensity * 0.5)
+                wall_col = lerp_rgb((46, 36, 30), (26, 22, 26), intensity * 0.55)
+                if flash > 0.05:
+                    roof_col = lerp_rgb(roof_col, (125, 130, 152), flash * 0.55)
+                    wall_col = lerp_rgb(wall_col, (95, 98, 118), flash * 0.45)
+
+                # Warm fireplace flicker (sputters briefly if lightning struck right nearby!)
+                if self.cabin_flicker > 0.0 and random.random() < 0.65:
+                    win_glow = 0.15
+                else:
+                    win_glow = 0.86 + 0.14 * math.sin(self.sim_time * 9.0)
+                win_col = lerp_rgb((95, 62, 24), (255, 204, 96), win_glow)
+                cabin_light_x = cx
+                cabin_light_strength = win_glow
+
+                # Row base_y - 3: peak & chimney
+                y_top = base_y - 3
+                chars[y_top][cx] = "▲"
+                fgs[y_top][cx] = roof_col
+                chars[y_top][cx + 2] = "┃"
+                fgs[y_top][cx + 2] = (54, 48, 52)
+
+                # Row base_y - 2: pitched roof
+                y_roof = base_y - 2
+                for dx, g in ((-2, "╱"), (-1, "▓"), (0, "▓"), (1, "▓"), (2, "╲")):
+                    chars[y_roof][cx + dx] = g
+                    fgs[y_roof][cx + dx] = roof_col
+
+                # Row base_y - 1: cabin walls + glowing warm window
+                y_wall = base_y - 1
+                for dx in (-2, -1, 0, 1, 2):
+                    if dx in (-1, 1):
+                        chars[y_wall][cx + dx] = "■"
+                        fgs[y_wall][cx + dx] = win_col
+                        bgs[y_wall][cx + dx] = lerp_rgb(wall_col, (140, 88, 28), win_glow * 0.65)
+                    elif dx == 0:
+                        chars[y_wall][cx + dx] = "▓"
+                        fgs[y_wall][cx + dx] = wall_col
+                        bgs[y_wall][cx + dx] = wall_col
+                    else:
+                        chars[y_wall][cx + dx] = "█"
+                        fgs[y_wall][cx + dx] = wall_col
+                        bgs[y_wall][cx + dx] = wall_col
+
+        # 11. Sculpted Foreground Hills + Downhill Runoff Streams + Valley Water Pools
         active_strike_xs = [b.strike_x for b in self.bolts]
         for x in range(w):
             t_h = self.terrain[x]
@@ -1059,7 +1640,6 @@ class StormSimulator:
             water_top = vh - (t_h + w_h + wave_off)
             surf_row = int(math.floor(water_top))
 
-            # Lightning reflection intensity along this column
             refl = 0.0
             if flash > 0.05:
                 for sx in active_strike_xs:
@@ -1068,30 +1648,29 @@ class StormSimulator:
                         refl = max(refl, flash * (1.0 - d / 12.0))
                 refl = max(refl, flash * 0.22)
 
-            # Hilltop moss/grass and rocky subsoil colors (darken smoothly as rain wets them)
             moss_col = lerp_rgb((46, 78, 48), (22, 46, 38), wet)
             if slope_mag > 0.45:
-                # Steep hillsides expose wet rocky slate instead of grass
                 moss_col = lerp_rgb(moss_col, (56, 58, 64), clamp((slope_mag - 0.45) * 1.4, 0.0, 0.85))
             if flash > 0.04:
                 moss_col = lerp_rgb(moss_col, (95, 130, 120), flash * 0.45)
+            # Warm lantern spill onto the wet ground right under the cabin windows!
+            if cabin_light_x is not None and abs(x - cabin_light_x) <= 3:
+                spill = (1.0 - abs(x - cabin_light_x) / 4.0) * cabin_light_strength * 0.42
+                moss_col = lerp_rgb(moss_col, (235, 175, 78), spill)
 
             rock_top_col = lerp_rgb((54, 48, 44), (28, 30, 38), wet)
             rock_deep_col = lerp_rgb((24, 22, 24), (11, 14, 22), wet)
             if flash > 0.04:
                 rock_top_col = lerp_rgb(rock_top_col, (82, 88, 108), flash * 0.35)
 
-            # A) Draw smooth sub-cell hillside crest at ground_row
             if 0 <= ground_row < vh and ground_sub > 0:
                 chars[ground_row][x] = BLOCKS[ground_sub]
                 fgs[ground_row][x] = moss_col
 
-            # B) Draw stratified rock/earth hillside interior below ground_row
             for y in range(max(0, ground_row + 1), vh):
                 depth = y - ground_top
                 dt_rock = clamp(depth / max(3.0, t_h), 0.0, 1.0)
                 col = lerp_rgb(rock_top_col, rock_deep_col, dt_rock)
-                # Subtle geological rock strata & wet streaks
                 if depth < 1.8 and (x * 3 + y * 5) % 4 == 0:
                     chars[y][x] = "▓"
                     fgs[y][x] = add_rgb(col, (10, 12, 16), 0.7)
@@ -1105,20 +1684,17 @@ class StormSimulator:
                     fgs[y][x] = col
                     bgs[y][x] = col
 
-            # C) Draw Water: either flowing downhill runoff/cascades OR standing valley pools!
+            # Downhill runoff streams / cascades OR valley pools
             is_runoff = (abs_flx > 0.011 and w_h < 0.65 and slope_mag > 0.08)
 
             if is_runoff:
-                # Glistening animated water streaming down the hillslope!
                 cascade = clamp(abs_flx * 16.0, 0.0, 1.0)
-                stream_col = lerp_rgb((62, 152, 212), (218, 244, 255), cascade * 0.85)
+                stream_col = lerp_rgb(pal["water_surf_lo"], (225, 248, 255), 0.35 + cascade * 0.60)
                 if refl > 0.02:
-                    stream_col = lerp_rgb(stream_col, (240, 250, 255), refl * 0.8)
+                    stream_col = lerp_rgb(stream_col, (245, 252, 255), refl * 0.8)
 
-                # Animate flow glyphs scrolling downhill with time
                 flow_phase = int(self.sim_time * (10.0 + cascade * 10.0) + (x if flx < 0 else -x)) % 3
                 if slope_mag > 0.38 or cascade > 0.65:
-                    # Steep frothy waterfall/cascade!
                     glyph = ("╲", "≈", "▒")[flow_phase] if flx > 0 else ("╱", "≈", "▒")[flow_phase]
                 else:
                     glyph = ("╲", "~", "▁")[flow_phase] if flx > 0 else ("╱", "~", "▁")[flow_phase]
@@ -1126,77 +1702,90 @@ class StormSimulator:
                 if 0 <= ground_row < vh:
                     chars[ground_row][x] = glyph
                     fgs[ground_row][x] = stream_col
-                    # Keep underlying hillside color subtly visible behind thin runoff
                     if ground_sub >= 5:
-                        bgs[ground_row][x] = lerp_rgb(rock_top_col, (26, 68, 112), 0.55)
-                # Frothy cascade spills slightly onto the slope cell below on steep cliffs
+                        bgs[ground_row][x] = lerp_rgb(rock_top_col, pal["water_deep_hi"], 0.55)
                 if cascade > 0.45 and slope_mag > 0.35 and 0 <= ground_row + 1 < vh:
                     chars[ground_row + 1][x] = "▓" if flow_phase == 0 else "▒"
-                    fgs[ground_row + 1][x] = lerp_rgb(stream_col, (90, 180, 235), 0.4)
+                    fgs[ground_row + 1][x] = lerp_rgb(stream_col, pal["water_surf_hi"], 0.4)
 
             elif w_h > 0.04:
-                # Standing / rising valley pool with smooth sub-cell surface & translucent submerged slope!
                 frac = 1.0 - (water_top - surf_row)
                 sub_idx = int(clamp(round(frac * 8), 0, 8))
 
-                # Surface crest color (aerated brighter cyan if fed by runoff or high wave)
                 crest = clamp(wave_off * 2.5 + abs_flx * 8.0 + 0.32, 0.0, 1.0)
-                surf_fg = lerp_rgb((40, 120, 182), (145, 224, 252), crest)
+                surf_fg = lerp_rgb(pal["water_surf_lo"], pal["water_surf_hi"], crest)
                 if refl > 0.02:
-                    surf_fg = lerp_rgb(surf_fg, (230, 246, 255), refl * 0.85)
+                    surf_fg = lerp_rgb(surf_fg, (235, 248, 255), refl * 0.85)
+                # Subtle golden cabin reflection on nearby valley water!
+                if cabin_light_x is not None and abs(x - cabin_light_x) <= 5 and flash < 0.2:
+                    cab_r = (1.0 - abs(x - cabin_light_x) / 6.0) * cabin_light_strength * 0.28
+                    surf_fg = lerp_rgb(surf_fg, (255, 200, 110), cab_r)
 
                 if 0 <= surf_row < vh:
-                    if surf_row == ground_row:
-                        # Shallow puddle sitting inside the same row as the hillside crest
-                        if sub_idx > 0:
-                            chars[surf_row][x] = BLOCKS[sub_idx]
-                            fgs[surf_row][x] = surf_fg
-                    else:
-                        if sub_idx > 0:
-                            chars[surf_row][x] = BLOCKS[sub_idx]
-                            fgs[surf_row][x] = surf_fg
-                        elif w_h > 0.14 and surf_row + 1 < vh:
-                            chars[surf_row][x] = "~" if abs(wave_off) > 0.07 else "·"
-                            fgs[surf_row][x] = surf_fg
+                    if sub_idx > 0:
+                        chars[surf_row][x] = BLOCKS[sub_idx]
+                        fgs[surf_row][x] = surf_fg
+                    elif surf_row != ground_row and w_h > 0.14 and surf_row + 1 < vh:
+                        chars[surf_row][x] = "~" if abs(wave_off) > 0.07 else "·"
+                        fgs[surf_row][x] = surf_fg
 
-                # Deep water body from surf_row+1 down through the submerged hillside row
                 body_end = min(vh, ground_row + 1)
                 for y in range(max(0, surf_row + 1), body_end):
                     depth_t = clamp((y - water_top) / max(1.5, w_h + 1.0), 0.0, 1.0)
-                    deep_bg = lerp_rgb((24, 74, 128), (7, 20, 46), depth_t)
+                    deep_bg = lerp_rgb(pal["water_deep_hi"], pal["water_deep_lo"], depth_t)
                     if refl > 0.02:
-                        deep_bg = lerp_rgb(deep_bg, (115, 170, 225), refl * (1.0 - depth_t * 0.65) * 0.65)
+                        deep_bg = lerp_rgb(deep_bg, (120, 175, 232), refl * (1.0 - depth_t * 0.65) * 0.65)
                     bgs[y][x] = deep_bg
 
                     if y == ground_row and ground_sub > 0:
-                        # Submerged hillside slope visible smoothly through the deep water!
                         chars[y][x] = BLOCKS[ground_sub]
                         fgs[y][x] = lerp_rgb(rock_top_col, deep_bg, 0.45)
                     else:
                         ripple = math.sin(x * 0.35 + y * 1.4 - self.sim_time * (2.5 + self.wind * 2.0))
                         if depth_t < 0.45 and (ripple > 0.72 or abs_flx > 0.03):
                             chars[y][x] = "≈" if (depth_t < 0.22 or abs_flx > 0.03) else "~"
-                            fgs[y][x] = lerp_rgb((88, 178, 228), (215, 240, 255), max(refl, min(0.6, abs_flx * 8.0)))
+                            fgs[y][x] = lerp_rgb(pal["water_surf_hi"], (225, 245, 255), max(refl, min(0.6, abs_flx * 8.0)))
                         else:
                             chars[y][x] = " "
                             fgs[y][x] = deep_bg
 
-        # 8. Near foreground raindrops (in front of hills & trees)
+        # 12. Arcing waterfall droplets & rising cascade mist
+        for cd in self.cascade_drops:
+            ix, iy = int(cd.x), int(cd.y)
+            if 0 <= ix < w and 0 <= iy < vh:
+                chars[iy][ix] = "╲" if cd.vx > 0 else "╱"
+                fgs[iy][ix] = (220, 246, 255)
+
+        for mp in self.mist_puffs:
+            ix, iy = int(mp.x), int(mp.y)
+            if 0 <= ix < w and 0 <= iy < vh and chars[iy][ix] == " ":
+                fade = 1.0 - (mp.age / mp.max_age)
+                chars[iy][ix] = "░" if fade > 0.45 else "·"
+                fgs[iy][ix] = lerp_rgb(bgs[iy][ix], (195, 232, 252), fade * 0.72)
+
+        # 13. Wind-blown leaves
+        leaf_col = lerp_rgb((58, 92, 54), (110, 88, 52), 0.35)
+        for lf in self.leaves:
+            ix, iy = int(lf.x), int(lf.y)
+            if 0 <= ix < w and 0 <= iy < vh:
+                chars[iy][ix] = "," if (lf.age % 2 == 0) else "'"
+                fgs[iy][ix] = leaf_col
+
+        # 14. Near foreground raindrops
         for drop in self.raindrops:
             if drop.layer != 2:
                 continue
-            ix = int(drop.x)
-            iy = int(drop.y)
+            ix, iy = int(drop.x), int(drop.y)
             if 0 <= ix < w and 0 <= iy < vh:
                 chars[iy][ix] = self._rain_char(2)
                 fgs[iy][ix] = rain_colors[2]
 
-        # 9. Impact & cascade splashes
+        # 15. Splashes
         for s in self.splashes:
             ix = int(s.x)
             iy = int(s.y) - 1
             if 0 <= iy < vh:
-                col = lerp_rgb((140, 215, 250), (255, 255, 255), 1.0 - s.age / max(1, s.max_age))
+                col = lerp_rgb((150, 220, 252), (255, 255, 255), 1.0 - s.age / max(1, s.max_age))
                 if s.big:
                     spread = s.age + 1
                     for dx in (-spread, 0, spread):
@@ -1215,14 +1804,14 @@ class StormSimulator:
                                 chars[iy][px] = g
                                 fgs[iy][px] = col
 
-        # 10. Branching lightning bolts + electric glow halo
+        # 16. Branching lightning bolts + electric glow halo
         for b in self.bolts:
             br = b.brightness
             if br <= 0.02:
                 continue
-            halo_col = lerp_rgb((40, 58, 110), (135, 175, 255), br)
-            core_col = lerp_rgb((130, 175, 255), (255, 255, 255), br)
-            branch_col = lerp_rgb((90, 130, 215), (215, 235, 255), br)
+            halo_col = lerp_rgb((40, 58, 110), pal["bolt_halo"], br)
+            core_col = lerp_rgb(pal["bolt_halo"], pal["bolt_core"], br)
+            branch_col = lerp_rgb((90, 120, 200), pal["bolt_branch"], br)
 
             for sx, sy, _, is_core in b.segments:
                 if not is_core or br < 0.35:
@@ -1230,16 +1819,16 @@ class StormSimulator:
                 for dx in (-1, 1):
                     hx = sx + dx
                     if 0 <= hx < w and 0 <= sy < vh:
-                        bgs[sy][hx] = lerp_rgb(bgs[sy][hx], halo_col, br * 0.45)
+                        bgs[sy][hx] = lerp_rgb(bgs[sy][hx], halo_col, br * 0.48)
 
             for sx, sy, ch, is_core in b.segments:
                 if 0 <= sx < w and 0 <= sy < vh:
                     chars[sy][sx] = ch
                     fgs[sy][sx] = core_col if is_core else branch_col
                     if is_core:
-                        bgs[sy][sx] = lerp_rgb(bgs[sy][sx], (175, 205, 255), br * 0.55)
+                        bgs[sy][sx] = lerp_rgb(bgs[sy][sx], pal["bolt_branch"], br * 0.52)
 
-        # 11. Assemble ANSI frame in one pass with color run-length compression
+        # 17. Assemble ANSI frame in one pass with color run-length compression
         out: List[str] = ["\033[H"]
         last_fg: Optional[RGB] = None
         last_bg: Optional[RGB] = None
@@ -1280,9 +1869,7 @@ class StormSimulator:
 
         knots = int(abs(self.wind) * 32)
         wind_arrow = "→" if self.wind > 0.12 else ("←" if self.wind < -0.12 else "•")
-        mode_tag = "AUTO" if self.auto_cycle else "MAN"
-        if self.paused:
-            mode_tag = "PAUSED"
+        mode_tag = "PAUSED" if self.paused else ("AUTO" if self.auto_cycle else "MAN")
 
         if self.rumble_level > 0.04:
             bars = []
@@ -1296,15 +1883,16 @@ class StormSimulator:
         else:
             thunder_str = ""
 
-        snd = "ON" if (self.audio.enabled and self.audio.available) else "OFF"
+        snd = "ON" if self.audio.enabled else "OFF"
         left = (
             f" {self._weather_label()} ({int(self.intensity * 100)}% {mode_tag})"
             f" │ Wind {knots:2d}kt {wind_arrow}"
-            f" │ Basin {water_pct:2d}% (Streams:{runoff_cols:2d})"
+            f" │ Basin {water_pct:2d}% (Str:{runoff_cols:2d})"
+            f" │ {self.theme_name}"
             f" │ Snd:{snd}"
             f"{thunder_str}"
         )
-        right = "↑↓:storm ←→:wind Space:strike g:hills d:drain s:snd h:hud q:quit "
+        right = "↑↓:storm ←→:wind Space:bolt g:hills t:theme c:cabin d:drain s:snd h:hud q:quit "
 
         if len(left) + len(right) + 1 <= w:
             line = left + (" " * (w - len(left) - len(right))) + right
@@ -1348,53 +1936,18 @@ def read_key_nonblocking() -> Optional[str]:
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(
         prog="storm",
-        description="Real-time terminal storm & hill-runoff simulator (mountains, hills, streams, pools, clouds, wind, rain, thunder & lightning).",
+        description="Real-time terminal storm & landscape simulator (mountains, hills, cabin, streams, pools, clouds, wind, rain, thunder & lightning).",
     )
-    p.add_argument(
-        "--intensity",
-        type=float,
-        default=None,
-        help="Fix starting storm intensity (0.05..1.0). Omit for organic auto-cycling weather.",
-    )
-    p.add_argument(
-        "--wind",
-        type=float,
-        default=None,
-        help="Initial prevailing wind (-1.0 left .. +1.0 right).",
-    )
-    p.add_argument(
-        "--fps",
-        type=int,
-        default=24,
-        help="Target frames per second (default: 24).",
-    )
-    p.add_argument(
-        "--seed",
-        type=int,
-        default=None,
-        help="Random seed for reproducible hills and trees.",
-    )
-    p.add_argument(
-        "--flat",
-        action="store_true",
-        help="Use a flat floor instead of rolling hills and valleys.",
-    )
-    p.add_argument(
-        "--no-hud",
-        action="store_true",
-        help="Start with the bottom status bar hidden (toggle with 'h').",
-    )
-    p.add_argument(
-        "--sound",
-        action="store_true",
-        help="Enable procedural thunder audio via pw-play/paplay/aplay.",
-    )
-    p.add_argument(
-        "--frames",
-        type=int,
-        default=0,
-        help="Render a fixed number of frames and exit (useful for testing).",
-    )
+    p.add_argument("--intensity", type=float, default=None, help="Fix starting storm intensity (0.05..1.0). Omit for auto-cycling weather.")
+    p.add_argument("--wind", type=float, default=None, help="Initial prevailing wind (-1.0 left .. +1.0 right).")
+    p.add_argument("--fps", type=int, default=24, help="Target frames per second (default: 24).")
+    p.add_argument("--theme", choices=THEME_ORDER, default="night", help="Color theme: night, dusk, dawn, neon (toggle live with 't').")
+    p.add_argument("--seed", type=int, default=None, help="Random seed for reproducible hills, trees & cabin.")
+    p.add_argument("--flat", action="store_true", help="Use a flat floor instead of rolling hills and valleys.")
+    p.add_argument("--no-cabin", action="store_true", help="Hide the hillside cabin (toggle live with 'c').")
+    p.add_argument("--no-hud", action="store_true", help="Start with the bottom status bar hidden (toggle with 'h').")
+    p.add_argument("--sound", action="store_true", help="Enable procedural rain, wind & thunder audio via pw-play/paplay/aplay.")
+    p.add_argument("--frames", type=int, default=0, help="Render a fixed number of frames and exit.")
     return p.parse_args()
 
 
@@ -1404,7 +1957,7 @@ def main() -> int:
     frame_dt = 1.0 / fps
 
     ts = shutil.get_terminal_size(fallback=(100, 30))
-    audio = ThunderAudio(enabled=args.sound)
+    audio = StormAudio(enabled=args.sound)
     sim = StormSimulator(
         width=ts.columns,
         height=ts.lines,
@@ -1412,6 +1965,8 @@ def main() -> int:
         initial_wind=args.wind,
         flat_ground=args.flat,
         show_hud=not args.no_hud,
+        show_cabin=not args.no_cabin,
+        theme=args.theme,
         seed=args.seed,
         audio=audio,
     )
@@ -1477,13 +2032,16 @@ def main() -> int:
                         sim.manual_intensity = sim.intensity
                 elif key in ("g", "G"):
                     sim.regenerate_landscape()
+                elif key in ("t", "T"):
+                    sim.cycle_theme()
+                elif key in ("c", "C"):
+                    sim.show_cabin = not sim.show_cabin
                 elif key in ("d", "D"):
                     sim.drain_water()
                 elif key in ("h", "H"):
                     sim.show_hud = not sim.show_hud
                 elif key in ("s", "S"):
-                    if audio.available:
-                        audio.enabled = not audio.enabled
+                    audio.set_enabled(not audio.enabled)
                 elif key in ("p", "P"):
                     sim.paused = not sim.paused
 
@@ -1509,6 +2067,7 @@ def main() -> int:
                 time.sleep(sleep_for)
 
     finally:
+        audio.close()
         if old_termios is not None and stdin_fd >= 0:
             termios.tcsetattr(stdin_fd, termios.TCSADRAIN, old_termios)
         if is_tty_out:
