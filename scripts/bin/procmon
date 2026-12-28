@@ -3,7 +3,7 @@
 #           Process Warden 9000™
 # ===----------------------------------------===
 # Author: ShadowHarvy (Chief Process Guardian)
-# Version: 1.0 (Keeping watch over digital minions!)
+# Version: 1.1 (Keeping watch over digital minions!)
 #
 # Purpose: Monitors, manages, and maintains your system processes
 #          with the vigilance of a medieval castle guard and
@@ -15,30 +15,10 @@
 #   procmon --watch firefox          # Monitor specific process
 #   procmon --top 10                 # Show top 10 resource users
 #   procmon --kill 1234              # Terminate process (with drama)
+#   procmon --restart 5678           # Restart process
 #   procmon --tree                   # Show process tree
 #   procmon --alerts                 # Resource usage alerts
-#
-# Options:
-#   -w, --watch NAME        Monitor specific process by name
-#   -k, --kill PID          Terminate process (with confirmation)
-#   -r, --restart PID       Restart process (if possible)
-#   -t, --top N             Show top N processes by CPU usage
-#   -m, --memory            Sort by memory usage instead of CPU
-#   -u, --user USER         Filter by user
-#   -s, --service NAME      Monitor systemd service
-#   -T, --tree              Display process tree
-#   -a, --alerts            Show resource usage alerts
-#   -j, --json              Output in JSON format
-#   -q, --quiet             Less theatrical output
-#   -d, --daemon            Run as background daemon
-#   -h, --help              Show this help and exit
-#   -v, --version           Show version information
-#
-# Interactive Commands:
-#   k - Kill selected process        s - Send signal to process
-#   r - Restart process             t - Show process tree
-#   f - Filter processes            q - Quit
-#   Space - Refresh display         / - Search processes
+#   procmon --json                   # Output process list as JSON
 #
 # Exit Codes:
 #   0 - Monitoring completed successfully
@@ -50,71 +30,100 @@
 set -euo pipefail
 
 # --- Script Configuration ---
-SCRIPT_VERSION="1.0"
+SCRIPT_VERSION="1.1"
 INTERACTIVE_MODE=0
-DAEMON_MODE=0
 QUIET_MODE=0
+JSON_MODE=0
 SORT_BY="cpu"
 TOP_N=20
 FILTER_USER=""
-WATCH_PROCESS=""
+SEARCH_QUERY=""
 CPU_THRESHOLD=80
 MEMORY_THRESHOLD=80
 UPDATE_INTERVAL=2
 
-# Temporary files for process data
+# Temporary directory for process data
 TMP_DIR="/tmp/procmon_$$"
 mkdir -p "$TMP_DIR"
 trap 'cleanup_and_exit' EXIT INT TERM
 
-# --- Colors & Visual Flair ---
-if [ -t 1 ]; then
-    C_RESET='\033[0m'
-    C_BOLD='\033[1m'
-    C_DIM='\033[2m'
-    C_RED='\033[0;31m'
-    C_GREEN='\033[0;32m'
-    C_YELLOW='\033[0;33m'
-    C_BLUE='\033[0;34m'
-    C_PURPLE='\033[0;35m'
-    C_CYAN='\033[0;36m'
-    C_WHITE='\033[0;37m'
+# --- Colors & Visual Flair (real ANSI escape sequences) ---
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+    C_RESET=$'\033[0m'
+    C_BOLD=$'\033[1m'
+    C_DIM=$'\033[2m'
+    C_RED=$'\033[0;31m'
+    C_GREEN=$'\033[0;32m'
+    C_YELLOW=$'\033[0;33m'
+    C_BLUE=$'\033[0;34m'
+    C_PURPLE=$'\033[0;35m'
+    C_CYAN=$'\033[0;36m'
+    C_WHITE=$'\033[0;37m'
     # Bright variants for alerts
-    C_BRED='\033[1;31m'
-    C_BGREEN='\033[1;32m'
-    C_BYELLOW='\033[1;33m'
-    C_BBLUE='\033[1;34m'
-    C_BPURPLE='\033[1;35m'
-    C_BCYAN='\033[1;36m'
-    C_BWHITE='\033[1;37m'
+    C_BRED=$'\033[1;31m'
+    C_BGREEN=$'\033[1;32m'
+    C_BYELLOW=$'\033[1;33m'
+    C_BBLUE=$'\033[1;34m'
+    C_BPURPLE=$'\033[1;35m'
+    C_BCYAN=$'\033[1;36m'
+    C_BWHITE=$'\033[1;37m'
 else
     C_RESET='' C_BOLD='' C_DIM='' C_RED='' C_GREEN='' C_YELLOW=''
     C_BLUE='' C_PURPLE='' C_CYAN='' C_WHITE='' C_BRED='' C_BGREEN=''
     C_BYELLOW='' C_BBLUE='' C_BPURPLE='' C_BCYAN='' C_BWHITE=''
 fi
 
-# --- Guard Functions ---
+# --- Utility & Guard Functions ---
+
+safe_clear() {
+    if [[ -t 1 && -n "${TERM:-}" && "${TERM}" != "dumb" ]]; then
+        clear 2>/dev/null || true
+    fi
+}
 
 cleanup_and_exit() {
     rm -rf "$TMP_DIR" 2>/dev/null || true
-    if [ "$INTERACTIVE_MODE" -eq 1 ]; then
-        # Restore terminal settings
+    if [[ "$INTERACTIVE_MODE" -eq 1 ]]; then
         tput cnorm 2>/dev/null || true
         stty echo 2>/dev/null || true
     fi
 }
 
+format_rss_human() {
+    local rss="$1"
+    if [[ ! "$rss" =~ ^[0-9]+$ ]]; then
+        printf '%s' "$rss"
+        return
+    fi
+    if (( rss >= 1048576 )); then
+        printf '%d.%dG' $(( rss / 1048576 )) $(( (rss % 1048576) * 10 / 1048576 ))
+    elif (( rss >= 1024 )); then
+        printf '%d.%dM' $(( rss / 1024 )) $(( (rss % 1024) * 10 / 1024 ))
+    else
+        printf '%dK' "$rss"
+    fi
+}
+
+term_cmd_width() {
+    local cols=100
+    if [[ -t 1 ]]; then
+        cols="$(tput cols 2>/dev/null || echo 100)"
+    fi
+    # Fixed columns total: 7+1 + 7+1 + 12+1 + 6+1 + 6+1 + 8+1 + 8+1 = 61 chars
+    local avail=$(( cols - 62 ))
+    (( avail < 24 )) && avail=24
+    printf '%d' "$avail"
+}
+
 print_banner() {
-    if [ "$QUIET_MODE" -eq 1 ]; then return; fi
-    
-    echo -e "${C_BGREEN}"
-    echo "╔════════════════════════════════════════════════════╗"
-    echo "║             ${C_BYELLOW}PROCESS WARDEN 9000™${C_BGREEN}             ║"
-    echo "║       ${C_WHITE}\"None shall pass... without monitoring!\"${C_BGREEN}      ║"
-    echo "║                                                    ║"
-    echo "║   ${C_BCYAN}by ShadowHarvy (Chief Process Guardian)${C_BGREEN}     ║"
-    echo "╚════════════════════════════════════════════════════╝"
-    echo -e "${C_RESET}"
+    if [[ "$QUIET_MODE" -eq 1 ]]; then return; fi
+
+    printf '%s╔══════════════════════════════════════════════════════╗%s\n' "$C_BGREEN" "$C_RESET"
+    printf '%s║%s                 %sPROCESS WARDEN 9000™%s                 %s║%s\n' "$C_BGREEN" "$C_RESET" "$C_BYELLOW" "$C_RESET" "$C_BGREEN" "$C_RESET"
+    printf '%s║%s       %s"None shall pass... without monitoring!"%s       %s║%s\n' "$C_BGREEN" "$C_RESET" "$C_WHITE" "$C_RESET" "$C_BGREEN" "$C_RESET"
+    printf '%s║%s                                                      %s║%s\n' "$C_BGREEN" "$C_RESET" "$C_BGREEN" "$C_RESET"
+    printf '%s║%s       %sby ShadowHarvy (Chief Process Guardian)%s        %s║%s\n' "$C_BGREEN" "$C_RESET" "$C_BCYAN" "$C_RESET" "$C_BGREEN" "$C_RESET"
+    printf '%s╚══════════════════════════════════════════════════════╝%s\n\n' "$C_BGREEN" "$C_RESET"
 }
 
 print_usage() {
@@ -130,401 +139,556 @@ ${C_BOLD}DESCRIPTION${C_RESET}
 
 ${C_BOLD}MONITORING MODES${C_RESET}
     ${C_GREEN}procmon${C_RESET}                          ${C_DIM}# Interactive dashboard${C_RESET}
-    ${C_GREEN}procmon${C_RESET} ${C_YELLOW}--watch firefox${C_RESET}         ${C_DIM}# Monitor specific process${C_RESET}
-    ${C_GREEN}procmon${C_RESET} ${C_YELLOW}--top 10${C_RESET}               ${C_DIM}# Show top 10 resource hogs${C_RESET}
-    ${C_GREEN}procmon${C_RESET} ${C_YELLOW}--alerts${C_RESET}               ${C_DIM}# Check for resource alerts${C_RESET}
+    ${C_GREEN}procmon${C_RESET} ${C_YELLOW}--watch firefox${C_RESET}          ${C_DIM}# Monitor specific process${C_RESET}
+    ${C_GREEN}procmon${C_RESET} ${C_YELLOW}--top 10${C_RESET}                 ${C_DIM}# Show top 10 resource hogs${C_RESET}
+    ${C_GREEN}procmon${C_RESET} ${C_YELLOW}--top 10 --memory${C_RESET}        ${C_DIM}# Show top 10 by memory usage${C_RESET}
+    ${C_GREEN}procmon${C_RESET} ${C_YELLOW}--alerts${C_RESET}                 ${C_DIM}# Check for resource alerts${C_RESET}
+    ${C_GREEN}procmon${C_RESET} ${C_YELLOW}--json${C_RESET}                   ${C_DIM}# Output processes as JSON${C_RESET}
 
 ${C_BOLD}MANAGEMENT OPERATIONS${C_RESET}
-    ${C_GREEN}procmon${C_RESET} ${C_YELLOW}--kill 1234${C_RESET}            ${C_DIM}# Terminate process (with drama)${C_RESET}
-    ${C_GREEN}procmon${C_RESET} ${C_YELLOW}--restart 5678${C_RESET}         ${C_DIM}# Restart process${C_RESET}
-    ${C_GREEN}procmon${C_RESET} ${C_YELLOW}--tree${C_RESET}                 ${C_DIM}# Show process family tree${C_RESET}
-    ${C_GREEN}procmon${C_RESET} ${C_YELLOW}--service nginx${C_RESET}        ${C_DIM}# Monitor systemd service${C_RESET}
+    ${C_GREEN}procmon${C_RESET} ${C_YELLOW}--kill 1234${C_RESET}              ${C_DIM}# Terminate process (with drama)${C_RESET}
+    ${C_GREEN}procmon${C_RESET} ${C_YELLOW}--restart 5678${C_RESET}           ${C_DIM}# Restart process${C_RESET}
+    ${C_GREEN}procmon${C_RESET} ${C_YELLOW}--tree${C_RESET}                   ${C_DIM}# Show process family tree${C_RESET}
+    ${C_GREEN}procmon${C_RESET} ${C_YELLOW}--service nginx${C_RESET}          ${C_DIM}# Monitor systemd service${C_RESET}
 
 ${C_BOLD}OPTIONS${C_RESET}
     ${C_YELLOW}-w, --watch NAME${C_RESET}      Monitor specific process by name
-    ${C_YELLOW}-k, --kill PID${C_RESET}       Terminate process (with confirmation)
-    ${C_YELLOW}-r, --restart PID${C_RESET}    Restart process (if possible)
-    ${C_YELLOW}-t, --top N${C_RESET}          Show top N processes by CPU usage
-    ${C_YELLOW}-m, --memory${C_RESET}         Sort by memory usage instead of CPU
-    ${C_YELLOW}-u, --user USER${C_RESET}      Filter processes by user
-    ${C_YELLOW}-s, --service NAME${C_RESET}   Monitor systemd service status
-    ${C_YELLOW}-T, --tree${C_RESET}           Display process tree visualization
-    ${C_YELLOW}-a, --alerts${C_RESET}         Show resource usage alerts
-    ${C_YELLOW}-j, --json${C_RESET}           Output results in JSON format
-    ${C_YELLOW}-q, --quiet${C_RESET}          Less theatrical output
-    ${C_YELLOW}-d, --daemon${C_RESET}         Run as background monitoring daemon
-    ${C_YELLOW}-h, --help${C_RESET}           Show this help message
-    ${C_YELLOW}-v, --version${C_RESET}        Display version information
+    ${C_YELLOW}-k, --kill PID${C_RESET}        Terminate process (with confirmation)
+    ${C_YELLOW}-r, --restart PID${C_RESET}     Restart process (relaunching its command)
+    ${C_YELLOW}-t, --top N${C_RESET}           Show top N processes (default sort: CPU)
+    ${C_YELLOW}-m, --memory${C_RESET}          Sort by memory usage instead of CPU
+    ${C_YELLOW}-u, --user USER${C_RESET}       Filter processes by user
+    ${C_YELLOW}-s, --service NAME${C_RESET}    Monitor systemd service status
+    ${C_YELLOW}-T, --tree${C_RESET}            Display process tree visualization
+    ${C_YELLOW}-a, --alerts${C_RESET}          Show resource usage alerts
+    ${C_YELLOW}-j, --json${C_RESET}            Output results in JSON format
+    ${C_YELLOW}-q, --quiet${C_RESET}           Less theatrical output (no banner)
+    ${C_YELLOW}-h, --help${C_RESET}            Show this help message
+    ${C_YELLOW}-v, --version${C_RESET}         Display version information
 
 ${C_BOLD}INTERACTIVE COMMANDS${C_RESET}
-    ${C_CYAN}k${C_RESET} - Kill selected process     ${C_CYAN}s${C_RESET} - Send signal to process
-    ${C_CYAN}r${C_RESET} - Restart process          ${C_CYAN}t${C_RESET} - Show process tree
-    ${C_CYAN}f${C_RESET} - Filter processes         ${C_CYAN}q${C_RESET} - Quit gracefully
-    ${C_CYAN}Space${C_RESET} - Refresh display      ${C_CYAN}/${C_RESET} - Search processes
+    ${C_CYAN}k${C_RESET} - Kill process by PID       ${C_CYAN}r${C_RESET} - Restart process by PID
+    ${C_CYAN}m${C_RESET} - Toggle CPU / Memory sort  ${C_CYAN}t${C_RESET} - Show process tree
+    ${C_CYAN}a${C_RESET} - Show resource alerts      ${C_CYAN}f${C_RESET} - Filter by user
+    ${C_CYAN}/${C_RESET} - Search command            ${C_CYAN}Space${C_RESET} - Refresh immediately
+    ${C_CYAN}q${C_RESET} - Quit gracefully
 
 ${C_BOLD}ALERT THRESHOLDS${C_RESET}
-    ${C_RED}CPU Usage${C_RESET}: > 80% (adjustable)
-    ${C_RED}Memory Usage${C_RESET}: > 80% (adjustable)
+    ${C_RED}CPU Usage${C_RESET}:    > ${CPU_THRESHOLD}%
+    ${C_RED}Memory Usage${C_RESET}: > ${MEMORY_THRESHOLD}%
 
 ${C_DIM}Remember: With great process power comes great responsibility.${C_RESET}
 EOF
 }
 
+# Fetch processes with consistent columns and proper sorting
+# Emits pipe-delimited rows: pid|ppid|user|cpu|mem|vsz|rss|stat|start|time|command
 get_process_info() {
     local sort_field="$1"
     local user_filter="$2"
     local limit="$3"
-    
-    # Build ps command based on requirements
-    local ps_cmd="ps aux --no-headers"
-    
-    if [ -n "$user_filter" ]; then
-        ps_cmd="ps -u $user_filter -o pid,ppid,user,%cpu,%mem,vsz,rss,stat,start,time,command --no-headers"
+    local search_filter="${4:-}"
+
+    local ps_sort="-%cpu"
+    if [[ "$sort_field" == "memory" ]]; then
+        ps_sort="-%mem,-rss"
     fi
-    
-    # Execute and process results
-    $ps_cmd | while IFS= read -r line; do
-        # Parse ps output
-        read -r pid ppid user cpu mem vsz rss stat start time command <<< "$line"
-        
-        # Skip if we couldn't parse
-        if [ -z "$pid" ] || [ "$pid" = "PID" ]; then continue; fi
-        
-        # Calculate memory percentage if needed
-        if [ "$sort_field" = "memory" ]; then
-            # Only calculate if RSS is numeric
-            if [[ "$rss" =~ ^[0-9]+$ ]]; then
-                local mem_kb=$((rss))
-                local total_mem_kb
-                total_mem_kb=$(grep MemTotal /proc/meminfo | awk '{print $2}')
-                local mem_percent
-                mem_percent=$(awk "BEGIN {printf \"%.1f\", $mem_kb*100/$total_mem_kb}")
-                echo "$pid|$ppid|$user|$cpu|$mem_percent|$vsz|$rss|$stat|$start|$time|$command"
-            else
-                echo "$pid|$ppid|$user|$cpu|$mem|$vsz|$rss|$stat|$start|$time|$command"
-            fi
-        else
-            echo "$pid|$ppid|$user|$cpu|$mem|$vsz|$rss|$stat|$start|$time|$command"
-        fi
-    done | sort -t'|' -k4 -nr | head -n "$limit"
+
+    local -a ps_args=()
+    if [[ -n "$user_filter" ]]; then
+        ps_args=(-u "$user_filter")
+    else
+        ps_args=(-e)
+    fi
+
+    # start_time never contains spaces (unlike 'start'), preventing field shifts
+    local ps_out
+    ps_out="$(ps "${ps_args[@]}" \
+        -o pid=,ppid=,user:20=,%cpu=,%mem=,vsz=,rss=,stat=,start_time=,time=,args= \
+        --sort="$ps_sort" 2>/dev/null || true)"
+
+    if [[ -z "$ps_out" ]]; then
+        return 0
+    fi
+
+    awk -v limit="$limit" -v search="$search_filter" -v self_pid="$$" '
+    BEGIN {
+        count = 0
+        search_lc = tolower(search)
+    }
+    {
+        if (NF < 11) next
+        pid = $1; ppid = $2; user = $3; cpu = $4; mem = $5
+        vsz = $6; rss = $7; stat = $8; start = $9; ptime = $10
+
+        # Reconstruct full command from field 11 onward
+        cmd = $11
+        for (i = 12; i <= NF; i++) {
+            cmd = cmd " " $i
+        }
+
+        if (search_lc != "") {
+            # Exclude procmon itself when searching/watching
+            if (pid == self_pid || ppid == self_pid) next
+            if (index(tolower(cmd), search_lc) == 0 && index(tolower(user), search_lc) == 0) next
+        }
+
+        printf "%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n", \
+            pid, ppid, user, cpu, mem, vsz, rss, stat, start, ptime, cmd
+
+        count++
+        if (limit > 0 && count >= limit) exit
+    }' <<< "$ps_out"
+}
+
+print_table_header() {
+    local cmd_w
+    cmd_w="$(term_cmd_width)"
+    printf '%s%-7s %-7s %-12s %6s %6s %8s %-8s %s%s\n' \
+        "$C_BOLD" "PID" "PPID" "USER" "CPU%" "MEM%" "MEMORY" "STATE" "COMMAND" "$C_RESET"
+    local total_w=$(( 61 + cmd_w ))
+    (( total_w > 120 )) && total_w=120
+    local sep=""
+    printf -v sep '%*s' "$total_w" ''
+    printf '%s%s%s\n' "$C_DIM" "${sep// /─}" "$C_RESET"
 }
 
 format_process_line() {
     local pid="$1" ppid="$2" user="$3" cpu="$4" mem="$5"
-    local vsz="$6" rss="$7" stat="$8" start="$9" time="${10}" command="${11}"
-    
+    local vsz="$6" rss="$7" stat="$8" start="$9" ptime="${10}" command="${11}"
+
     # Color code based on resource usage
     local cpu_color="$C_GREEN"
     local mem_color="$C_GREEN"
-    
-    # Convert to integer for comparison (remove decimal)
-    local cpu_int="${cpu%.*}"
-    local mem_int="${mem%.*}"
-    
-    if [ "${cpu_int:-0}" -gt 50 ]; then cpu_color="$C_YELLOW"; fi
-    if [ "${cpu_int:-0}" -gt 80 ]; then cpu_color="$C_RED"; fi
-    if [ "${mem_int:-0}" -gt 50 ]; then mem_color="$C_YELLOW"; fi
-    if [ "${mem_int:-0}" -gt 80 ]; then mem_color="$C_RED"; fi
-    
-    # Format memory size (handle non-numeric RSS values)
-    local mem_human="${rss}K"
-    if [[ "$rss" =~ ^[0-9]+$ ]]; then
-        if [ "$rss" -gt 1048576 ]; then
-            mem_human=$(awk "BEGIN {printf \"%.1fG\", $rss/1048576}")
-        elif [ "$rss" -gt 1024 ]; then
-            mem_human=$(awk "BEGIN {printf \"%.1fM\", $rss/1024}")
-        else
-            mem_human="${rss}K"
-        fi
+
+    local cpu_int="${cpu%%.*}"
+    local mem_int="${mem%%.*}"
+    [[ ! "$cpu_int" =~ ^[0-9]+$ ]] && cpu_int=0
+    [[ ! "$mem_int" =~ ^[0-9]+$ ]] && mem_int=0
+
+    (( cpu_int > 50 )) && cpu_color="$C_YELLOW"
+    (( cpu_int > 80 )) && cpu_color="$C_RED"
+    (( mem_int > 50 )) && mem_color="$C_YELLOW"
+    (( mem_int > 80 )) && mem_color="$C_RED"
+
+    local mem_human
+    mem_human="$(format_rss_human "$rss")"
+
+    # Keep user & stat within column widths
+    local user_short="${user:0:12}"
+    local stat_short="${stat:0:8}"
+
+    # Truncate command to fit terminal width
+    local max_cmd
+    max_cmd="$(term_cmd_width)"
+    local cmd_short="$command"
+    if (( ${#command} > max_cmd )); then
+        cmd_short="${command:0:$(( max_cmd - 3 ))}..."
     fi
-    
-    # Truncate command if too long
-    local cmd_short="${command:0:50}"
-    if [ ${#command} -gt 50 ]; then
-        cmd_short="${cmd_short}..."
-    fi
-    
-    printf "%s%-8s%s %s%-6s%s %s%-10s%s %s%5s%%%s %s%5s%%%s %s%-8s%s %s%-12s%s %s\n" \
+
+    printf '%s%-7s%s %s%-7s%s %s%-12s%s %s%5s%%%s %s%5s%%%s %s%8s%s %s%-8s%s %s%s%s\n' \
         "$C_CYAN" "$pid" "$C_RESET" \
         "$C_PURPLE" "$ppid" "$C_RESET" \
-        "$C_BLUE" "$user" "$C_RESET" \
+        "$C_BLUE" "$user_short" "$C_RESET" \
         "$cpu_color" "$cpu" "$C_RESET" \
         "$mem_color" "$mem" "$C_RESET" \
         "$C_WHITE" "$mem_human" "$C_RESET" \
-        "$C_YELLOW" "$stat" "$C_RESET" \
-        "$C_DIM$cmd_short$C_RESET"
+        "$C_YELLOW" "$stat_short" "$C_RESET" \
+        "$C_DIM" "$cmd_short" "$C_RESET"
+}
+
+output_json() {
+    local first=1
+    printf '[\n'
+    while IFS='|' read -r pid ppid user cpu mem vsz rss stat start ptime command; do
+        [[ -z "$pid" ]] && continue
+        # Escape JSON special chars in command and user
+        local esc_cmd="${command//\\/\\\\}"
+        esc_cmd="${esc_cmd//\"/\\\"}"
+        esc_cmd="${esc_cmd//$'\t'/\\t}"
+        local esc_user="${user//\\/\\\\}"
+        esc_user="${esc_user//\"/\\\"}"
+
+        if (( first == 0 )); then
+            printf ',\n'
+        fi
+        first=0
+        printf '  {"pid":%s,"ppid":%s,"user":"%s","cpu_percent":%s,"mem_percent":%s,"vsz_kb":%s,"rss_kb":%s,"stat":"%s","start":"%s","time":"%s","command":"%s"}' \
+            "$pid" "$ppid" "$esc_user" "$cpu" "$mem" "$vsz" "$rss" "$stat" "$start" "$ptime" "$esc_cmd"
+    done < <(get_process_info "$SORT_BY" "$FILTER_USER" "$TOP_N" "$SEARCH_QUERY")
+    printf '\n]\n'
 }
 
 show_process_tree() {
-    echo -e "${C_BYELLOW}🌳 PROCESS FAMILY TREE${C_RESET}"
-    echo -e "${C_DIM}Mapping the digital dynasty...${C_RESET}"
-    echo ""
-    
-    # Use pstree if available, otherwise fall back to ps
+    printf '%s🌳 PROCESS FAMILY TREE%s\n' "$C_BYELLOW" "$C_RESET"
+    printf '%sMapping the digital dynasty...%s\n\n' "$C_DIM" "$C_RESET"
+
     if command -v pstree >/dev/null 2>&1; then
-        pstree -p -u | head -30
+        pstree -p -u | head -n 40
     else
-        echo -e "${C_YELLOW}📊 Process Hierarchy (ps forest view):${C_RESET}"
-        ps auxf | head -30
+        printf '%s📊 Process Hierarchy (ps forest view):%s\n' "$C_YELLOW" "$C_RESET"
+        ps -ef --forest | head -n 40
     fi
 }
 
 check_alerts() {
-    echo -e "${C_BRED}🚨 RESOURCE USAGE ALERTS${C_RESET}"
-    echo -e "${C_DIM}Scanning for digital troublemakers...${C_RESET}"
-    echo ""
-    
+    printf '%s🚨 RESOURCE USAGE ALERTS%s\n' "$C_BRED" "$C_RESET"
+    printf '%sScanning for digital troublemakers...%s\n\n' "$C_DIM" "$C_RESET"
+
     local alert_count=0
-    
-    # Check CPU usage alerts
-    echo -e "${C_YELLOW}⚡ High CPU Usage (>${CPU_THRESHOLD}%):${C_RESET}"
-    while IFS='|' read -r pid ppid user cpu mem vsz rss stat start time command; do
-        local cpu_int="${cpu%.*}"
-        if [ "${cpu_int:-0}" -gt "$CPU_THRESHOLD" ]; then
-            echo -e "   ${C_RED}🔥${C_RESET} PID $pid: ${C_YELLOW}$cpu%${C_RESET} CPU - ${C_CYAN}$user${C_RESET} running ${C_WHITE}${command:0:40}${C_RESET}"
-            alert_count=$((alert_count + 1))
+
+    # Check CPU usage alerts across all processes
+    printf '%s⚡ High CPU Usage (>%d%%):%s\n' "$C_YELLOW" "$CPU_THRESHOLD" "$C_RESET"
+    while IFS='|' read -r pid ppid user cpu mem vsz rss stat start ptime command; do
+        [[ -z "$pid" ]] && continue
+        local cpu_int="${cpu%%.*}"
+        [[ ! "$cpu_int" =~ ^[0-9]+$ ]] && continue
+        if (( cpu_int > CPU_THRESHOLD )); then
+            printf '   %s🔥%s PID %s: %s%s%%%s CPU - %s%s%s running %s%s%s\n' \
+                "$C_RED" "$C_RESET" "$pid" "$C_YELLOW" "$cpu" "$C_RESET" \
+                "$C_CYAN" "$user" "$C_RESET" "$C_WHITE" "${command:0:50}" "$C_RESET"
+            alert_count=$(( alert_count + 1 ))
         fi
-    done < <(get_process_info "cpu" "" 100)
-    
-    if [ "$alert_count" -eq 0 ]; then
-        echo -e "   ${C_GREEN}✅ All processes behaving nicely${C_RESET}"
+    done < <(get_process_info "cpu" "$FILTER_USER" 0)
+
+    if (( alert_count == 0 )); then
+        printf '   %s✅ All processes behaving nicely%s\n' "$C_GREEN" "$C_RESET"
     fi
-    
-    echo ""
-    
-    # Check memory usage alerts
-    echo -e "${C_YELLOW}🧠 High Memory Usage (>${MEMORY_THRESHOLD}%):${C_RESET}"
+
+    printf '\n%s🧠 High Memory Usage (>%d%%):%s\n' "$C_YELLOW" "$MEMORY_THRESHOLD" "$C_RESET"
     local mem_alert_count=0
-    while IFS='|' read -r pid ppid user cpu mem vsz rss stat start time command; do
-        local mem_int="${mem%.*}"
-        if [ "${mem_int:-0}" -gt "$MEMORY_THRESHOLD" ]; then
-            # Convert RSS to human readable
+    while IFS='|' read -r pid ppid user cpu mem vsz rss stat start ptime command; do
+        [[ -z "$pid" ]] && continue
+        local mem_int="${mem%%.*}"
+        [[ ! "$mem_int" =~ ^[0-9]+$ ]] && continue
+        if (( mem_int > MEMORY_THRESHOLD )); then
             local mem_human
-            if [ "$rss" -gt 1048576 ]; then
-                mem_human=$(awk "BEGIN {printf \"%.1fG\", $rss/1048576}")
-            elif [ "$rss" -gt 1024 ]; then
-                mem_human=$(awk "BEGIN {printf \"%.1fM\", $rss/1024}")
-            else
-                mem_human="${rss}K"
-            fi
-            echo -e "   ${C_RED}💾${C_RESET} PID $pid: ${C_YELLOW}$mem_human${C_RESET} memory - ${C_CYAN}$user${C_RESET} running ${C_WHITE}${command:0:40}${C_RESET}"
-            mem_alert_count=$((mem_alert_count + 1))
+            mem_human="$(format_rss_human "$rss")"
+            printf '   %s💾%s PID %s: %s%s%s (%s%%) - %s%s%s running %s%s%s\n' \
+                "$C_RED" "$C_RESET" "$pid" "$C_YELLOW" "$mem_human" "$C_RESET" "$mem" \
+                "$C_CYAN" "$user" "$C_RESET" "$C_WHITE" "${command:0:50}" "$C_RESET"
+            mem_alert_count=$(( mem_alert_count + 1 ))
         fi
-    done < <(get_process_info "memory" "" 100)
-    
-    if [ "$mem_alert_count" -eq 0 ]; then
-        echo -e "   ${C_GREEN}✅ Memory usage is under control${C_RESET}"
+    done < <(get_process_info "memory" "$FILTER_USER" 0)
+
+    if (( mem_alert_count == 0 )); then
+        printf '   %s✅ Memory usage is under control%s\n' "$C_GREEN" "$C_RESET"
     fi
-    
-    # System load average
-    echo ""
-    echo -e "${C_YELLOW}⚖️  System Load Average:${C_RESET}"
+
+    printf '\n%s⚖️  System Load Average:%s\n' "$C_YELLOW" "$C_RESET"
     local load_avg
-    load_avg=$(uptime | awk -F'load average:' '{print $2}')
-    echo -e "   ${C_CYAN}Load:${C_RESET}$load_avg"
-    
-    local total_alerts=$((alert_count + mem_alert_count))
-    if [ "$total_alerts" -gt 5 ]; then
-        echo ""
-        echo -e "${C_BRED}⚠️  ATTENTION: ${total_alerts} processes need immediate attention!${C_RESET}"
+    load_avg="$(uptime | awk -F'load average:' '{print $2}')"
+    printf '   %sLoad:%s%s\n' "$C_CYAN" "$C_RESET" "$load_avg"
+
+    local total_alerts=$(( alert_count + mem_alert_count ))
+    if (( total_alerts > 5 )); then
+        printf '\n%s⚠️  ATTENTION: %d processes need immediate attention!%s\n' "$C_BRED" "$total_alerts" "$C_RESET"
     fi
 }
 
 kill_process_with_style() {
     local pid="$1"
     local signal="${2:-TERM}"
-    
+    local skip_confirm="${3:-0}"
+
     if ! kill -0 "$pid" 2>/dev/null; then
-        echo -e "${C_RED}❌ Process $pid is already dead. Someone beat us to it!${C_RESET}"
+        printf '%s❌ Process %s does not exist or permission denied.%s\n' "$C_RED" "$pid" "$C_RESET"
         return 1
     fi
-    
-    # Get process info for dramatic effect
-    local process_info
-    process_info=$(ps -p "$pid" -o pid,user,command --no-headers 2>/dev/null || echo "$pid unknown unknown")
+
+    local process_info p_pid p_user p_command
+    process_info="$(ps -p "$pid" -o pid=,user=,args= 2>/dev/null || echo "$pid unknown unknown")"
     read -r p_pid p_user p_command <<< "$process_info"
-    
-    echo -e "${C_PURPLE}⚔️  Preparing to terminate process...${C_RESET}"
-    echo -e "   ${C_WHITE}PID: ${C_YELLOW}$pid${C_RESET}"
-    echo -e "   ${C_WHITE}User: ${C_CYAN}$p_user${C_RESET}"
-    echo -e "   ${C_WHITE}Command: ${C_GREEN}$p_command${C_RESET}"
-    echo ""
-    
-    echo -ne "${C_BRED}💀 Are you absolutely sure you want to terminate this process?${C_RESET} [${C_GREEN}y${C_RESET}/${C_RED}N${C_RESET}] "
-    read -r confirmation
-    
-    case "$confirmation" in
-        [yY]|[yY][eE][sS])
-            echo -e "${C_PURPLE}🗡️  Sending $signal signal to process $pid...${C_RESET}"
-            if kill -s "$signal" "$pid" 2>/dev/null; then
-                sleep 1
-                if kill -0 "$pid" 2>/dev/null; then
-                    if [ "$signal" = "TERM" ]; then
-                        echo -e "${C_YELLOW}⚠️  Process resisted termination. Escalating to SIGKILL...${C_RESET}"
-                        return $(kill_process_with_style "$pid" "KILL")
-                    else
-                        echo -e "${C_RED}💥 Process $pid refused to die. This is concerning.${C_RESET}"
-                        return 1
-                    fi
-                else
-                    echo -e "${C_BGREEN}✨ Process $pid has been terminated successfully!${C_RESET}"
-                    echo -e "${C_DIM}\"Another one bites the dust!\" - Process Warden 9000™${C_RESET}"
-                    return 0
-                fi
-            else
-                echo -e "${C_RED}❌ Failed to terminate process $pid. Permission denied?${C_RESET}"
-                return 1
-            fi
-            ;;
+
+    if [[ "$skip_confirm" -eq 0 ]]; then
+        printf '%s⚔️  Preparing to terminate process...%s\n' "$C_PURPLE" "$C_RESET"
+        printf '   %sPID:%s     %s%s%s\n' "$C_WHITE" "$C_RESET" "$C_YELLOW" "$p_pid" "$C_RESET"
+        printf '   %sUser:%s    %s%s%s\n' "$C_WHITE" "$C_RESET" "$C_CYAN" "$p_user" "$C_RESET"
+        printf '   %sCommand:%s %s%s%s\n\n' "$C_WHITE" "$C_RESET" "$C_GREEN" "$p_command" "$C_RESET"
+
+        printf '%s💀 Terminate this process?%s [%sy%s/%sN%s] ' \
+            "$C_BRED" "$C_RESET" "$C_GREEN" "$C_RESET" "$C_RED" "$C_RESET"
+        local confirmation=""
+        read -r confirmation || return 1
+
+        case "$confirmation" in
+            [yY]|[yY][eE][sS]) ;;
+            *)
+                printf '%s😇 Process %s has been spared. How merciful of you.%s\n' "$C_YELLOW" "$pid" "$C_RESET"
+                return 0
+                ;;
+        esac
+    fi
+
+    printf '%s🗡️  Sending SIG%s to process %s...%s\n' "$C_PURPLE" "$signal" "$pid" "$C_RESET"
+    if ! kill -s "$signal" "$pid" 2>/dev/null; then
+        printf '%s❌ Failed to send signal to process %s. Permission denied?%s\n' "$C_RED" "$pid" "$C_RESET"
+        return 1
+    fi
+
+    sleep 1
+    if kill -0 "$pid" 2>/dev/null; then
+        if [[ "$signal" == "TERM" ]]; then
+            printf '%s⚠️  Process resisted SIGTERM. Escalating to SIGKILL...%s\n' "$C_YELLOW" "$C_RESET"
+            kill_process_with_style "$pid" "KILL" 1
+            return $?
+        else
+            printf '%s💥 Process %s refused to die (uninterruptible sleep / zombie?).%s\n' "$C_RED" "$pid" "$C_RESET"
+            return 1
+        fi
+    fi
+
+    printf '%s✨ Process %s has been terminated successfully!%s\n' "$C_BGREEN" "$pid" "$C_RESET"
+    printf '%s"Another one bites the dust!" - Process Warden 9000™%s\n' "$C_DIM" "$C_RESET"
+    return 0
+}
+
+restart_process() {
+    local pid="$1"
+
+    if ! kill -0 "$pid" 2>/dev/null; then
+        printf '%s❌ Process %s does not exist or permission denied.%s\n' "$C_RED" "$pid" "$C_RESET"
+        return 1
+    fi
+
+    if [[ ! -r "/proc/${pid}/cmdline" ]]; then
+        printf '%s❌ Cannot read /proc/%s/cmdline (permission denied).%s\n' "$C_RED" "$pid" "$C_RESET"
+        return 1
+    fi
+
+    # Read NUL-separated argv array accurately
+    local -a argv=()
+    local arg
+    while IFS= read -r -d '' arg; do
+        argv+=("$arg")
+    done < "/proc/${pid}/cmdline"
+
+    if (( ${#argv[@]} == 0 )); then
+        printf '%s❌ Process %s has no readable command line (kernel thread?).%s\n' "$C_RED" "$pid" "$C_RESET"
+        return 1
+    fi
+
+    local cwd=""
+    cwd="$(readlink -f "/proc/${pid}/cwd" 2>/dev/null || pwd)"
+
+    printf '%s🔄 Preparing to restart process %s...%s\n' "$C_CYAN" "$pid" "$C_RESET"
+    printf '   %sCWD:%s     %s\n' "$C_WHITE" "$C_RESET" "$cwd"
+    printf '   %sCommand:%s %s%s%s\n\n' "$C_WHITE" "$C_RESET" "$C_GREEN" "${argv[*]}" "$C_RESET"
+
+    printf '%sProceed with restart?%s [%sy%s/%sN%s] ' \
+        "$C_BYELLOW" "$C_RESET" "$C_GREEN" "$C_RESET" "$C_RED" "$C_RESET"
+    local confirm=""
+    read -r confirm || return 1
+    case "$confirm" in
+        [yY]|[yY][eE][sS]) ;;
         *)
-            echo -e "${C_YELLOW}😇 Process $pid has been spared. How merciful of you.${C_RESET}"
+            printf '%sRestart cancelled.%s\n' "$C_YELLOW" "$C_RESET"
             return 0
             ;;
     esac
+
+    kill_process_with_style "$pid" "TERM" 1 || return 1
+
+    printf '%s🚀 Relaunching command in %s...%s\n' "$C_CYAN" "$cwd" "$C_RESET"
+    (
+        cd "$cwd" 2>/dev/null || true
+        nohup "${argv[@]}" >/dev/null 2>&1 &
+        printf '%s✅ Relaunched with new PID: %s%d%s\n' "$C_BGREEN" "$C_YELLOW" "$!" "$C_RESET"
+    )
 }
 
 watch_process() {
     local process_name="$1"
-    
-    echo -e "${C_BCYAN}👁️  WATCHING PROCESS: $process_name${C_RESET}"
-    echo -e "${C_DIM}Vigilant monitoring engaged...${C_RESET}"
-    echo ""
-    
+
     while true; do
-        # Clear screen and show header
-        clear
+        safe_clear
         print_banner
-        echo -e "${C_BYELLOW}🔍 Monitoring: $process_name${C_RESET} (Press Ctrl+C to stop)"
-        echo ""
-        
-        # Find matching processes
+        printf '%s🔍 Monitoring:%s %s%s%s %s(Ctrl+C to stop, refresh %ds)%s\n\n' \
+            "$C_BYELLOW" "$C_RESET" "$C_BWHITE" "$process_name" "$C_RESET" \
+            "$C_DIM" "$UPDATE_INTERVAL" "$C_RESET"
+
+        print_table_header
         local found=0
-        while IFS='|' read -r pid ppid user cpu mem vsz rss stat start time command; do
-            if [[ "$command" == *"$process_name"* ]]; then
-                format_process_line "$pid" "$ppid" "$user" "$cpu" "$mem" "$vsz" "$rss" "$stat" "$start" "$time" "$command"
-                found=1
-            fi
-        done < <(get_process_info "cpu" "" 100)
-        
-        if [ "$found" -eq 0 ]; then
-            echo -e "${C_YELLOW}⚠️  No processes found matching '$process_name'${C_RESET}"
+        while IFS='|' read -r pid ppid user cpu mem vsz rss stat start ptime command; do
+            [[ -z "$pid" ]] && continue
+            format_process_line "$pid" "$ppid" "$user" "$cpu" "$mem" "$vsz" "$rss" "$stat" "$start" "$ptime" "$command"
+            found=1
+        done < <(get_process_info "$SORT_BY" "$FILTER_USER" 0 "$process_name")
+
+        if (( found == 0 )); then
+            printf '%s⚠️  No processes found matching '\''%s'\''%s\n' "$C_YELLOW" "$process_name" "$C_RESET"
         fi
-        
-        echo ""
-        echo -e "${C_DIM}Last updated: $(date) (refreshing every ${UPDATE_INTERVAL}s)${C_RESET}"
-        
+
+        printf '\n%sLast updated: %s%s\n' "$C_DIM" "$(date '+%H:%M:%S')" "$C_RESET"
         sleep "$UPDATE_INTERVAL"
     done
 }
 
 interactive_dashboard() {
-    if [ "$QUIET_MODE" -eq 0 ]; then
-        clear
-        print_banner
-    fi
-    
-    echo -e "${C_BBLUE}🎛️  INTERACTIVE PROCESS DASHBOARD${C_RESET}"
-    echo -e "${C_WHITE}Welcome to the Process Warden's command center!${C_RESET}"
-    echo ""
-    
-    # Hide cursor for cleaner display
     tput civis 2>/dev/null || true
-    
+
     while true; do
-        # Show current processes
-        echo -e "${C_YELLOW}📊 Top $TOP_N Processes (sorted by $SORT_BY):${C_RESET}"
-        echo ""
-        printf "%s%-8s %-6s %-10s %5s %5s %-8s %-12s %s%s\n" \
-            "$C_BOLD" "PID" "PPID" "USER" "CPU%" "MEM%" "MEMORY" "STATE" "COMMAND" "$C_RESET"
-        echo "────────────────────────────────────────────────────────────────────────────────"
-        
-        while IFS='|' read -r pid ppid user cpu mem vsz rss stat start time command; do
-            format_process_line "$pid" "$ppid" "$user" "$cpu" "$mem" "$vsz" "$rss" "$stat" "$start" "$time" "$command"
-        done < <(get_process_info "$SORT_BY" "$FILTER_USER" "$TOP_N")
-        
-        echo ""
-        echo -e "${C_CYAN}Commands: ${C_WHITE}k${C_RESET}ill ${C_WHITE}r${C_RESET}estart ${C_WHITE}t${C_RESET}ree ${C_WHITE}a${C_RESET}lerts ${C_WHITE}f${C_RESET}ilter ${C_WHITE}q${C_RESET}uit ${C_WHITE}Space${C_RESET}=refresh${C_RESET}"
-        echo -ne "${C_YELLOW}Enter command${C_RESET} > "
-        
-        # Read single character without pressing enter
-        read -n 1 -s cmd
-        echo ""
-        
+        safe_clear
+        print_banner
+
+        local filter_note=""
+        [[ -n "$FILTER_USER" ]] && filter_note+=" | user:${FILTER_USER}"
+        [[ -n "$SEARCH_QUERY" ]] && filter_note+=" | search:${SEARCH_QUERY}"
+
+        printf '%s📊 Top %d Processes%s %s(sort: %s%s | %s)%s\n\n' \
+            "$C_BYELLOW" "$TOP_N" "$C_RESET" \
+            "$C_DIM" "$SORT_BY" "$filter_note" "$(date '+%H:%M:%S')" "$C_RESET"
+
+        print_table_header
+
+        local count=0
+        while IFS='|' read -r pid ppid user cpu mem vsz rss stat start ptime command; do
+            [[ -z "$pid" ]] && continue
+            format_process_line "$pid" "$ppid" "$user" "$cpu" "$mem" "$vsz" "$rss" "$stat" "$start" "$ptime" "$command"
+            count=$(( count + 1 ))
+        done < <(get_process_info "$SORT_BY" "$FILTER_USER" "$TOP_N" "$SEARCH_QUERY")
+
+        if (( count == 0 )); then
+            printf '%sNo matching processes found.%s\n' "$C_YELLOW" "$C_RESET"
+        fi
+
+        printf '\n%sKeys:%s %sk%sill  %sr%sestart  %sm%sem/cpu  %st%sree  %sa%slerts  %sf%silter-user  %s/%ssearch  %sSpace%s=refresh  %sq%suit\n' \
+            "$C_CYAN" "$C_RESET" \
+            "$C_BWHITE" "$C_RESET" "$C_BWHITE" "$C_RESET" "$C_BWHITE" "$C_RESET" \
+            "$C_BWHITE" "$C_RESET" "$C_BWHITE" "$C_RESET" "$C_BWHITE" "$C_RESET" \
+            "$C_BWHITE" "$C_RESET" "$C_BWHITE" "$C_RESET" "$C_BWHITE" "$C_RESET"
+
+        # Auto-refresh every UPDATE_INTERVAL seconds if no key is pressed
+        local cmd="" rc=0
+        IFS= read -r -t "$UPDATE_INTERVAL" -n 1 -s cmd || rc=$?
+
+        # Timeout (rc > 128) -> refresh loop
+        if (( rc > 128 )); then
+            continue
+        fi
+        # EOF on stdin -> exit cleanly
+        if (( rc != 0 )); then
+            break
+        fi
+
+        # Swallow escape sequences (e.g., arrow keys) without quitting
+        if [[ "$cmd" == $'\e' ]]; then
+            read -r -t 0.05 -n 2 -s _ 2>/dev/null || true
+            continue
+        fi
+
         case "$cmd" in
             'k')
-                echo -ne "${C_YELLOW}Enter PID to kill${C_RESET} > "
-                read -r kill_pid
+                tput cnorm 2>/dev/null || true
+                printf '\n%sEnter PID to kill >%s ' "$C_YELLOW" "$C_RESET"
+                local kill_pid=""
+                read -r kill_pid || true
                 if [[ "$kill_pid" =~ ^[0-9]+$ ]]; then
-                    kill_process_with_style "$kill_pid"
-                    echo -ne "${C_DIM}Press any key to continue...${C_RESET}"
-                    read -n 1 -s
+                    kill_process_with_style "$kill_pid" || true
+                elif [[ -n "$kill_pid" ]]; then
+                    printf '%sInvalid PID: %s%s\n' "$C_RED" "$kill_pid" "$C_RESET"
+                fi
+                printf '%sPress any key to continue...%s' "$C_DIM" "$C_RESET"
+                read -r -n 1 -s _ || true
+                tput civis 2>/dev/null || true
+                ;;
+            'r')
+                tput cnorm 2>/dev/null || true
+                printf '\n%sEnter PID to restart >%s ' "$C_YELLOW" "$C_RESET"
+                local r_pid=""
+                read -r r_pid || true
+                if [[ "$r_pid" =~ ^[0-9]+$ ]]; then
+                    restart_process "$r_pid" || true
+                elif [[ -n "$r_pid" ]]; then
+                    printf '%sInvalid PID: %s%s\n' "$C_RED" "$r_pid" "$C_RESET"
+                fi
+                printf '%sPress any key to continue...%s' "$C_DIM" "$C_RESET"
+                read -r -n 1 -s _ || true
+                tput civis 2>/dev/null || true
+                ;;
+            'm')
+                if [[ "$SORT_BY" == "cpu" ]]; then
+                    SORT_BY="memory"
                 else
-                    echo -e "${C_RED}Invalid PID${C_RESET}"
+                    SORT_BY="cpu"
                 fi
                 ;;
             't')
-                clear
+                safe_clear
                 show_process_tree
-                echo -ne "${C_DIM}Press any key to continue...${C_RESET}"
-                read -n 1 -s
+                printf '\n%sPress any key to continue...%s' "$C_DIM" "$C_RESET"
+                read -r -n 1 -s _ || true
                 ;;
             'a')
-                clear
+                safe_clear
                 check_alerts
-                echo -ne "${C_DIM}Press any key to continue...${C_RESET}"
-                read -n 1 -s
+                printf '\n%sPress any key to continue...%s' "$C_DIM" "$C_RESET"
+                read -r -n 1 -s _ || true
                 ;;
             'f')
-                echo -ne "${C_YELLOW}Filter by user (empty for all)${C_RESET} > "
-                read -r FILTER_USER
+                tput cnorm 2>/dev/null || true
+                printf '\n%sFilter by user (empty for all) >%s ' "$C_YELLOW" "$C_RESET"
+                read -r FILTER_USER || true
+                tput civis 2>/dev/null || true
                 ;;
-            'q'|$'\e')
-                echo -e "${C_GREEN}👋 Guardian duty complete! Farewell.${C_RESET}"
+            '/')
+                tput cnorm 2>/dev/null || true
+                printf '\n%sSearch command (empty to clear) >%s ' "$C_YELLOW" "$C_RESET"
+                read -r SEARCH_QUERY || true
+                tput civis 2>/dev/null || true
+                ;;
+            'q'|'Q')
+                printf '\n%s👋 Guardian duty complete! Farewell.%s\n' "$C_GREEN" "$C_RESET"
                 break
                 ;;
-            ' ')
-                # Refresh - just continue loop
-                ;;
-            *)
-                echo -e "${C_RED}Unknown command. Try again.${C_RESET}"
-                sleep 1
+            ' '|'')
+                # Immediate refresh
                 ;;
         esac
-        
-        clear
-        if [ "$QUIET_MODE" -eq 0 ]; then
-            print_banner
-        fi
     done
-    
-    # Restore cursor
+
     tput cnorm 2>/dev/null || true
+}
+
+require_arg() {
+    local opt="$1" count="$2"
+    if (( count < 2 )); then
+        printf '%s❌ Option %s requires an argument.%s\n' "$C_RED" "$opt" "$C_RESET" >&2
+        exit 2
+    fi
 }
 
 main() {
     local operation=""
     local target=""
-    
-    # Parse command line arguments
+
     while [[ $# -gt 0 ]]; do
         case "$1" in
             -w|--watch)
+                require_arg "$1" $#
                 operation="watch"
                 target="$2"
                 shift 2
                 ;;
             -k|--kill)
+                require_arg "$1" $#
                 operation="kill"
                 target="$2"
                 shift 2
                 ;;
             -r|--restart)
+                require_arg "$1" $#
                 operation="restart"
                 target="$2"
                 shift 2
                 ;;
             -t|--top)
+                require_arg "$1" $#
                 operation="top"
+                if [[ ! "$2" =~ ^[1-9][0-9]*$ ]]; then
+                    printf '%s❌ --top requires a positive integer (got '\''%s'\'').%s\n' "$C_RED" "$2" "$C_RESET" >&2
+                    exit 2
+                fi
                 TOP_N="$2"
                 shift 2
                 ;;
@@ -533,10 +697,12 @@ main() {
                 shift
                 ;;
             -u|--user)
+                require_arg "$1" $#
                 FILTER_USER="$2"
                 shift 2
                 ;;
             -s|--service)
+                require_arg "$1" $#
                 operation="service"
                 target="$2"
                 shift 2
@@ -550,15 +716,11 @@ main() {
                 shift
                 ;;
             -j|--json)
-                operation="json"
+                JSON_MODE=1
                 shift
                 ;;
             -q|--quiet)
                 QUIET_MODE=1
-                shift
-                ;;
-            -d|--daemon)
-                DAEMON_MODE=1
                 shift
                 ;;
             -h|--help)
@@ -566,29 +728,32 @@ main() {
                 exit 0
                 ;;
             -v|--version)
-                echo "Process Warden 9000™ v$SCRIPT_VERSION"
-                echo "by ShadowHarvy (Chief Process Guardian)"
+                printf 'Process Warden 9000™ v%s\nby ShadowHarvy (Chief Process Guardian)\n' "$SCRIPT_VERSION"
                 exit 0
                 ;;
             -*)
-                echo -e "${C_RED}❌ Unknown option: $1${C_RESET}" >&2
-                echo -e "${C_YELLOW}💡 Try '$0 --help' for usage information${C_RESET}" >&2
+                printf '%s❌ Unknown option: %s%s\n' "$C_RED" "$1" "$C_RESET" >&2
+                printf '%s💡 Try '\''%s --help'\'' for usage information%s\n' "$C_YELLOW" "$0" "$C_RESET" >&2
                 exit 2
                 ;;
             *)
-                echo -e "${C_RED}❌ Unexpected argument: $1${C_RESET}" >&2
+                printf '%s❌ Unexpected argument: %s%s\n' "$C_RED" "$1" "$C_RESET" >&2
                 exit 2
                 ;;
         esac
     done
-    
-    # Show banner (unless quiet)
-    if [ "$QUIET_MODE" -eq 0 ] && [ "$operation" != "json" ]; then
-        print_banner
-        sleep 1
+
+    # JSON mode overrides table output for list operations
+    if [[ "$JSON_MODE" -eq 1 ]]; then
+        output_json
+        exit 0
     fi
-    
-    # Execute operation
+
+    # Show banner for non-interactive, non-watch commands
+    if [[ "$QUIET_MODE" -eq 0 && "$operation" != "watch" && -n "$operation" ]]; then
+        print_banner
+    fi
+
     case "$operation" in
         "watch")
             watch_process "$target"
@@ -597,7 +762,15 @@ main() {
             if [[ "$target" =~ ^[0-9]+$ ]]; then
                 kill_process_with_style "$target"
             else
-                echo -e "${C_RED}❌ Invalid PID: $target${C_RESET}" >&2
+                printf '%s❌ Invalid PID: %s%s\n' "$C_RED" "$target" "$C_RESET" >&2
+                exit 2
+            fi
+            ;;
+        "restart")
+            if [[ "$target" =~ ^[0-9]+$ ]]; then
+                restart_process "$target"
+            else
+                printf '%s❌ Invalid PID: %s%s\n' "$C_RED" "$target" "$C_RESET" >&2
                 exit 2
             fi
             ;;
@@ -608,38 +781,31 @@ main() {
             check_alerts
             ;;
         "top")
-            echo -e "${C_BYELLOW}🏆 Top $TOP_N Processes (by $SORT_BY):${C_RESET}"
-            echo ""
-            printf "%s%-8s %-6s %-10s %5s %5s %-8s %-12s %s%s\n" \
-                "$C_BOLD" "PID" "PPID" "USER" "CPU%" "MEM%" "MEMORY" "STATE" "COMMAND" "$C_RESET"
-            echo "────────────────────────────────────────────────────────────────────────────────"
-            
-            while IFS='|' read -r pid ppid user cpu mem vsz rss stat start time command; do
-                format_process_line "$pid" "$ppid" "$user" "$cpu" "$mem" "$vsz" "$rss" "$stat" "$start" "$time" "$command"
-            done < <(get_process_info "$SORT_BY" "$FILTER_USER" "$TOP_N")
+            printf '%s🏆 Top %d Processes (sorted by %s):%s\n\n' "$C_BYELLOW" "$TOP_N" "$SORT_BY" "$C_RESET"
+            print_table_header
+            while IFS='|' read -r pid ppid user cpu mem vsz rss stat start ptime command; do
+                [[ -z "$pid" ]] && continue
+                format_process_line "$pid" "$ppid" "$user" "$cpu" "$mem" "$vsz" "$rss" "$stat" "$start" "$ptime" "$command"
+            done < <(get_process_info "$SORT_BY" "$FILTER_USER" "$TOP_N" "$SEARCH_QUERY")
             ;;
         "service")
-            echo -e "${C_BCYAN}🔧 Service Status: $target${C_RESET}"
+            printf '%s🔧 Service Status: %s%s\n' "$C_BCYAN" "$target" "$C_RESET"
             if command -v systemctl >/dev/null 2>&1; then
-                systemctl status "$target" --no-pager
+                systemctl status "$target" --no-pager || true
             else
-                echo -e "${C_YELLOW}⚠️  systemctl not available${C_RESET}"
+                printf '%s⚠️  systemctl not available%s\n' "$C_YELLOW" "$C_RESET"
             fi
             ;;
         *)
-            # Default to interactive mode
             INTERACTIVE_MODE=1
             interactive_dashboard
             ;;
     esac
-    
-    # Final flourish
-    if [ "$QUIET_MODE" -eq 0 ] && [ "$operation" != "watch" ] && [ "$INTERACTIVE_MODE" -eq 0 ]; then
-        echo ""
-        echo -e "${C_BGREEN}🛡️  Guardian duty complete! All processes accounted for.${C_RESET}"
-        echo -e "${C_DIM}\"Vigilance is the price of liberty!\" - Process Warden 9000™${C_RESET}"
+
+    if [[ "$QUIET_MODE" -eq 0 && "$operation" != "watch" && "$operation" != "json" && "$INTERACTIVE_MODE" -eq 0 ]]; then
+        printf '\n%s🛡️  Guardian duty complete! All processes accounted for.%s\n' "$C_BGREEN" "$C_RESET"
+        printf '%s"Vigilance is the price of liberty!" - Process Warden 9000™%s\n' "$C_DIM" "$C_RESET"
     fi
 }
 
-# --- Script Entry Point ---
 main "$@"
