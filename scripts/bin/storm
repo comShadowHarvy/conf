@@ -178,6 +178,7 @@ class StormAudio:
         # Live parameters updated by the simulator loop
         self.intensity = 0.5
         self.wind = 0.2
+        self.winter = 0.0
         if enabled:
             self.set_enabled(True)
 
@@ -270,20 +271,24 @@ class StormAudio:
             while not self._stop_event.is_set() and proc.poll() is None:
                 inten = clamp(self.intensity, 0.05, 1.0)
                 wmag = clamp(abs(self.wind), 0.0, 1.5)
-                rain_gain = lerp(900.0, 4600.0, inten ** 1.1)
-                wind_gain = lerp(250.0, 3800.0, clamp(wmag / 1.4, 0.0, 1.0) ** 1.4)
-                wind_alpha = lerp(0.015, 0.048, clamp(wmag / 1.4, 0.0, 1.0))
+                win = clamp(self.winter, 0.0, 1.0)
+                # Crossfade from pattering rain to howling Arctic blizzard wind
+                rain_gain = lerp(900.0, 4600.0, inten ** 1.1) * (1.0 - win * 0.85)
+                snow_hiss_gain = lerp(220.0, 1300.0, inten) * win
+                wind_boost = 1.0 + win * 0.85
+                wind_gain = lerp(250.0, 4200.0, clamp(wmag / 1.4, 0.0, 1.0) ** 1.25) * wind_boost
+                wind_alpha = lerp(0.015, 0.052, clamp(wmag / 1.4, 0.0, 1.0))
 
                 for i in range(chunk_n):
                     n = rand() * 2.0 - 1.0
-                    # Soft pattering rain (band-shaped noise)
+                    # Soft pattering rain / crystalline snow hiss
                     rain_lp += 0.34 * (n - rain_lp)
                     rain_hp += 0.04 * (rain_lp - rain_hp)
-                    rain_sig = (rain_lp - rain_hp) * rain_gain
+                    rain_sig = (rain_lp - rain_hp) * (rain_gain + snow_hiss_gain)
 
-                    # Low howling wind swell
-                    phase += 0.00018
-                    swell = 0.65 + 0.35 * math.sin(phase)
+                    # Low howling wind swell (deeper & more gusty in winter)
+                    phase += 0.00018 + win * 0.00008
+                    swell = 0.62 + 0.38 * math.sin(phase)
                     wind_lp1 += wind_alpha * (n - wind_lp1)
                     wind_lp2 += (wind_alpha * 0.65) * (wind_lp1 - wind_lp2)
                     wind_sig = wind_lp2 * wind_gain * swell
@@ -453,6 +458,8 @@ class Raindrop:
     layer: int  # 0 = far, 1 = mid, 2 = near
     vy: float
     vx_jitter: float
+    is_snow: bool = False
+    phase: float = 0.0
 
 
 @dataclass
@@ -522,6 +529,7 @@ class StormSimulator:
         flat_ground: bool = False,
         show_hud: bool = True,
         show_cabin: bool = True,
+        winter: bool = False,
         theme: str = "night",
         seed: Optional[int] = None,
         audio: Optional[StormAudio] = None,
@@ -531,6 +539,8 @@ class StormSimulator:
         self.flat_ground = flat_ground
         self.show_hud = show_hud
         self.show_cabin = show_cabin
+        self.winter_mode = winter
+        self.freeze_level = 1.0 if winter else 0.0
         self.theme_idx = THEME_ORDER.index(theme) if theme in THEME_ORDER else 0
         self.audio = audio or StormAudio(enabled=False)
         self.terrain_seed = seed if seed is not None else random.randint(1, 999999)
@@ -556,6 +566,7 @@ class StormSimulator:
         self.terrain: List[float] = []
         self.slope: List[float] = []
         self.water: List[float] = []
+        self.snow: List[float] = []
         self.flux: List[float] = []
         self.wetness: List[float] = []
         self.wave: List[float] = []
@@ -603,6 +614,9 @@ class StormSimulator:
 
     def cycle_theme(self) -> None:
         self.theme_idx = (self.theme_idx + 1) % len(THEME_ORDER)
+
+    def toggle_winter(self) -> None:
+        self.winter_mode = not self.winter_mode
 
     def regenerate_landscape(self) -> None:
         self.terrain_seed = random.randint(1, 999999)
@@ -702,6 +716,11 @@ class StormSimulator:
             self.slope[x] = (r - l) * 0.5
 
         self.water = [0.0] * w
+        if self.winter_mode:
+            # Start winter mode with a light fresh coat of snow across the hills
+            self.snow = [rng.uniform(0.18, 0.36) for _ in range(w)]
+        else:
+            self.snow = [0.0] * w
         self.flux = [0.0] * w
         self.wetness = [0.15] * w
         self.wave = [0.0] * w
@@ -760,6 +779,7 @@ class StormSimulator:
             return
         old_w = self.width
         old_water = self.water
+        old_snow = self.snow
         self.width = new_w
         self.height = new_h
         self._init_sky()
@@ -769,6 +789,8 @@ class StormSimulator:
             for x in range(new_w):
                 src = min(old_w - 1, int(x * old_w / new_w))
                 self.water[x] = min(old_water[src], cap)
+                if old_snow:
+                    self.snow[x] = min(old_snow[src], self.view_height * 0.22)
         self._init_clouds()
         self.raindrops = [r for r in self.raindrops if 0 <= r.x < new_w and r.y < self.view_height]
         self.bolts.clear()
@@ -817,7 +839,8 @@ class StormSimulator:
         target = self._target_raindrops() // 2
         for _ in range(target):
             layer = random.choices([0, 1, 2], weights=[0.35, 0.40, 0.25])[0]
-            vy = (0.55, 0.95, 1.45)[layer] * random.uniform(0.85, 1.15)
+            is_snow = self.winter_mode
+            vy = ((0.20, 0.34, 0.50) if is_snow else (0.55, 0.95, 1.45))[layer] * random.uniform(0.85, 1.15)
             rx = random.uniform(0, self.width - 1)
             max_y = max(3.0, self.surface_y(int(rx)) - 1.0)
             self.raindrops.append(
@@ -827,6 +850,8 @@ class StormSimulator:
                     layer=layer,
                     vy=vy,
                     vx_jitter=random.uniform(-0.12, 0.12),
+                    is_snow=is_snow,
+                    phase=random.uniform(0.0, math.tau),
                 )
             )
 
@@ -846,7 +871,7 @@ class StormSimulator:
 
     def surface_y(self, x: int) -> float:
         ix = int(clamp(x, 0, self.width - 1))
-        total_h = self.terrain[ix] + self.water[ix] + self.wave[ix]
+        total_h = self.terrain[ix] + self.water[ix] + self.wave[ix] + self.snow[ix]
         return self.view_height - total_h
 
     def trigger_sheet_lightning(self) -> None:
@@ -970,6 +995,7 @@ class StormSimulator:
     def drain_water(self) -> None:
         for x in range(self.width):
             self.water[x] *= 0.20
+            self.snow[x] *= 0.20
             self.flux[x] *= 0.20
             self.wave[x] *= 0.25
             self.wave_v[x] *= 0.25
@@ -1002,9 +1028,16 @@ class StormSimulator:
         base_wave = 0.22 * math.sin(self.sim_time * 0.19)
         self.wind = clamp(self.wind_bias * (0.65 + 0.65 * self.intensity) + base_wave + self.gust, -1.6, 1.6)
 
+        # Smooth season freeze/thaw transition
+        if self.winter_mode:
+            self.freeze_level = min(1.0, self.freeze_level + dt * 0.24)
+        else:
+            self.freeze_level = max(0.0, self.freeze_level - dt * 0.20)
+
         # Feed live weather params to ambient audio engine
         self.audio.intensity = self.intensity
         self.audio.wind = self.wind
+        self.audio.winter = self.freeze_level
 
         if self.cabin_flicker > 0.0:
             self.cabin_flicker = max(0.0, self.cabin_flicker - dt)
@@ -1034,7 +1067,7 @@ class StormSimulator:
                 next_smoke.append(sp)
         self.smoke = next_smoke
 
-        # 4. Wind-blown leaves stripped from ridge pines during strong gusts
+        # 4. Wind-blown leaves (rain) or frosty pine flurries (winter) during strong gusts
         if abs(self.wind) > 0.65 and self.trees and len(self.leaves) < 16:
             if random.random() < (abs(self.wind) - 0.55) * 0.35:
                 tr = random.choice(self.trees)
@@ -1082,42 +1115,72 @@ class StormSimulator:
                 next_streaks.append(s)
         self.streaks = next_streaks
 
-        # 6. Spawn & advance rain
+        # 6. Spawn & advance precipitation (raindrops or swirling snowflakes)
         target_drops = self._target_raindrops()
+        if self.freeze_level > 0.4:
+            # Blizzards look richer with slightly more suspended snowflakes
+            target_drops = int(target_drops * lerp(1.0, 1.35, self.freeze_level))
         spawn_budget = max(2, int((target_drops - len(self.raindrops)) * 0.35) + int(self.intensity * 10))
         if len(self.raindrops) < target_drops:
             for _ in range(min(spawn_budget, target_drops - len(self.raindrops))):
                 layer = random.choices([0, 1, 2], weights=[0.32, 0.42, 0.26])[0]
-                vy = (0.52, 0.92, 1.42)[layer] * (0.75 + 0.45 * self.intensity) * random.uniform(0.88, 1.14)
-                pad = int(abs(self.wind) * vh * 0.55)
+                is_snow = self.winter_mode or (random.random() < self.freeze_level)
+                if is_snow:
+                    vy = (0.18, 0.32, 0.48)[layer] * (0.70 + 0.55 * self.intensity) * random.uniform(0.82, 1.18)
+                else:
+                    vy = (0.52, 0.92, 1.42)[layer] * (0.75 + 0.45 * self.intensity) * random.uniform(0.88, 1.14)
+                pad = int(abs(self.wind) * vh * (0.85 if is_snow else 0.55))
                 rx = random.uniform(-pad, w - 1) if self.wind >= 0 else random.uniform(0, w - 1 + pad)
                 ry = self.cloud_deck_bottom(int(clamp(rx, 0, w - 1))) - random.uniform(0.0, 1.5)
                 self.raindrops.append(
-                    Raindrop(x=rx, y=max(1.0, ry), layer=layer, vy=vy, vx_jitter=random.uniform(-0.10, 0.10))
+                    Raindrop(
+                        x=rx,
+                        y=max(1.0, ry),
+                        layer=layer,
+                        vy=vy,
+                        vx_jitter=random.uniform(-0.12, 0.12),
+                        is_snow=is_snow,
+                        phase=random.uniform(0.0, math.tau),
+                    )
                 )
 
         next_drops: List[Raindrop] = []
         wind_mult = (0.55, 0.90, 1.25)
-        max_total_h = max(4.0, vh * 0.54)
+        max_total_h = max(4.0, vh * 0.56)
+        max_snow_h = max(2.2, vh * 0.22)
 
         for drop in self.raindrops:
             drop.y += drop.vy
-            drop.x += (self.wind * wind_mult[drop.layer] + drop.vx_jitter) * drop.vy * 0.95
+            if drop.is_snow:
+                flutter = math.sin(self.sim_time * 3.4 + drop.phase) * (0.18 if drop.layer >= 1 else 0.08)
+                drop.x += (self.wind * (1.25 + 0.45 * drop.layer) + flutter + drop.vx_jitter) * (0.45 + drop.vy)
+            else:
+                drop.x += (self.wind * wind_mult[drop.layer] + drop.vx_jitter) * drop.vy * 0.95
 
             ix = int(drop.x)
             if 0 <= ix < w:
                 surf = self.surface_y(ix)
                 if drop.y >= surf:
-                    gain = (0.015, 0.028, 0.044)[drop.layer] * (0.65 + 0.70 * self.intensity)
-                    self.wetness[ix] = min(1.0, self.wetness[ix] + gain * 1.4)
-                    if self.terrain[ix] + self.water[ix] < max_total_h:
-                        self.water[ix] += gain
+                    if drop.is_snow:
+                        sgain = (0.014, 0.024, 0.038)[drop.layer] * (0.65 + 0.65 * self.intensity)
+                        if self.terrain[ix] + self.water[ix] + self.snow[ix] < max_total_h and self.snow[ix] < max_snow_h:
+                            self.snow[ix] = min(max_snow_h, self.snow[ix] + sgain)
+                    else:
+                        gain = (0.015, 0.028, 0.044)[drop.layer] * (0.65 + 0.70 * self.intensity)
+                        self.wetness[ix] = min(1.0, self.wetness[ix] + gain * 1.4)
+                        # Warm rain melts snow on impact into runoff water
+                        if self.snow[ix] > 0.01:
+                            m = min(self.snow[ix], gain * 0.9)
+                            self.snow[ix] -= m
+                            gain += m * 0.85
+                        if self.terrain[ix] + self.water[ix] < max_total_h:
+                            self.water[ix] += gain
 
-                    if self.water[ix] > 0.18:
-                        self.wave_v[ix] -= (0.04, 0.08, 0.13)[drop.layer]
+                        if self.water[ix] > 0.18 and self.freeze_level < 0.6:
+                            self.wave_v[ix] -= (0.04, 0.08, 0.13)[drop.layer]
 
-                    if drop.layer >= 1 and random.random() < (0.30 if drop.layer == 1 else 0.62):
-                        self.splashes.append(Splash(x=drop.x, y=surf, age=0, max_age=random.randint(2, 4)))
+                        if drop.layer >= 1 and random.random() < (0.30 if drop.layer == 1 else 0.62):
+                            self.splashes.append(Splash(x=drop.x, y=surf, age=0, max_age=random.randint(2, 4)))
                     continue
                 next_drops.append(drop)
             else:
@@ -1128,42 +1191,104 @@ class StormSimulator:
         # 7. Update splashes
         self.splashes = [Splash(s.x, s.y, s.age + 1, s.max_age, s.big) for s in self.splashes if s.age + 1 < s.max_age]
 
-        # 8. Downhill Runoff, Arcing Cascades & Shallow-Water Basin Physics
+        # 8. Downhill Runoff, Cascades, Snowdrifts & Spring Snowmelt!
         water = self.water
+        snow = self.snow
         terrain = self.terrain
         wetness = self.wetness
         frame_flux = [0.0] * w
+        fluidity = clamp(1.0 - self.freeze_level * 1.15, 0.0, 1.0)
 
-        for _ in range(6):
-            new_water = water[:]
+        # Liquid water flows downhill when unfrozen
+        if fluidity > 0.02:
+            for _ in range(6):
+                new_water = water[:]
+                for x in range(w):
+                    wx = water[x]
+                    if wx <= 0.0003:
+                        continue
+                    hx = terrain[x] + wx
+
+                    dl = hx - (terrain[x - 1] + water[x - 1]) if x > 0 else 0.0
+                    dr = hx - (terrain[x + 1] + water[x + 1]) if x + 1 < w else 0.0
+
+                    out_l = dl if dl > 0.001 else 0.0
+                    out_r = dr if dr > 0.001 else 0.0
+                    total_out = out_l + out_r
+
+                    if total_out > 0.0:
+                        avail = min(wx * 0.48, total_out * 0.34) * fluidity
+                        if out_l > 0.0:
+                            fl = avail * (out_l / total_out)
+                            new_water[x] -= fl
+                            new_water[x - 1] += fl
+                            frame_flux[x] -= fl
+                            frame_flux[x - 1] -= fl * 0.5
+                        if out_r > 0.0:
+                            fr = avail * (out_r / total_out)
+                            new_water[x] -= fr
+                            new_water[x + 1] += fr
+                            frame_flux[x] += fr
+                            frame_flux[x + 1] += fr * 0.5
+                water = new_water
+
+        # Snowdrift settling (angle of repose) + wind spindrift transport + thawing snowmelt
+        if any(s > 0.001 for s in snow):
+            new_snow = snow[:]
+            wind_dir = 1 if self.wind >= 0 else -1
+            wind_mag = abs(self.wind)
             for x in range(w):
-                wx = water[x]
-                if wx <= 0.0003:
+                sx = snow[x]
+                if sx <= 0.001:
                     continue
-                hx = terrain[x] + wx
+                # Snow sticks to hills, only slumping gently where overhangs/piles get too steep
+                hs = terrain[x] + water[x] + sx
+                if x > 0:
+                    diff = hs - (terrain[x - 1] + water[x - 1] + snow[x - 1])
+                    if diff > 0.65:
+                        slide = min(sx * 0.14, (diff - 0.65) * 0.10)
+                        new_snow[x] -= slide
+                        new_snow[x - 1] += slide
+                if x + 1 < w:
+                    diff = hs - (terrain[x + 1] + water[x + 1] + snow[x + 1])
+                    if diff > 0.65:
+                        slide = min(sx * 0.14, (diff - 0.65) * 0.10)
+                        new_snow[x] -= slide
+                        new_snow[x + 1] += slide
 
-                dl = hx - (terrain[x - 1] + water[x - 1]) if x > 0 else 0.0
-                dr = hx - (terrain[x + 1] + water[x + 1]) if x + 1 < w else 0.0
+                # Wind scours exposed ridges and builds leeward drifts + blowing spindrift mist!
+                nx = x + wind_dir
+                if wind_mag > 0.55 and 0 <= nx < w and sx > 0.08:
+                    drift_amt = min(sx * 0.08, (wind_mag - 0.50) * 0.035 * dt * 24.0)
+                    new_snow[x] -= drift_amt
+                    new_snow[nx] = min(max_snow_h, new_snow[nx] + drift_amt)
+                    if len(self.mist_puffs) < 32 and random.random() < 0.025 * wind_mag:
+                        self.mist_puffs.append(
+                            MistPuff(
+                                x=float(x),
+                                y=self.surface_y(x) - 0.3,
+                                vx=self.wind * random.uniform(8.0, 16.0),
+                                vy=random.uniform(-1.4, -0.3),
+                                age=0,
+                                max_age=random.randint(5, 10),
+                            )
+                        )
+            snow = new_snow
 
-                out_l = dl if dl > 0.001 else 0.0
-                out_r = dr if dr > 0.001 else 0.0
-                total_out = out_l + out_r
-
-                if total_out > 0.0:
-                    avail = min(wx * 0.48, total_out * 0.34)
-                    if out_l > 0.0:
-                        fl = avail * (out_l / total_out)
-                        new_water[x] -= fl
-                        new_water[x - 1] += fl
-                        frame_flux[x] -= fl
-                        frame_flux[x - 1] -= fl * 0.5
-                    if out_r > 0.0:
-                        fr = avail * (out_r / total_out)
-                        new_water[x] -= fr
-                        new_water[x + 1] += fr
-                        frame_flux[x] += fr
-                        frame_flux[x + 1] += fr * 0.5
-            water = new_water
+            # Thaw snow into downhill runoff water when switching back to Rain mode!
+            if not self.winter_mode and self.freeze_level < 0.65:
+                melt_rate = lerp(0.18, 0.03, self.freeze_level / 0.65) * (0.6 + 0.8 * self.intensity) * dt
+                for x in range(w):
+                    if snow[x] > 0.0:
+                        m = min(snow[x], melt_rate)
+                        snow[x] -= m
+                        water[x] += m * 0.85
+            elif self.winter_mode:
+                # Subtle sublimation so winter drifts settle into natural equilibrium
+                subl = lerp(0.008, 0.001, self.intensity) * dt
+                for x in range(w):
+                    snow[x] = max(0.0, snow[x] - subl)
+            self.snow = snow
 
         for x in range(w):
             self.flux[x] = self.flux[x] * 0.62 + frame_flux[x] * 0.38
@@ -1243,16 +1368,16 @@ class StormSimulator:
                 wetness[x] = min(1.0, wetness[x] + 0.05)
         self.water = water
 
-        # 9. 1D damped surface waves in pooled water
+        # 9. 1D damped surface waves in unfrozen pooled water (frozen ice stills waves)
         wave = self.wave
         wave_v = self.wave_v
         new_wave = wave[:]
-        wind_chop = abs(self.wind) * 0.055 * (0.4 + 0.6 * self.intensity)
+        wind_chop = abs(self.wind) * 0.055 * (0.4 + 0.6 * self.intensity) * fluidity
         for x in range(w):
-            if water[x] < 0.22:
-                wave[x] = 0.0
-                wave_v[x] = 0.0
-                new_wave[x] = 0.0
+            if water[x] < 0.22 or fluidity < 0.08:
+                wave[x] *= 0.80
+                wave_v[x] *= 0.70
+                new_wave[x] = 0.0 if abs(wave[x]) < 0.01 else wave[x]
                 continue
             left = wave[x - 1] if (x > 0 and water[x - 1] >= 0.22) else wave[x]
             right = wave[x + 1] if (x + 1 < w and water[x + 1] >= 0.22) else wave[x]
@@ -1266,11 +1391,12 @@ class StormSimulator:
             new_wave[x] = clamp(wave[x] + wave_v[x], -0.42, 0.42)
         self.wave = new_wave
 
-        # 10. Ground lightning & internal sheet-lightning pulses
-        if self.intensity > 0.30 and not self.bolts and not self.sheet_flashes:
-            prob_per_sec = ((self.intensity - 0.28) ** 2.0) * 0.48
+        # 10. Ground lightning, thundersnow & internal sheet-lightning pulses
+        min_l_intensity = 0.62 if self.winter_mode else 0.30
+        if self.intensity > min_l_intensity and not self.bolts and not self.sheet_flashes:
+            prob_per_sec = ((self.intensity - (min_l_intensity - 0.02)) ** 2.0) * (0.24 if self.winter_mode else 0.48)
             if random.random() < prob_per_sec * dt:
-                if random.random() < 0.35:
+                if random.random() < (0.55 if self.winter_mode else 0.35):
                     self.trigger_sheet_lightning()
                 else:
                     self.trigger_lightning(forced=False)
@@ -1327,18 +1453,34 @@ class StormSimulator:
     # Frame Rendering
     # -----------------------------------------------------------------------
 
-    def _rain_char(self, layer: int) -> str:
+    def _precip_char(self, drop: Raindrop) -> str:
+        if drop.is_snow:
+            if drop.layer == 0:
+                return "·" if (int(drop.phase * 10) % 2 == 0) else "."
+            if drop.layer == 1:
+                return "•" if (int(drop.phase * 10) % 3 == 0) else "·"
+            return "*" if (int(drop.phase * 10) % 3 != 0) else "+"
         w = self.wind
-        if layer == 0:
+        if drop.layer == 0:
             return "·" if abs(w) < 0.9 else ("`" if w > 0 else "´")
         if abs(w) < 0.22:
-            return "│" if layer == 2 else "┆"
+            return "│" if drop.layer == 2 else "┆"
         if w > 0:
             return "╲" if abs(w) > 0.55 else "\\"
         return "╱" if abs(w) > 0.55 else "/"
 
     def _weather_label(self) -> str:
         i = self.intensity
+        if self.winter_mode:
+            if i < 0.28:
+                return "Light Flurries"
+            if i < 0.50:
+                return "Steady Snow"
+            if i < 0.72:
+                return "Blowing Snow"
+            if i < 0.88:
+                return "Blizzard"
+            return "Whiteout Blizzard"
         if i < 0.28:
             return "Light Drizzle"
         if i < 0.50:
@@ -1393,7 +1535,7 @@ class StormSimulator:
                 for dx in (-1, 1):
                     bgs[my][mx + dx] = lerp_rgb(bgs[my][mx + dx], (160, 172, 200), celestial_vis * 0.22)
 
-        # 3. Distant misty mountain range silhouette (backlit dramatically on lightning)
+        # 3. Distant misty mountain range silhouette (snow-capped in winter, backlit on lightning)
         if not self.flat_ground:
             mtn_col = lerp_rgb(pal["mtn"], (8, 10, 18), intensity * 0.45)
             if flash > 0.02:
@@ -1401,6 +1543,9 @@ class StormSimulator:
                 mtn_col = lerp_rgb(mtn_col, (26, 34, 54), flash * 0.45)
             else:
                 mtn_rim = add_rgb(mtn_col, (10, 14, 20), 0.7)
+            if self.freeze_level > 0.05:
+                mtn_rim = lerp_rgb(mtn_rim, (165, 188, 214), self.freeze_level * 0.62)
+                mtn_col = lerp_rgb(mtn_col, (26, 36, 54), self.freeze_level * 0.35)
 
             for x in range(w):
                 mh = self.bg_mountains[x]
@@ -1508,11 +1653,16 @@ class StormSimulator:
                         chars[iy][ix] = "~" if (k % 3 == 0) else "-"
                         fgs[iy][ix] = col
 
-        # 7. Far & Mid Raindrops
+        # 7. Far & Mid Precipitation (Raindrops or Snowflakes)
         rain_colors = (
             lerp_rgb(pal["rain_far"], (185, 210, 240), flash * 0.7),
             lerp_rgb(pal["rain_mid"], (215, 235, 255), flash * 0.75),
             lerp_rgb(pal["rain_near"], (244, 250, 255), flash * 0.8),
+        )
+        snow_colors = (
+            lerp_rgb((155, 178, 204), (225, 240, 255), flash * 0.6),
+            lerp_rgb((205, 224, 242), (245, 252, 255), flash * 0.6),
+            (248, 252, 255),
         )
         for drop in self.raindrops:
             if drop.layer == 2:
@@ -1522,8 +1672,8 @@ class StormSimulator:
             if 0 <= ix < w and 0 <= iy < vh:
                 if drop.layer == 0 and chars[iy][ix] in ("█", "▓"):
                     continue
-                chars[iy][ix] = self._rain_char(drop.layer)
-                fgs[iy][ix] = rain_colors[drop.layer]
+                chars[iy][ix] = self._precip_char(drop)
+                fgs[iy][ix] = snow_colors[drop.layer] if drop.is_snow else rain_colors[drop.layer]
 
         # 8. Chimney smoke wisps from hillside cabin
         for sp in self.smoke:
@@ -1536,11 +1686,14 @@ class StormSimulator:
                 chars[iy][ix] = glyph
                 fgs[iy][ix] = col
 
-        # 9. Wind-swaying ridge pine trees
+        # 9. Wind-swaying ridge pine trees (snow-dusted boughs in winter!)
+        frz = self.freeze_level
         tree_foliage = lerp_rgb((22, 50, 38), (13, 30, 26), intensity * 0.6)
+        tree_frost = lerp_rgb(tree_foliage, (218, 236, 250), frz * 0.72)
         tree_trunk = (40, 30, 24)
         if flash > 0.05:
             tree_foliage = lerp_rgb(tree_foliage, (54, 80, 82), flash * 0.65)
+            tree_frost = lerp_rgb(tree_frost, (245, 252, 255), flash * 0.5)
         for tr in self.trees:
             tx = tr.x
             if tx < 1 or tx >= w - 1:
@@ -1559,18 +1712,18 @@ class StormSimulator:
                 cx = int(clamp(tx + shift, 1, w - 2))
                 if level == tr.height:
                     chars[ty][cx] = "▲"
-                    fgs[ty][cx] = add_rgb(tree_foliage, (10, 18, 12), 0.8)
+                    fgs[ty][cx] = tree_frost if frz > 0.25 else add_rgb(tree_foliage, (10, 18, 12), 0.8)
                 else:
                     chars[ty][cx] = "▓"
-                    fgs[ty][cx] = tree_foliage
+                    fgs[ty][cx] = lerp_rgb(tree_foliage, tree_frost, frz * 0.45)
                     if cx - 1 >= 0:
                         chars[ty][cx - 1] = "╱"
-                        fgs[ty][cx - 1] = tree_foliage
+                        fgs[ty][cx - 1] = tree_frost if frz > 0.45 else tree_foliage
                     if cx + 1 < w:
                         chars[ty][cx + 1] = "╲"
-                        fgs[ty][cx + 1] = tree_foliage
+                        fgs[ty][cx + 1] = tree_frost if frz > 0.45 else tree_foliage
 
-        # 10. Cozy Hillside Cabin (warm glowing lantern window + subtle light spill!)
+        # 10. Cozy Hillside Cabin (snow-blanketed roof in winter + glowing warm window!)
         cabin_light_x: Optional[int] = None
         cabin_light_strength = 0.0
         if self.show_cabin and self.cabin is not None:
@@ -1578,9 +1731,11 @@ class StormSimulator:
             base_y = int(math.floor(vh - self.terrain[cx]))
             if 3 <= cx < w - 3 and 4 <= base_y < vh:
                 roof_col = lerp_rgb((58, 42, 36), (34, 28, 32), intensity * 0.5)
+                if frz > 0.05:
+                    roof_col = lerp_rgb(roof_col, (226, 238, 250), frz * 0.88)
                 wall_col = lerp_rgb((46, 36, 30), (26, 22, 26), intensity * 0.55)
                 if flash > 0.05:
-                    roof_col = lerp_rgb(roof_col, (125, 130, 152), flash * 0.55)
+                    roof_col = lerp_rgb(roof_col, (245, 250, 255) if frz > 0.4 else (125, 130, 152), flash * 0.55)
                     wall_col = lerp_rgb(wall_col, (95, 98, 118), flash * 0.45)
 
                 # Warm fireplace flicker (sputters briefly if lightning struck right nearby!)
@@ -1621,11 +1776,12 @@ class StormSimulator:
                         fgs[y_wall][cx + dx] = wall_col
                         bgs[y_wall][cx + dx] = wall_col
 
-        # 11. Sculpted Foreground Hills + Downhill Runoff Streams + Valley Water Pools
+        # 11. Sculpted Foreground Hills + Runoff Streams + Valley Pools/Ice + Snowdrifts
         active_strike_xs = [b.strike_x for b in self.bolts]
         for x in range(w):
             t_h = self.terrain[x]
             w_h = self.water[x]
+            s_h = self.snow[x]
             flx = self.flux[x]
             abs_flx = abs(flx)
             wet = self.wetness[x]
@@ -1651,9 +1807,11 @@ class StormSimulator:
             moss_col = lerp_rgb((46, 78, 48), (22, 46, 38), wet)
             if slope_mag > 0.45:
                 moss_col = lerp_rgb(moss_col, (56, 58, 64), clamp((slope_mag - 0.45) * 1.4, 0.0, 0.85))
+            if frz > 0.05:
+                moss_col = lerp_rgb(moss_col, (165, 185, 205), frz * 0.55)
             if flash > 0.04:
                 moss_col = lerp_rgb(moss_col, (95, 130, 120), flash * 0.45)
-            # Warm lantern spill onto the wet ground right under the cabin windows!
+            # Warm lantern spill onto the wet/snowy ground right under the cabin windows!
             if cabin_light_x is not None and abs(x - cabin_light_x) <= 3:
                 spill = (1.0 - abs(x - cabin_light_x) / 4.0) * cabin_light_strength * 0.42
                 moss_col = lerp_rgb(moss_col, (235, 175, 78), spill)
@@ -1684,8 +1842,8 @@ class StormSimulator:
                     fgs[y][x] = col
                     bgs[y][x] = col
 
-            # Downhill runoff streams / cascades OR valley pools
-            is_runoff = (abs_flx > 0.011 and w_h < 0.65 and slope_mag > 0.08)
+            # Downhill runoff streams / cascades OR valley pools (freezing to glazed ice in winter!)
+            is_runoff = (abs_flx > 0.011 and w_h < 0.65 and slope_mag > 0.08 and frz < 0.75)
 
             if is_runoff:
                 cascade = clamp(abs_flx * 16.0, 0.0, 1.0)
@@ -1714,9 +1872,12 @@ class StormSimulator:
 
                 crest = clamp(wave_off * 2.5 + abs_flx * 8.0 + 0.32, 0.0, 1.0)
                 surf_fg = lerp_rgb(pal["water_surf_lo"], pal["water_surf_hi"], crest)
+                if frz > 0.10:
+                    # Glazed pale cyan-white ice sheet over frozen valley pools
+                    ice_col = (195, 232, 250) if (x % 5 != 0) else (232, 246, 255)
+                    surf_fg = lerp_rgb(surf_fg, ice_col, frz * 0.88)
                 if refl > 0.02:
                     surf_fg = lerp_rgb(surf_fg, (235, 248, 255), refl * 0.85)
-                # Subtle golden cabin reflection on nearby valley water!
                 if cabin_light_x is not None and abs(x - cabin_light_x) <= 5 and flash < 0.2:
                     cab_r = (1.0 - abs(x - cabin_light_x) / 6.0) * cabin_light_strength * 0.28
                     surf_fg = lerp_rgb(surf_fg, (255, 200, 110), cab_r)
@@ -1733,6 +1894,8 @@ class StormSimulator:
                 for y in range(max(0, surf_row + 1), body_end):
                     depth_t = clamp((y - water_top) / max(1.5, w_h + 1.0), 0.0, 1.0)
                     deep_bg = lerp_rgb(pal["water_deep_hi"], pal["water_deep_lo"], depth_t)
+                    if frz > 0.15:
+                        deep_bg = lerp_rgb(deep_bg, (38, 72, 108), frz * 0.55)
                     if refl > 0.02:
                         deep_bg = lerp_rgb(deep_bg, (120, 175, 232), refl * (1.0 - depth_t * 0.65) * 0.65)
                     bgs[y][x] = deep_bg
@@ -1742,12 +1905,49 @@ class StormSimulator:
                         fgs[y][x] = lerp_rgb(rock_top_col, deep_bg, 0.45)
                     else:
                         ripple = math.sin(x * 0.35 + y * 1.4 - self.sim_time * (2.5 + self.wind * 2.0))
-                        if depth_t < 0.45 and (ripple > 0.72 or abs_flx > 0.03):
+                        if frz > 0.70 and depth_t < 0.25 and (x + y) % 4 == 0:
+                            # Subtle frost fracture lines beneath frozen lake ice
+                            chars[y][x] = "░"
+                            fgs[y][x] = (155, 204, 235)
+                        elif frz <= 0.70 and depth_t < 0.45 and (ripple > 0.72 or abs_flx > 0.03):
                             chars[y][x] = "≈" if (depth_t < 0.22 or abs_flx > 0.03) else "~"
                             fgs[y][x] = lerp_rgb(pal["water_surf_hi"], (225, 245, 255), max(refl, min(0.6, abs_flx * 8.0)))
                         else:
                             chars[y][x] = " "
                             fgs[y][x] = deep_bg
+
+            # Accumulated snowpack & sculpted winter snowdrifts (on top of hills & frozen pools!)
+            if s_h > 0.04:
+                base_h = t_h + w_h
+                snow_top = vh - (base_h + s_h)
+                snow_row = int(math.floor(snow_top))
+                base_row = int(math.floor(vh - base_h))
+                s_frac = 1.0 - (snow_top - snow_row)
+                s_sub = int(clamp(round(s_frac * 8), 0, 8))
+
+                snow_hi: RGB = (234, 243, 252)
+                snow_lo: RGB = (162, 188, 218)
+                if refl > 0.02:
+                    snow_hi = lerp_rgb(snow_hi, (255, 255, 255), refl * 0.85)
+                if cabin_light_x is not None and abs(x - cabin_light_x) <= 4:
+                    cab_s = (1.0 - abs(x - cabin_light_x) / 5.0) * cabin_light_strength * 0.48
+                    snow_hi = lerp_rgb(snow_hi, (255, 212, 128), cab_s)
+                    snow_lo = lerp_rgb(snow_lo, (218, 174, 110), cab_s * 0.7)
+
+                if 0 <= snow_row < vh and s_sub > 0:
+                    chars[snow_row][x] = BLOCKS[s_sub]
+                    fgs[snow_row][x] = snow_hi
+                for y in range(max(0, snow_row + 1), min(vh, base_row + 1)):
+                    depth_s = clamp((y - snow_top) / max(1.2, s_h + 0.5), 0.0, 1.0)
+                    sc = lerp_rgb(snow_hi, snow_lo, depth_s)
+                    if y == base_row and ground_sub > 0 and w_h < 0.04:
+                        chars[y][x] = BLOCKS[ground_sub]
+                        fgs[y][x] = moss_col
+                        bgs[y][x] = sc
+                    else:
+                        chars[y][x] = "█" if depth_s < 0.55 else "▓"
+                        fgs[y][x] = sc
+                        bgs[y][x] = snow_lo
 
         # 12. Arcing waterfall droplets & rising cascade mist
         for cd in self.cascade_drops:
@@ -1763,22 +1963,25 @@ class StormSimulator:
                 chars[iy][ix] = "░" if fade > 0.45 else "·"
                 fgs[iy][ix] = lerp_rgb(bgs[iy][ix], (195, 232, 252), fade * 0.72)
 
-        # 13. Wind-blown leaves
-        leaf_col = lerp_rgb((58, 92, 54), (110, 88, 52), 0.35)
+        # 13. Wind-blown leaves (rain) or snow flurries stripped off pines (winter)
+        leaf_col = lerp_rgb((58, 92, 54), (232, 244, 255), frz)
         for lf in self.leaves:
             ix, iy = int(lf.x), int(lf.y)
             if 0 <= ix < w and 0 <= iy < vh:
-                chars[iy][ix] = "," if (lf.age % 2 == 0) else "'"
+                if frz > 0.5:
+                    chars[iy][ix] = "*" if (lf.age % 2 == 0) else "·"
+                else:
+                    chars[iy][ix] = "," if (lf.age % 2 == 0) else "'"
                 fgs[iy][ix] = leaf_col
 
-        # 14. Near foreground raindrops
+        # 14. Near foreground precipitation (raindrops or snowflakes)
         for drop in self.raindrops:
             if drop.layer != 2:
                 continue
             ix, iy = int(drop.x), int(drop.y)
             if 0 <= ix < w and 0 <= iy < vh:
-                chars[iy][ix] = self._rain_char(2)
-                fgs[iy][ix] = rain_colors[2]
+                chars[iy][ix] = self._precip_char(drop)
+                fgs[iy][ix] = snow_colors[2] if drop.is_snow else rain_colors[2]
 
         # 15. Splashes
         for s in self.splashes:
@@ -1865,6 +2068,8 @@ class StormSimulator:
         max_pool = max(2.8, self.view_height * 0.28)
         deepest = max(self.water) if self.water else 0.0
         water_pct = int(clamp((deepest / max_pool) * 100.0, 0.0, 100.0))
+        max_snow = max(2.2, self.view_height * 0.22)
+        snow_pct = int(clamp(((sum(self.snow) / max(1, self.width)) / max_snow) * 100.0, 0.0, 100.0))
         runoff_cols = sum(1 for f in self.flux if abs(f) > 0.011)
 
         knots = int(abs(self.wind) * 32)
@@ -1884,15 +2089,22 @@ class StormSimulator:
             thunder_str = ""
 
         snd = "ON" if self.audio.enabled else "OFF"
+        if self.winter_mode or self.freeze_level > 0.5:
+            ground_stat = f"Snow {snow_pct:2d}%" + (f" Ice:{water_pct:2d}%" if water_pct > 2 else "")
+            season_hint = "w:rain"
+        else:
+            ground_stat = f"Basin {water_pct:2d}% (Str:{runoff_cols:2d})"
+            season_hint = "w:winter"
+
         left = (
             f" {self._weather_label()} ({int(self.intensity * 100)}% {mode_tag})"
             f" │ Wind {knots:2d}kt {wind_arrow}"
-            f" │ Basin {water_pct:2d}% (Str:{runoff_cols:2d})"
+            f" │ {ground_stat}"
             f" │ {self.theme_name}"
             f" │ Snd:{snd}"
             f"{thunder_str}"
         )
-        right = "↑↓:storm ←→:wind Space:bolt g:hills t:theme c:cabin d:drain s:snd h:hud q:quit "
+        right = f"↑↓:storm ←→:wind Space:bolt {season_hint} g:hills t:theme c:cabin d:clear s:snd h:hud q:quit "
 
         if len(left) + len(right) + 1 <= w:
             line = left + (" " * (w - len(left) - len(right))) + right
@@ -1942,6 +2154,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--wind", type=float, default=None, help="Initial prevailing wind (-1.0 left .. +1.0 right).")
     p.add_argument("--fps", type=int, default=24, help="Target frames per second (default: 24).")
     p.add_argument("--theme", choices=THEME_ORDER, default="night", help="Color theme: night, dusk, dawn, neon (toggle live with 't').")
+    p.add_argument("--winter", action="store_true", help="Start in winter blizzard mode (toggle live with 'w').")
     p.add_argument("--seed", type=int, default=None, help="Random seed for reproducible hills, trees & cabin.")
     p.add_argument("--flat", action="store_true", help="Use a flat floor instead of rolling hills and valleys.")
     p.add_argument("--no-cabin", action="store_true", help="Hide the hillside cabin (toggle live with 'c').")
@@ -1966,6 +2179,7 @@ def main() -> int:
         flat_ground=args.flat,
         show_hud=not args.no_hud,
         show_cabin=not args.no_cabin,
+        winter=args.winter,
         theme=args.theme,
         seed=args.seed,
         audio=audio,
@@ -2034,6 +2248,8 @@ def main() -> int:
                     sim.regenerate_landscape()
                 elif key in ("t", "T"):
                     sim.cycle_theme()
+                elif key in ("w", "W"):
+                    sim.toggle_winter()
                 elif key in ("c", "C"):
                     sim.show_cabin = not sim.show_cabin
                 elif key in ("d", "D"):
