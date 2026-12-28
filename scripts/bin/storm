@@ -133,6 +133,7 @@ THEMES: Dict[str, Dict[str, RGB]] = {
     },
 }
 THEME_ORDER = ("night", "dusk", "dawn", "neon")
+EXTREME_MODES = ("none", "tornado", "hail", "hurricane", "volcanic")
 
 
 def clamp(v: float, lo: float, hi: float) -> float:
@@ -179,6 +180,7 @@ class StormAudio:
         self.intensity = 0.5
         self.wind = 0.2
         self.winter = 0.0
+        self.roar = 0.0
         if enabled:
             self.set_enabled(True)
 
@@ -270,24 +272,23 @@ class StormAudio:
 
             while not self._stop_event.is_set() and proc.poll() is None:
                 inten = clamp(self.intensity, 0.05, 1.0)
-                wmag = clamp(abs(self.wind), 0.0, 1.5)
+                wmag = clamp(abs(self.wind), 0.0, 2.6)
                 win = clamp(self.winter, 0.0, 1.0)
-                # Crossfade from pattering rain to howling Arctic blizzard wind
-                rain_gain = lerp(900.0, 4600.0, inten ** 1.1) * (1.0 - win * 0.85)
-                snow_hiss_gain = lerp(220.0, 1300.0, inten) * win
-                wind_boost = 1.0 + win * 0.85
-                wind_gain = lerp(250.0, 4200.0, clamp(wmag / 1.4, 0.0, 1.0) ** 1.25) * wind_boost
-                wind_alpha = lerp(0.015, 0.052, clamp(wmag / 1.4, 0.0, 1.0))
+                roar = clamp(self.roar, 0.0, 1.0)
+                # Crossfade from pattering rain to howling Arctic wind & extreme vortex roar
+                rain_gain = lerp(900.0, 4800.0, inten ** 1.1) * (1.0 - win * 0.85)
+                snow_hiss_gain = lerp(220.0, 1400.0, inten) * win
+                wind_boost = 1.0 + win * 0.85 + roar * 1.35
+                wind_gain = lerp(250.0, 5200.0, clamp(wmag / 1.8, 0.0, 1.0) ** 1.2) * wind_boost
+                wind_alpha = lerp(0.014, 0.055, clamp(wmag / 1.8, 0.0, 1.0))
 
                 for i in range(chunk_n):
                     n = rand() * 2.0 - 1.0
-                    # Soft pattering rain / crystalline snow hiss
                     rain_lp += 0.34 * (n - rain_lp)
                     rain_hp += 0.04 * (rain_lp - rain_hp)
                     rain_sig = (rain_lp - rain_hp) * (rain_gain + snow_hiss_gain)
 
-                    # Low howling wind swell (deeper & more gusty in winter)
-                    phase += 0.00018 + win * 0.00008
+                    phase += 0.00018 + win * 0.00008 + roar * 0.00014
                     swell = 0.62 + 0.38 * math.sin(phase)
                     wind_lp1 += wind_alpha * (n - wind_lp1)
                     wind_lp2 += (wind_alpha * 0.65) * (wind_lp1 - wind_lp2)
@@ -515,6 +516,47 @@ class ThunderEvent:
     duration: float = 2.6
 
 
+@dataclass
+class Tornado:
+    x: float
+    vx: float
+    strength: float = 0.0  # 0..1 ramps smoothly in/out
+    sway_phase: float = 0.0
+
+
+@dataclass
+class TornadoDebris:
+    angle: float
+    y: float
+    radius: float
+    ang_vel: float
+    vy: float
+    glyph: str
+    is_spray: bool = False
+
+
+@dataclass
+class Hailstone:
+    x: float
+    y: float
+    vx: float
+    vy: float
+    size: int  # 0=small, 1=med, 2=large
+    bounces: int = 0
+    max_bounces: int = 2
+
+
+@dataclass
+class Ember:
+    x: float
+    y: float
+    vx: float
+    vy: float
+    age: float
+    max_age: float
+    phase: float
+
+
 # ---------------------------------------------------------------------------
 # Storm Simulator Engine
 # ---------------------------------------------------------------------------
@@ -530,6 +572,7 @@ class StormSimulator:
         show_hud: bool = True,
         show_cabin: bool = True,
         winter: bool = False,
+        extreme: str = "none",
         theme: str = "night",
         seed: Optional[int] = None,
         audio: Optional[StormAudio] = None,
@@ -541,6 +584,9 @@ class StormSimulator:
         self.show_cabin = show_cabin
         self.winter_mode = winter
         self.freeze_level = 1.0 if winter else 0.0
+        self.extreme_mode = extreme if extreme in EXTREME_MODES else "none"
+        self.manual_extreme = self.extreme_mode != "none"
+        self.auto_extreme_timer = 0.0
         self.theme_idx = THEME_ORDER.index(theme) if theme in THEME_ORDER else 0
         self.audio = audio or StormAudio(enabled=False)
         self.terrain_seed = seed if seed is not None else random.randint(1, 999999)
@@ -587,6 +633,13 @@ class StormSimulator:
         self.bolts: List[LightningStrike] = []
         self.sheet_flashes: List[SheetFlash] = []
         self.thunders: List[ThunderEvent] = []
+        self.tornado: Optional[Tornado] = None
+        self.debris: List[TornadoDebris] = []
+        self.hailstones: List[Hailstone] = []
+        self.embers: List[Ember] = []
+
+        if self.extreme_mode == "tornado":
+            self._spawn_tornado()
 
         # Atmospheric state
         self.flash_level = 0.0
@@ -617,6 +670,22 @@ class StormSimulator:
 
     def toggle_winter(self) -> None:
         self.winter_mode = not self.winter_mode
+
+    def _spawn_tornado(self) -> None:
+        start_x = random.uniform(self.width * 0.22, self.width * 0.78)
+        vx = random.choice((-1.0, 1.0)) * random.uniform(2.2, 4.2)
+        self.tornado = Tornado(x=start_x, vx=vx, strength=0.15, sway_phase=random.uniform(0.0, math.tau))
+
+    def cycle_extreme(self) -> None:
+        idx = (EXTREME_MODES.index(self.extreme_mode) + 1) % len(EXTREME_MODES)
+        self.extreme_mode = EXTREME_MODES[idx]
+        self.manual_extreme = self.extreme_mode != "none"
+        self.auto_extreme_timer = 0.0
+        if self.extreme_mode == "tornado":
+            self._spawn_tornado()
+        elif self.extreme_mode != "tornado":
+            # Let any active tornado dissipate smoothly
+            pass
 
     def regenerate_landscape(self) -> None:
         self.terrain_seed = random.randint(1, 999999)
@@ -1009,16 +1078,37 @@ class StormSimulator:
         vh = self.view_height
         w = self.width
 
-        # 1. Storm intensity & organic gusting wind
+        # 1. Storm intensity & organic gusting wind (boosted during extreme weather!)
         if self.auto_cycle:
             cycle = 0.56 + 0.38 * math.sin(self.sim_time * 0.08) + 0.10 * math.sin(self.sim_time * 0.23 + 1.3)
             self.intensity = clamp(cycle, 0.10, 1.0)
         else:
             self.intensity = self.manual_intensity
 
+        # Spontaneous natural extreme squall during peak auto-cycled supercells
+        if self.auto_cycle and not self.manual_extreme:
+            if self.extreme_mode == "none" and self.intensity > 0.89:
+                if random.random() < 0.035 * dt:
+                    self.extreme_mode = random.choice(("tornado", "hail"))
+                    self.auto_extreme_timer = random.uniform(16.0, 24.0)
+                    if self.extreme_mode == "tornado":
+                        self._spawn_tornado()
+            elif self.extreme_mode != "none":
+                self.auto_extreme_timer -= dt
+                if self.auto_extreme_timer <= 0.0 or self.intensity < 0.65:
+                    self.extreme_mode = "none"
+
+        # Extreme weather amplifies storm intensity & wind limits
+        if self.extreme_mode == "hurricane":
+            self.intensity = max(self.intensity, 0.96)
+        elif self.extreme_mode in ("tornado", "hail"):
+            self.intensity = max(self.intensity, 0.86)
+        elif self.extreme_mode == "volcanic":
+            self.intensity = max(self.intensity, 0.78)
+
         self.gust_timer -= dt
         if self.gust_timer <= 0.0:
-            self.gust_timer = random.uniform(1.8, 5.5)
+            self.gust_timer = random.uniform(1.0, 3.0) if self.extreme_mode == "hurricane" else random.uniform(1.8, 5.5)
             gust_strength = (0.25 + 0.75 * self.intensity) * random.uniform(-0.45, 0.65)
             if self.wind_bias != 0 and random.random() < 0.7:
                 gust_strength = math.copysign(abs(gust_strength), self.wind_bias)
@@ -1026,7 +1116,12 @@ class StormSimulator:
 
         self.gust += (self.gust_target - self.gust) * min(1.0, dt * 1.4)
         base_wave = 0.22 * math.sin(self.sim_time * 0.19)
-        self.wind = clamp(self.wind_bias * (0.65 + 0.65 * self.intensity) + base_wave + self.gust, -1.6, 1.6)
+        if self.extreme_mode == "hurricane":
+            # Category-5 sustained gale-force winds (75-115 kt)
+            h_dir = 1.0 if self.wind_bias >= 0 else -1.0
+            self.wind = clamp(h_dir * (1.85 + 0.55 * abs(math.sin(self.sim_time * 0.6))) + self.gust * 0.65, -2.6, 2.6)
+        else:
+            self.wind = clamp(self.wind_bias * (0.65 + 0.65 * self.intensity) + base_wave + self.gust, -1.6, 1.6)
 
         # Smooth season freeze/thaw transition
         if self.winter_mode:
@@ -1038,6 +1133,14 @@ class StormSimulator:
         self.audio.intensity = self.intensity
         self.audio.wind = self.wind
         self.audio.winter = self.freeze_level
+        roar_lvl = 0.0
+        if self.tornado is not None:
+            roar_lvl = max(roar_lvl, self.tornado.strength * 0.95)
+        if self.extreme_mode == "hurricane":
+            roar_lvl = max(roar_lvl, 0.85)
+        elif self.extreme_mode == "volcanic":
+            roar_lvl = max(roar_lvl, 0.45)
+        self.audio.roar = roar_lvl
 
         if self.cabin_flicker > 0.0:
             self.cabin_flicker = max(0.0, self.cabin_flicker - dt)
@@ -1093,16 +1196,17 @@ class StormSimulator:
                 next_leaves.append(lf)
         self.leaves = next_leaves
 
-        # 5. Wind mist streaks during strong gusts
-        if abs(self.wind) > 0.65 and random.random() < (abs(self.wind) - 0.55) * 0.45:
+        # 5. Wind mist streaks during strong gusts (amplified in hurricane!)
+        streak_chance = (abs(self.wind) - 0.55) * (0.95 if self.extreme_mode == "hurricane" else 0.45)
+        if abs(self.wind) > 0.65 and random.random() < streak_chance:
             sx = 0.0 if self.wind > 0 else float(w - 1)
-            sy = random.uniform(max(3, vh * 0.20), max(4, vh * 0.72))
+            sy = random.uniform(max(3, vh * 0.20), max(4, vh * 0.78))
             self.streaks.append(
                 WindStreak(
                     x=sx,
                     y=sy,
-                    length=random.randint(4, 11),
-                    speed=self.wind * random.uniform(35.0, 62.0),
+                    length=random.randint(7, 18) if self.extreme_mode == "hurricane" else random.randint(4, 11),
+                    speed=self.wind * random.uniform(38.0, 68.0),
                     life=0,
                     max_life=random.randint(10, 22),
                 )
@@ -1368,11 +1472,13 @@ class StormSimulator:
                 wetness[x] = min(1.0, wetness[x] + 0.05)
         self.water = water
 
-        # 9. 1D damped surface waves in unfrozen pooled water (frozen ice stills waves)
+        # 9. 1D damped surface waves in unfrozen pooled water (surging whitecaps in hurricane!)
         wave = self.wave
         wave_v = self.wave_v
         new_wave = wave[:]
-        wind_chop = abs(self.wind) * 0.055 * (0.4 + 0.6 * self.intensity) * fluidity
+        is_hurr = self.extreme_mode == "hurricane"
+        wind_chop = abs(self.wind) * (0.14 if is_hurr else 0.055) * (0.4 + 0.6 * self.intensity) * fluidity
+        wave_cap = 0.85 if is_hurr else 0.42
         for x in range(w):
             if water[x] < 0.22 or fluidity < 0.08:
                 wave[x] *= 0.80
@@ -1383,20 +1489,25 @@ class StormSimulator:
             right = wave[x + 1] if (x + 1 < w and water[x + 1] >= 0.22) else wave[x]
             accel = 0.24 * (left + right - 2.0 * wave[x]) - 0.14 * wave[x]
             if wind_chop > 0.01:
-                phase = x * 0.42 - self.sim_time * (3.5 + self.wind * 5.0)
-                accel += math.sin(phase) * wind_chop * 0.18
+                phase = x * (0.30 if is_hurr else 0.42) - self.sim_time * (3.5 + self.wind * 5.0)
+                accel += math.sin(phase) * wind_chop * (0.30 if is_hurr else 0.18)
             if abs(self.flux[x]) > 0.03:
                 accel += math.sin(self.sim_time * 18.0 + x) * min(0.18, abs(self.flux[x]) * 2.0)
-            wave_v[x] = (wave_v[x] + accel) * 0.88
-            new_wave[x] = clamp(wave[x] + wave_v[x], -0.42, 0.42)
+            wave_v[x] = (wave_v[x] + accel) * (0.91 if is_hurr else 0.88)
+            new_wave[x] = clamp(wave[x] + wave_v[x], -wave_cap, wave_cap)
         self.wave = new_wave
 
-        # 10. Ground lightning, thundersnow & internal sheet-lightning pulses
-        min_l_intensity = 0.62 if self.winter_mode else 0.30
-        if self.intensity > min_l_intensity and not self.bolts and not self.sheet_flashes:
-            prob_per_sec = ((self.intensity - (min_l_intensity - 0.02)) ** 2.0) * (0.24 if self.winter_mode else 0.48)
+        # 9b. Extreme Weather Physics (Tornado/Waterspout, Hailstorm, Volcanic Ash & Embers)
+        self._step_extreme(dt)
+
+        # 10. Ground lightning, thundersnow, hurricane barrages & volcanic lightning
+        max_bolts = 2 if self.extreme_mode in ("hurricane", "volcanic") else 1
+        min_l_intensity = 0.62 if (self.winter_mode and self.extreme_mode == "none") else 0.30
+        if self.intensity > min_l_intensity and len(self.bolts) < max_bolts:
+            rate_mult = 1.15 if self.extreme_mode == "hurricane" else (0.75 if self.extreme_mode == "volcanic" else (0.24 if self.winter_mode else 0.48))
+            prob_per_sec = ((self.intensity - (min_l_intensity - 0.02)) ** 2.0) * rate_mult
             if random.random() < prob_per_sec * dt:
-                if random.random() < (0.55 if self.winter_mode else 0.35):
+                if not self.sheet_flashes and random.random() < (0.55 if self.winter_mode else 0.32):
                     self.trigger_sheet_lightning()
                 else:
                     self.trigger_lightning(forced=False)
@@ -1425,8 +1536,12 @@ class StormSimulator:
 
         self.flash_level = max(0.0, self.flash_level - dt * 3.4)
 
-        # 11. Delayed thunder rumbles & close-strike micro screen shake
+        # 11. Delayed thunder rumbles & close-strike / tornado micro screen shake
         self.shake_x = 0
+        if self.tornado is not None and self.tornado.strength > 0.65 and random.random() < 0.28:
+            self.shake_x = random.choice((-1, 1))
+        elif self.extreme_mode == "hurricane" and abs(self.wind) > 2.2 and random.random() < 0.14:
+            self.shake_x = random.choice((-1, 1))
         self.rumble_level = 0.0
         next_thunders: List[ThunderEvent] = []
         for th in self.thunders:
@@ -1453,6 +1568,166 @@ class StormSimulator:
     # Frame Rendering
     # -----------------------------------------------------------------------
 
+    def _step_extreme(self, dt: float) -> None:
+        w = self.width
+        vh = self.view_height
+
+        # A) Tornado / Waterspout lifecycle, suction & orbiting debris
+        if self.extreme_mode == "tornado":
+            if self.tornado is None:
+                self._spawn_tornado()
+            assert self.tornado is not None
+            self.tornado.strength = min(1.0, self.tornado.strength + dt * 0.55)
+        elif self.tornado is not None:
+            self.tornado.strength = max(0.0, self.tornado.strength - dt * 0.65)
+            if self.tornado.strength <= 0.01:
+                self.tornado = None
+                self.debris.clear()
+
+        if self.tornado is not None:
+            tor = self.tornado
+            tor.x += (tor.vx + self.wind * 1.1) * dt
+            if tor.x < 9:
+                tor.x = 9
+                tor.vx = abs(tor.vx)
+            elif tor.x > w - 10:
+                tor.x = w - 10
+                tor.vx = -abs(tor.vx)
+            # Gentle random meandering
+            tor.vx = clamp(tor.vx + random.uniform(-2.0, 2.0) * dt, -5.0, 5.0)
+
+            tx = int(clamp(tor.x, 0, w - 1))
+            ground_y = self.surface_y(tx)
+            top_y = max(2.0, self.cloud_deck_bottom(tx) - 1.0)
+            over_water = self.water[tx] > 0.35
+
+            # Churn valley water violently when crossing a lake (waterspout!)
+            if over_water and self.freeze_level < 0.6:
+                for dx in range(-4, 5):
+                    ix = tx + dx
+                    if 0 <= ix < w and self.water[ix] > 0.25:
+                        self.wave_v[ix] += random.uniform(-0.35, 0.42) * tor.strength
+
+            # Pull nearby raindrops/snowflakes slightly inward toward the vortex
+            for drop in self.raindrops:
+                dx = tor.x - drop.x
+                if abs(dx) < 16.0 and drop.y > top_y:
+                    pull = (1.0 - abs(dx) / 16.0) * tor.strength
+                    drop.x += math.copysign(pull * 1.35, dx)
+                    drop.y -= pull * 0.22
+
+            # Spawn orbiting debris / waterspout spray around the funnel
+            max_debris = int(34 * tor.strength)
+            while len(self.debris) < max_debris:
+                is_sp = over_water and random.random() < 0.65
+                glyphs = ("~", "·", "∘", "░") if is_sp else (",", "'", "*", "/", "\\", "-", "░")
+                self.debris.append(
+                    TornadoDebris(
+                        angle=random.uniform(0.0, math.tau),
+                        y=ground_y - random.uniform(0.0, 3.0),
+                        radius=random.uniform(1.5, 5.5),
+                        ang_vel=random.uniform(5.5, 11.5),
+                        vy=random.uniform(-6.5, -2.5),
+                        glyph=random.choice(glyphs),
+                        is_spray=is_sp,
+                    )
+                )
+
+            next_deb: List[TornadoDebris] = []
+            for d in self.debris:
+                d.angle += d.ang_vel * dt
+                d.y += d.vy * dt
+                # Funnel widens as debris spirals higher
+                t_up = clamp((ground_y - d.y) / max(4.0, ground_y - top_y), 0.0, 1.0)
+                d.radius = lerp(2.0, 7.5, t_up) + math.sin(d.angle * 2.0) * 0.8
+                if d.y > top_y and random.random() > 0.015:
+                    next_deb.append(d)
+            self.debris = next_deb
+
+        # B) Bouncing Ice Hailstorm
+        if self.extreme_mode == "hail":
+            target_hail = max(16, int(w * 0.34))
+            if len(self.hailstones) < target_hail:
+                for _ in range(min(5, target_hail - len(self.hailstones))):
+                    pad = int(abs(self.wind) * vh * 0.5)
+                    hx = random.uniform(-pad, w - 1) if self.wind >= 0 else random.uniform(0, w - 1 + pad)
+                    hy = self.cloud_deck_bottom(int(clamp(hx, 0, w - 1)))
+                    sz = random.choices([0, 1, 2], weights=[0.35, 0.45, 0.20])[0]
+                    self.hailstones.append(
+                        Hailstone(
+                            x=hx,
+                            y=max(1.0, hy),
+                            vx=self.wind * random.uniform(14.0, 24.0) + random.uniform(-2.0, 2.0),
+                            vy=random.uniform(22.0, 34.0) + sz * 4.0,
+                            size=sz,
+                            bounces=0,
+                            max_bounces=random.randint(1, 2),
+                        )
+                    )
+
+        next_hail: List[Hailstone] = []
+        for h in self.hailstones:
+            h.vy += 28.0 * dt
+            h.x += h.vx * dt
+            h.y += h.vy * dt
+            ix = int(h.x)
+            if 0 <= ix < w:
+                surf = self.surface_y(ix)
+                if h.y >= surf:
+                    if self.water[ix] > 0.22 and self.freeze_level < 0.6:
+                        # Hail slams into water -> big chaotic splash & wave kick
+                        self.wave_v[ix] -= 0.16 + h.size * 0.06
+                        self.splashes.append(Splash(x=h.x, y=surf, age=0, max_age=3, big=(h.size == 2)))
+                        self.water[ix] += 0.025
+                    elif h.bounces < h.max_bounces:
+                        # Bounce sharply off hills / rocks / frozen ground!
+                        h.y = surf - 0.2
+                        h.vy = -abs(h.vy) * random.uniform(0.32, 0.50)
+                        h.vx = h.vx * 0.45 + random.uniform(-6.0, 6.0)
+                        h.bounces += 1
+                        self.splashes.append(Splash(x=h.x, y=surf, age=0, max_age=2))
+                        next_hail.append(h)
+                    else:
+                        # Settles as icy slush/snow or melts into water
+                        if self.winter_mode or self.freeze_level > 0.4:
+                            self.snow[ix] = min(vh * 0.22, self.snow[ix] + 0.03)
+                        else:
+                            self.water[ix] += 0.03
+                else:
+                    next_hail.append(h)
+            elif h.y < vh and ((self.wind > 0 and h.x < 0) or (self.wind < 0 and h.x >= w)):
+                next_hail.append(h)
+        self.hailstones = next_hail
+
+        # C) Volcanic Ash & Glowing Buoyant Embers
+        if self.extreme_mode == "volcanic":
+            target_embers = max(24, int(w * 0.42))
+            if len(self.embers) < target_embers:
+                for _ in range(min(4, target_embers - len(self.embers))):
+                    ex = random.uniform(0, w - 1)
+                    # Embers rise from glowing fissures / horizon and drift across the storm
+                    ey = random.uniform(max(3.0, vh * 0.35), vh - 1.5)
+                    self.embers.append(
+                        Ember(
+                            x=ex,
+                            y=ey,
+                            vx=self.wind * random.uniform(8.0, 18.0) + random.uniform(-2.0, 2.0),
+                            vy=random.uniform(-6.5, -1.8),
+                            age=0.0,
+                            max_age=random.uniform(1.6, 3.6),
+                            phase=random.uniform(0.0, math.tau),
+                        )
+                    )
+        next_embers: List[Ember] = []
+        for em in self.embers:
+            em.age += dt
+            if em.age < em.max_age:
+                em.x += (em.vx + math.sin(self.sim_time * 5.0 + em.phase) * 2.8) * dt
+                em.y += (em.vy + math.cos(self.sim_time * 3.5 + em.phase) * 1.4) * dt
+                if -2 <= em.x < w + 2 and 1 <= em.y < vh:
+                    next_embers.append(em)
+        self.embers = next_embers
+
     def _precip_char(self, drop: Raindrop) -> str:
         if drop.is_snow:
             if drop.layer == 0:
@@ -1470,6 +1745,18 @@ class StormSimulator:
         return "╱" if abs(w) > 0.55 else "/"
 
     def _weather_label(self) -> str:
+        if self.extreme_mode == "tornado":
+            if self.tornado is not None:
+                tx = int(clamp(self.tornado.x, 0, self.width - 1))
+                if self.water[tx] > 0.35:
+                    return "WATERSPOUT"
+            return "TORNADO"
+        if self.extreme_mode == "hail":
+            return "HAILSTORM"
+        if self.extreme_mode == "hurricane":
+            return "CAT-5 HURRICANE"
+        if self.extreme_mode == "volcanic":
+            return "VOLCANIC STORM"
         i = self.intensity
         if self.winter_mode:
             if i < 0.28:
@@ -1502,10 +1789,14 @@ class StormSimulator:
         fgs: List[List[RGB]] = [[(180, 200, 220)] * w for _ in range(vh)]
         bgs: List[List[RGB]] = [[(10, 14, 24)] * w for _ in range(vh)]
 
-        # 1. Sky gradient (theme-aware + lightning illumination)
+        # 1. Sky gradient (theme-aware + volcanic magma glow + lightning illumination)
+        is_volc = self.extreme_mode == "volcanic"
         sky_top = lerp_rgb(pal["sky_top_calm"], pal["sky_top_storm"], intensity)
         sky_bot = lerp_rgb(pal["sky_bot_calm"], pal["sky_bot_storm"], intensity)
-        flash_sky = pal["flash_sky"]
+        if is_volc:
+            sky_top = lerp_rgb(sky_top, (18, 10, 12), 0.75)
+            sky_bot = lerp_rgb(sky_bot, (82, 26, 14), 0.72)
+        flash_sky = (235, 165, 120) if is_volc else pal["flash_sky"]
 
         for y in range(vh):
             t = y / max(1, vh - 1)
@@ -1627,7 +1918,11 @@ class StormSimulator:
                             base_c = lerp_rgb(base_c, (12, 16, 28), intensity * 0.55)
 
                         if local_flash > 0.02:
-                            base_c = lerp_rgb(base_c, pal["cloud_glow"], local_flash * (0.82 if layer == 1 else 0.58))
+                            glow_target = (255, 188, 130) if is_volc else pal["cloud_glow"]
+                            base_c = lerp_rgb(base_c, glow_target, local_flash * (0.82 if layer == 1 else 0.58))
+                        elif is_volc and vert > 0.55:
+                            # Eerie magma underglow on the bottom of volcanic ash clouds
+                            base_c = lerp_rgb(base_c, (125, 42, 18), (vert - 0.55) * 1.45)
 
                         if val > 0.85:
                             glyph = "█"
@@ -1653,11 +1948,11 @@ class StormSimulator:
                         chars[iy][ix] = "~" if (k % 3 == 0) else "-"
                         fgs[iy][ix] = col
 
-        # 7. Far & Mid Precipitation (Raindrops or Snowflakes)
+        # 7. Far & Mid Precipitation (Raindrops, Snowflakes, or Volcanic Ash)
         rain_colors = (
-            lerp_rgb(pal["rain_far"], (185, 210, 240), flash * 0.7),
-            lerp_rgb(pal["rain_mid"], (215, 235, 255), flash * 0.75),
-            lerp_rgb(pal["rain_near"], (244, 250, 255), flash * 0.8),
+            lerp_rgb((95, 86, 82) if is_volc else pal["rain_far"], (185, 210, 240), flash * 0.7),
+            lerp_rgb((128, 118, 112) if is_volc else pal["rain_mid"], (215, 235, 255), flash * 0.75),
+            lerp_rgb((162, 152, 146) if is_volc else pal["rain_near"], (244, 250, 255), flash * 0.8),
         )
         snow_colors = (
             lerp_rgb((155, 178, 204), (225, 240, 255), flash * 0.6),
@@ -1672,7 +1967,10 @@ class StormSimulator:
             if 0 <= ix < w and 0 <= iy < vh:
                 if drop.layer == 0 and chars[iy][ix] in ("█", "▓"):
                     continue
-                chars[iy][ix] = self._precip_char(drop)
+                if is_volc and not drop.is_snow:
+                    chars[iy][ix] = "·" if drop.layer == 0 else "░"
+                else:
+                    chars[iy][ix] = self._precip_char(drop)
                 fgs[iy][ix] = snow_colors[drop.layer] if drop.is_snow else rain_colors[drop.layer]
 
         # 8. Chimney smoke wisps from hillside cabin
@@ -1700,6 +1998,10 @@ class StormSimulator:
                 continue
             base_y = int(math.floor(vh - self.terrain[tx]))
             sway_f = self.wind * 0.55 + math.sin(self.sim_time * 3.8 + tr.phase) * abs(self.wind) * 0.35
+            # Nearby tornado whips pine trees strongly toward the vortex!
+            if self.tornado is not None and abs(self.tornado.x - tx) < 16:
+                pull = (1.0 - abs(self.tornado.x - tx) / 16.0) * self.tornado.strength
+                sway_f += math.copysign(pull * 1.4, self.tornado.x - tx)
             sway = 1 if sway_f > 0.55 else (-1 if sway_f < -0.55 else 0)
             if 0 <= base_y - 1 < vh:
                 chars[base_y - 1][tx] = "│"
@@ -1974,14 +2276,101 @@ class StormSimulator:
                     chars[iy][ix] = "," if (lf.age % 2 == 0) else "'"
                 fgs[iy][ix] = leaf_col
 
-        # 14. Near foreground precipitation (raindrops or snowflakes)
+        # 14. Near foreground precipitation (raindrops, snowflakes, or volcanic ash)
         for drop in self.raindrops:
             if drop.layer != 2:
                 continue
             ix, iy = int(drop.x), int(drop.y)
             if 0 <= ix < w and 0 <= iy < vh:
-                chars[iy][ix] = self._precip_char(drop)
+                chars[iy][ix] = "·" if (is_volc and not drop.is_snow) else self._precip_char(drop)
                 fgs[iy][ix] = snow_colors[2] if drop.is_snow else rain_colors[2]
+
+        # 14b. Extreme Weather Entities: Tornado/Waterspout Funnel, Hailstones & Volcanic Embers
+        if self.tornado is not None and self.tornado.strength > 0.04:
+            tor = self.tornado
+            st = tor.strength
+            tx = int(clamp(tor.x, 0, w - 1))
+            top_y = max(1, int(self.cloud_deck_bottom(tx) - 2))
+            bot_y = int(clamp(self.surface_y(tx), top_y + 4, vh - 1))
+            span = max(1.0, float(bot_y - top_y))
+            is_spout = self.water[tx] > 0.35
+
+            for y in range(top_y, bot_y + 1):
+                # u = 0 at top collar, 1 at ground touchdown
+                u = (y - top_y) / span
+                bend = math.sin(y * 0.26 - self.sim_time * 7.5 + tor.sway_phase) * (1.2 + 1.8 * u) * st
+                cx = tor.x + bend
+                half_w = lerp(6.2, 1.1, u ** 0.72) * st
+                left_x = max(0, int(cx - half_w - 1))
+                right_x = min(w - 1, int(cx + half_w + 1))
+
+                for x in range(left_x, right_x + 1):
+                    dist = abs(x - cx)
+                    if dist > half_w:
+                        continue
+                    edge = dist / max(0.5, half_w)
+                    spin = int(self.sim_time * 18.0 + y * 2 + x) % 4
+                    if edge < 0.35:
+                        glyph = ("█", "▓", "▓", "▒")[spin]
+                    elif edge < 0.72:
+                        glyph = ("▓", "▒", "/", "\\")[spin]
+                    else:
+                        glyph = ("░", "~", "/", "\\")[spin]
+
+                    if is_spout:
+                        core_c = lerp_rgb((110, 168, 212), (215, 244, 255), edge * 0.7 + flash * 0.5)
+                    else:
+                        core_c = lerp_rgb((42, 48, 62), (125, 138, 162), edge * 0.75 + flash * 0.65)
+                    chars[y][x] = glyph
+                    fgs[y][x] = core_c
+                    if edge < 0.55:
+                        bgs[y][x] = lerp_rgb(bgs[y][x], (22, 28, 40) if not is_spout else (46, 86, 126), st * 0.75)
+
+            # Churning ground debris collar at touchdown
+            for dy in (-1, 0):
+                gy = bot_y + dy
+                if 0 <= gy < vh:
+                    for dx in range(-4, 5):
+                        gx = int(tor.x) + dx
+                        if 0 <= gx < w and random.random() < 0.65 * st:
+                            chars[gy][gx] = "▒" if abs(dx) < 2 else "░"
+                            fgs[gy][gx] = (185, 228, 250) if is_spout else (96, 92, 88)
+
+            # Orbiting tornado debris / waterspout spray
+            for d in self.debris:
+                dx = math.cos(d.angle) * d.radius
+                # Slight sway alignment with funnel
+                u = clamp((bot_y - d.y) / span, 0.0, 1.0)
+                bend = math.sin(d.y * 0.26 - self.sim_time * 7.5 + tor.sway_phase) * (1.2 + 1.8 * (1.0 - u)) * st
+                px = int(tor.x + bend + dx)
+                py = int(d.y)
+                if 0 <= px < w and 0 <= py < vh:
+                    chars[py][px] = d.glyph
+                    fgs[py][px] = (200, 238, 255) if d.is_spray else (155, 150, 142)
+
+        # Pelting bouncing hailstones
+        for h in self.hailstones:
+            ix, iy = int(h.x), int(h.y)
+            if 0 <= ix < w and 0 <= iy < vh:
+                chars[iy][ix] = ("◦", "o", "●")[h.size]
+                fgs[iy][ix] = lerp_rgb((195, 235, 255), (255, 255, 255), 0.45 + h.size * 0.25)
+
+        # Glowing volcanic embers rising on hot thermals
+        for em in self.embers:
+            ix, iy = int(em.x), int(em.y)
+            if 0 <= ix < w and 0 <= iy < vh:
+                u = em.age / em.max_age
+                if u < 0.25:
+                    ecol: RGB = (255, 238, 150)
+                    eglyph = "✦"
+                elif u < 0.65:
+                    ecol = lerp_rgb((255, 160, 48), (235, 78, 24), (u - 0.25) / 0.40)
+                    eglyph = "*"
+                else:
+                    ecol = lerp_rgb((195, 48, 18), bgs[iy][ix], (u - 0.65) / 0.35)
+                    eglyph = "·"
+                chars[iy][ix] = eglyph
+                fgs[iy][ix] = ecol
 
         # 15. Splashes
         for s in self.splashes:
@@ -2104,15 +2493,21 @@ class StormSimulator:
             f" │ Snd:{snd}"
             f"{thunder_str}"
         )
-        right = f"↑↓:storm ←→:wind Space:bolt {season_hint} g:hills t:theme c:cabin d:clear s:snd h:hud q:quit "
+        right = f"↑↓:storm ←→:wind Space:bolt e:ext {season_hint} g:hills t:theme c:cabin d:clear s:snd h:hud q:quit "
 
         if len(left) + len(right) + 1 <= w:
             line = left + (" " * (w - len(left) - len(right))) + right
         else:
             line = left[:w].ljust(w)
 
-        bg = (22, 26, 40) if self.rumble_level < 0.2 else (42, 34, 58)
-        fg = (185, 205, 230) if self.rumble_level < 0.2 else (255, 232, 165)
+        if self.rumble_level >= 0.2:
+            bg, fg = (42, 34, 58), (255, 232, 165)
+        elif self.extreme_mode == "volcanic":
+            bg, fg = (48, 20, 16), (255, 198, 142)
+        elif self.extreme_mode != "none":
+            bg, fg = (44, 24, 34), (255, 185, 185)
+        else:
+            bg, fg = (22, 26, 40), (185, 205, 230)
         return f"\033[48;2;{bg[0]};{bg[1]};{bg[2]}m\033[38;2;{fg[0]};{fg[1]};{fg[2]}m{line}\033[0m"
 
 
@@ -2155,6 +2550,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--fps", type=int, default=24, help="Target frames per second (default: 24).")
     p.add_argument("--theme", choices=THEME_ORDER, default="night", help="Color theme: night, dusk, dawn, neon (toggle live with 't').")
     p.add_argument("--winter", action="store_true", help="Start in winter blizzard mode (toggle live with 'w').")
+    p.add_argument("--extreme", choices=EXTREME_MODES, default="none", help="Start in an extreme weather event: tornado, hail, hurricane, volcanic (cycle live with 'e').")
     p.add_argument("--seed", type=int, default=None, help="Random seed for reproducible hills, trees & cabin.")
     p.add_argument("--flat", action="store_true", help="Use a flat floor instead of rolling hills and valleys.")
     p.add_argument("--no-cabin", action="store_true", help="Hide the hillside cabin (toggle live with 'c').")
@@ -2180,6 +2576,7 @@ def main() -> int:
         show_hud=not args.no_hud,
         show_cabin=not args.no_cabin,
         winter=args.winter,
+        extreme=args.extreme,
         theme=args.theme,
         seed=args.seed,
         audio=audio,
@@ -2250,6 +2647,8 @@ def main() -> int:
                     sim.cycle_theme()
                 elif key in ("w", "W"):
                     sim.toggle_winter()
+                elif key in ("e", "E"):
+                    sim.cycle_extreme()
                 elif key in ("c", "C"):
                     sim.show_cabin = not sim.show_cabin
                 elif key in ("d", "D"):
