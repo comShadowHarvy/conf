@@ -133,7 +133,7 @@ THEMES: Dict[str, Dict[str, RGB]] = {
     },
 }
 THEME_ORDER = ("night", "dusk", "dawn", "neon")
-EXTREME_MODES = ("none", "tornado", "hail", "hurricane", "volcanic")
+EXTREME_MODES = ("none", "tornado", "hail", "hurricane", "volcanic", "meteor", "aurora", "sandstorm", "tsunami")
 
 
 def clamp(v: float, lo: float, hi: float) -> float:
@@ -557,6 +557,45 @@ class Ember:
     phase: float
 
 
+@dataclass
+class Meteor:
+    x: float
+    y: float
+    vx: float
+    vy: float
+    is_bolide: bool
+    trail: List[Tuple[float, float]]
+    age: int = 0
+    max_age: int = 36
+
+
+@dataclass
+class ImpactBurst:
+    x: float
+    y: float
+    age: int
+    max_age: int
+    is_water: bool = False
+
+
+@dataclass
+class SandPuff:
+    x: float
+    y: float
+    vx: float
+    length: int
+    age: int
+    max_age: int
+
+
+@dataclass
+class FloodWave:
+    x: float
+    vx: float
+    height: float
+    width: float
+
+
 # ---------------------------------------------------------------------------
 # Storm Simulator Engine
 # ---------------------------------------------------------------------------
@@ -637,9 +676,18 @@ class StormSimulator:
         self.debris: List[TornadoDebris] = []
         self.hailstones: List[Hailstone] = []
         self.embers: List[Ember] = []
+        self.meteors: List[Meteor] = []
+        self.impacts: List[ImpactBurst] = []
+        self.sand_puffs: List[SandPuff] = []
+        self.flood_wave: Optional[FloodWave] = None
+        self.flood_cooldown = 0.0
+        self.sand_haze = 0.0
+        self.aurora_level = 0.0
 
         if self.extreme_mode == "tornado":
             self._spawn_tornado()
+        elif self.extreme_mode == "tsunami":
+            self._spawn_flood_wave()
 
         # Atmospheric state
         self.flash_level = 0.0
@@ -676,16 +724,27 @@ class StormSimulator:
         vx = random.choice((-1.0, 1.0)) * random.uniform(2.2, 4.2)
         self.tornado = Tornado(x=start_x, vx=vx, strength=0.15, sway_phase=random.uniform(0.0, math.tau))
 
+    def _spawn_flood_wave(self) -> None:
+        from_left = random.choice((True, False))
+        start_x = -6.0 if from_left else float(self.width + 6)
+        speed = random.uniform(22.0, 32.0) * (1.0 if from_left else -1.0)
+        h = max(4.0, self.view_height * random.uniform(0.22, 0.32))
+        self.flood_wave = FloodWave(x=start_x, vx=speed, height=h, width=random.uniform(10.0, 16.0))
+
+    def set_extreme(self, mode: str) -> None:
+        if mode not in EXTREME_MODES:
+            return
+        self.extreme_mode = mode
+        self.manual_extreme = mode != "none"
+        self.auto_extreme_timer = 0.0
+        if mode == "tornado":
+            self._spawn_tornado()
+        elif mode == "tsunami":
+            self._spawn_flood_wave()
+
     def cycle_extreme(self) -> None:
         idx = (EXTREME_MODES.index(self.extreme_mode) + 1) % len(EXTREME_MODES)
-        self.extreme_mode = EXTREME_MODES[idx]
-        self.manual_extreme = self.extreme_mode != "none"
-        self.auto_extreme_timer = 0.0
-        if self.extreme_mode == "tornado":
-            self._spawn_tornado()
-        elif self.extreme_mode != "tornado":
-            # Let any active tornado dissipate smoothly
-            pass
+        self.set_extreme(EXTREME_MODES[idx])
 
     def regenerate_landscape(self) -> None:
         self.terrain_seed = random.randint(1, 999999)
@@ -1098,13 +1157,16 @@ class StormSimulator:
                 if self.auto_extreme_timer <= 0.0 or self.intensity < 0.65:
                     self.extreme_mode = "none"
 
-        # Extreme weather amplifies storm intensity & wind limits
+        # Extreme weather amplifies or shapes storm intensity & wind limits
         if self.extreme_mode == "hurricane":
             self.intensity = max(self.intensity, 0.96)
-        elif self.extreme_mode in ("tornado", "hail"):
+        elif self.extreme_mode in ("tornado", "hail", "tsunami"):
             self.intensity = max(self.intensity, 0.86)
-        elif self.extreme_mode == "volcanic":
+        elif self.extreme_mode in ("volcanic", "sandstorm"):
             self.intensity = max(self.intensity, 0.78)
+        elif self.extreme_mode in ("aurora", "meteor"):
+            # Slightly clearer upper sky so Northern Lights & shooting stars shine!
+            self.intensity = min(self.intensity, 0.34)
 
         self.gust_timer -= dt
         if self.gust_timer <= 0.0:
@@ -1120,8 +1182,16 @@ class StormSimulator:
             # Category-5 sustained gale-force winds (75-115 kt)
             h_dir = 1.0 if self.wind_bias >= 0 else -1.0
             self.wind = clamp(h_dir * (1.85 + 0.55 * abs(math.sin(self.sim_time * 0.6))) + self.gust * 0.65, -2.6, 2.6)
+        elif self.extreme_mode == "sandstorm":
+            # Roaring horizontal haboob dust-wall gale
+            s_dir = 1.0 if self.wind_bias >= 0 else -1.0
+            self.wind = clamp(s_dir * (1.55 + 0.45 * abs(math.sin(self.sim_time * 0.45))) + self.gust * 0.55, -2.2, 2.2)
         else:
             self.wind = clamp(self.wind_bias * (0.65 + 0.65 * self.intensity) + base_wave + self.gust, -1.6, 1.6)
+
+        # Smooth atmospheric ramps for sandstorm haze & aurora curtains
+        self.sand_haze = min(1.0, self.sand_haze + dt * 0.45) if self.extreme_mode == "sandstorm" else max(0.0, self.sand_haze - dt * 0.55)
+        self.aurora_level = min(1.0, self.aurora_level + dt * 0.55) if self.extreme_mode == "aurora" else max(0.0, self.aurora_level - dt * 0.65)
 
         # Smooth season freeze/thaw transition
         if self.winter_mode:
@@ -1138,6 +1208,10 @@ class StormSimulator:
             roar_lvl = max(roar_lvl, self.tornado.strength * 0.95)
         if self.extreme_mode == "hurricane":
             roar_lvl = max(roar_lvl, 0.85)
+        elif self.extreme_mode == "sandstorm":
+            roar_lvl = max(roar_lvl, 0.72)
+        elif self.flood_wave is not None:
+            roar_lvl = max(roar_lvl, 0.80)
         elif self.extreme_mode == "volcanic":
             roar_lvl = max(roar_lvl, 0.45)
         self.audio.roar = roar_lvl
@@ -1457,8 +1531,8 @@ class StormSimulator:
                 next_mist.append(mp)
         self.mist_puffs = next_mist
 
-        # Slow evaporation, soil drying, and gentle edge outflow
-        evap = lerp(0.011, 0.0016, self.intensity) * dt
+        # Slow evaporation, soil drying, and gentle edge outflow (faster drying in desert sandstorm!)
+        evap = lerp(0.011, 0.0016, self.intensity) * (4.0 if self.extreme_mode == "sandstorm" else 1.0) * dt
         dry_rate = lerp(0.04, 0.003, self.intensity) * dt
         water[0] = max(0.0, water[0] - water[0] * 0.14 * dt)
         water[w - 1] = max(0.0, water[w - 1] - water[w - 1] * 0.14 * dt)
@@ -1536,11 +1610,15 @@ class StormSimulator:
 
         self.flash_level = max(0.0, self.flash_level - dt * 3.4)
 
-        # 11. Delayed thunder rumbles & close-strike / tornado micro screen shake
+        # 11. Delayed thunder rumbles & close-strike / tornado / surge / impact micro screen shake
         self.shake_x = 0
         if self.tornado is not None and self.tornado.strength > 0.65 and random.random() < 0.28:
             self.shake_x = random.choice((-1, 1))
+        elif self.flood_wave is not None and 0 <= self.flood_wave.x < w and random.random() < 0.35:
+            self.shake_x = random.choice((-1, 1))
         elif self.extreme_mode == "hurricane" and abs(self.wind) > 2.2 and random.random() < 0.14:
+            self.shake_x = random.choice((-1, 1))
+        elif any(im.age < 3 for im in self.impacts):
             self.shake_x = random.choice((-1, 1))
         self.rumble_level = 0.0
         next_thunders: List[ThunderEvent] = []
@@ -1728,6 +1806,145 @@ class StormSimulator:
                     next_embers.append(em)
         self.embers = next_embers
 
+        # D) Meteor Shower & Bolide Fireball Impacts
+        if self.extreme_mode == "meteor":
+            if len(self.meteors) < 7 and random.random() < 2.2 * dt:
+                is_bolide = random.random() < 0.35
+                go_right = random.random() < 0.6
+                mx = random.uniform(w * 0.05, w * 0.70) if go_right else random.uniform(w * 0.30, w * 0.95)
+                vx = random.uniform(32.0, 56.0) * (1.0 if go_right else -1.0)
+                vy = random.uniform(16.0, 28.0) if is_bolide else random.uniform(9.0, 18.0)
+                self.meteors.append(
+                    Meteor(
+                        x=mx,
+                        y=0.5,
+                        vx=vx,
+                        vy=vy,
+                        is_bolide=is_bolide,
+                        trail=[],
+                        max_age=44 if is_bolide else random.randint(12, 24),
+                    )
+                )
+
+        next_meteors: List[Meteor] = []
+        for m in self.meteors:
+            m.trail.append((m.x, m.y))
+            max_tail = 10 if m.is_bolide else 6
+            if len(m.trail) > max_tail:
+                m.trail.pop(0)
+            m.x += m.vx * dt
+            m.y += m.vy * dt
+            m.age += 1
+
+            ix = int(m.x)
+            if 0 <= ix < w:
+                surf = self.surface_y(ix)
+                if m.is_bolide and m.y >= surf:
+                    # Fireball impact! Explosion flash, sonic boom & tsunami ripple if hitting water!
+                    hit_water = self.water[ix] > 0.25
+                    self.impacts.append(ImpactBurst(x=m.x, y=surf, age=0, max_age=10, is_water=hit_water))
+                    self.flash_level = max(self.flash_level, 0.82)
+                    self.flash_origin_x = ix
+                    if hit_water:
+                        for dx in range(-6, 7):
+                            jx = ix + dx
+                            if 0 <= jx < w and self.water[jx] > 0.20:
+                                self.wave_v[jx] += (0.85 if abs(dx) <= 1 else -0.35 / (abs(dx) * 0.6))
+                    else:
+                        # Spawn hot sparks/embers from rocky hillside impact
+                        for _ in range(8):
+                            self.embers.append(
+                                Ember(
+                                    x=m.x,
+                                    y=surf - 0.5,
+                                    vx=random.uniform(-14.0, 14.0),
+                                    vy=random.uniform(-12.0, -3.0),
+                                    age=0.0,
+                                    max_age=random.uniform(0.6, 1.3),
+                                    phase=random.uniform(0.0, math.tau),
+                                )
+                            )
+                    # Sonic boom thunder
+                    self.last_strike_dist = 0.6
+                    self.thunders.append(
+                        ThunderEvent(trigger_time=time.monotonic() + 0.14, proximity=0.92, distance_km=0.6, duration=2.4)
+                    )
+                    continue
+            if m.age < m.max_age and -6 <= m.x < w + 6 and m.y < vh:
+                next_meteors.append(m)
+        self.meteors = next_meteors
+
+        self.impacts = [
+            ImpactBurst(im.x, im.y, im.age + 1, im.max_age, im.is_water)
+            for im in self.impacts
+            if im.age + 1 < im.max_age
+        ]
+
+        # E) Geomagnetic Solar Storm EMP flickers
+        if self.extreme_mode == "aurora" and self.cabin is not None and random.random() < 0.18 * dt:
+            self.cabin_flicker = 0.45
+
+        # F) Haboob Desert Sandstorm dust puffs
+        if self.extreme_mode == "sandstorm":
+            target_sand = max(28, int(w * 0.50))
+            if len(self.sand_puffs) < target_sand:
+                for _ in range(min(6, target_sand - len(self.sand_puffs))):
+                    sx = 0.0 if self.wind >= 0 else float(w - 1)
+                    sy = random.uniform(max(2.0, vh * 0.22), vh - 1.0)
+                    self.sand_puffs.append(
+                        SandPuff(
+                            x=sx,
+                            y=sy,
+                            vx=self.wind * random.uniform(28.0, 52.0),
+                            length=random.randint(4, 13),
+                            age=0,
+                            max_age=random.randint(14, 30),
+                        )
+                    )
+        next_sand: List[SandPuff] = []
+        for sp in self.sand_puffs:
+            sp.age += 1
+            sp.x += sp.vx * dt
+            sp.y += math.sin(self.sim_time * 4.5 + sp.age * 0.4) * 1.4 * dt
+            if sp.age < sp.max_age and -sp.length <= sp.x < w + sp.length:
+                next_sand.append(sp)
+        self.sand_puffs = next_sand
+
+        # G) Flash Flood / Mountain Dam-Break Surge Wall
+        if self.extreme_mode == "tsunami":
+            if self.flood_wave is None:
+                self.flood_cooldown -= dt
+                if self.flood_cooldown <= 0.0:
+                    self._spawn_flood_wave()
+        if self.flood_wave is not None:
+            fw = self.flood_wave
+            fw.x += fw.vx * dt
+            # Pour surging floodwater into valleys as the wave crest rolls across!
+            cx = int(fw.x)
+            half = int(fw.width * 0.65)
+            max_cap = max(3.5, vh * 0.34)
+            for dx in range(-half, half + 1):
+                ix = cx + dx
+                if 0 <= ix < w:
+                    falloff = max(0.0, 1.0 - abs(dx) / max(1.0, half))
+                    self.water[ix] = min(max_cap, self.water[ix] + falloff * 0.22 * dt * 24.0)
+                    self.wave_v[ix] += falloff * random.uniform(-0.28, 0.36)
+                    if abs(dx) <= 2 and random.random() < 0.35:
+                        self.mist_puffs.append(
+                            MistPuff(
+                                x=float(ix),
+                                y=max(2.0, self.surface_y(ix) - fw.height * 0.55),
+                                vx=fw.vx * 0.25 + random.uniform(-2.0, 2.0),
+                                vy=random.uniform(-4.5, -1.5),
+                                age=0,
+                                max_age=random.randint(6, 12),
+                            )
+                        )
+            # Clear wave once fully past the opposite edge, then schedule the next surge
+            if (fw.vx > 0 and fw.x > w + fw.width + 6) or (fw.vx < 0 and fw.x < -fw.width - 6):
+                self.flood_wave = None
+                self.flood_cooldown = random.uniform(4.0, 7.5)
+
     def _precip_char(self, drop: Raindrop) -> str:
         if drop.is_snow:
             if drop.layer == 0:
@@ -1757,6 +1974,14 @@ class StormSimulator:
             return "CAT-5 HURRICANE"
         if self.extreme_mode == "volcanic":
             return "VOLCANIC STORM"
+        if self.extreme_mode == "meteor":
+            return "METEOR SHOWER"
+        if self.extreme_mode == "aurora":
+            return "SOLAR AURORA"
+        if self.extreme_mode == "sandstorm":
+            return "HABOOB SANDSTORM"
+        if self.extreme_mode == "tsunami":
+            return "FLASH FLOOD"
         i = self.intensity
         if self.winter_mode:
             if i < 0.28:
@@ -1789,14 +2014,18 @@ class StormSimulator:
         fgs: List[List[RGB]] = [[(180, 200, 220)] * w for _ in range(vh)]
         bgs: List[List[RGB]] = [[(10, 14, 24)] * w for _ in range(vh)]
 
-        # 1. Sky gradient (theme-aware + volcanic magma glow + lightning illumination)
+        # 1. Sky gradient (theme-aware + volcanic magma / desert haboob / lightning illumination)
         is_volc = self.extreme_mode == "volcanic"
+        is_sand = self.sand_haze > 0.02
         sky_top = lerp_rgb(pal["sky_top_calm"], pal["sky_top_storm"], intensity)
         sky_bot = lerp_rgb(pal["sky_bot_calm"], pal["sky_bot_storm"], intensity)
         if is_volc:
             sky_top = lerp_rgb(sky_top, (18, 10, 12), 0.75)
             sky_bot = lerp_rgb(sky_bot, (82, 26, 14), 0.72)
-        flash_sky = (235, 165, 120) if is_volc else pal["flash_sky"]
+        if is_sand:
+            sky_top = lerp_rgb(sky_top, (96, 66, 36), self.sand_haze * 0.80)
+            sky_bot = lerp_rgb(sky_bot, (168, 114, 58), self.sand_haze * 0.86)
+        flash_sky = (235, 165, 120) if is_volc else ((248, 224, 168) if is_sand else pal["flash_sky"])
 
         for y in range(vh):
             t = y / max(1, vh - 1)
@@ -1809,6 +2038,10 @@ class StormSimulator:
 
         # 2. Faint twinkling stars & pale moon when storm eases (occluded by clouds later!)
         celestial_vis = clamp(1.0 - (intensity - 0.15) * 1.9, 0.0, 1.0)
+        if self.extreme_mode in ("aurora", "meteor"):
+            celestial_vis = max(celestial_vis, 0.85)
+        if is_sand:
+            celestial_vis *= (1.0 - self.sand_haze * 0.9)
         if celestial_vis > 0.05:
             for st in self.stars:
                 if 0 <= st.x < w and 0 <= st.y < vh:
@@ -1822,9 +2055,36 @@ class StormSimulator:
                 moon_col = lerp_rgb(bgs[my][mx], (242, 238, 210), celestial_vis * 0.92)
                 chars[my][mx] = "☾"
                 fgs[my][mx] = moon_col
-                # Soft lunar halo
                 for dx in (-1, 1):
                     bgs[my][mx + dx] = lerp_rgb(bgs[my][mx + dx], (160, 172, 200), celestial_vis * 0.22)
+
+        # 2b. Shimmering Aurora Borealis / Geomagnetic Solar Storm Curtains!
+        if self.aurora_level > 0.02:
+            al = self.aurora_level
+            aur_bot_limit = max(6, int(vh * 0.62))
+            for x in range(w):
+                # Dual undulating curtains waving across the night sky
+                wave1 = math.sin(x * 0.085 + self.sim_time * 0.9) * 3.0 + math.sin(x * 0.19 - self.sim_time * 1.4) * 1.8
+                wave2 = math.cos(x * 0.065 - self.sim_time * 0.7) * 2.5
+                curtain_bot = int(clamp(vh * 0.36 + wave1, 4, aur_bot_limit))
+                curtain_top = max(0, int(curtain_bot - (vh * 0.28 + wave2)))
+                span_a = max(2.0, float(curtain_bot - curtain_top))
+                shimmer = 0.55 + 0.45 * math.sin(x * 0.32 - self.sim_time * 2.6 + wave1 * 0.4)
+                for y in range(curtain_top, curtain_bot + 1):
+                    # u = 0 at top (violet-magenta), 1 at bright emerald lower curtain edge
+                    u = (y - curtain_top) / span_a
+                    edge_fade = math.sin(u * math.pi) ** 0.7
+                    strength = al * edge_fade * shimmer
+                    if strength < 0.08:
+                        continue
+                    if u > 0.55:
+                        acol = lerp_rgb((56, 224, 218), (58, 248, 152), (u - 0.55) / 0.45)
+                    else:
+                        acol = lerp_rgb((178, 76, 238), (56, 224, 218), u / 0.55)
+                    bgs[y][x] = lerp_rgb(bgs[y][x], acol, strength * 0.36)
+                    if chars[y][x] == " " and strength > 0.28:
+                        chars[y][x] = "▓" if strength > 0.72 else ("▒" if strength > 0.48 else "░")
+                        fgs[y][x] = lerp_rgb(bgs[y][x], acol, min(1.0, strength * 0.95))
 
         # 3. Distant misty mountain range silhouette (snow-capped in winter, backlit on lightning)
         if not self.flat_ground:
@@ -2180,6 +2440,9 @@ class StormSimulator:
                     surf_fg = lerp_rgb(surf_fg, ice_col, frz * 0.88)
                 if refl > 0.02:
                     surf_fg = lerp_rgb(surf_fg, (235, 248, 255), refl * 0.85)
+                if self.aurora_level > 0.05:
+                    aur_refl = (0.55 + 0.45 * math.sin(x * 0.14 - self.sim_time * 1.6)) * self.aurora_level * 0.55
+                    surf_fg = lerp_rgb(surf_fg, (72, 245, 176), aur_refl)
                 if cabin_light_x is not None and abs(x - cabin_light_x) <= 5 and flash < 0.2:
                     cab_r = (1.0 - abs(x - cabin_light_x) / 6.0) * cabin_light_strength * 0.28
                     surf_fg = lerp_rgb(surf_fg, (255, 200, 110), cab_r)
@@ -2372,6 +2635,103 @@ class StormSimulator:
                 chars[iy][ix] = eglyph
                 fgs[iy][ix] = ecol
 
+        # Streaking meteors & bolide fireballs + ground/water impact bursts
+        for m in self.meteors:
+            tlen = max(1, len(m.trail))
+            for idx, (tx, ty) in enumerate(m.trail):
+                ix, iy = int(tx), int(ty)
+                if 0 <= ix < w and 0 <= iy < vh:
+                    frac = (idx + 1) / tlen
+                    tcol = lerp_rgb((120, 62, 34), (255, 210, 105) if m.is_bolide else (210, 230, 255), frac)
+                    if frac > 0.65:
+                        tglyph = "╲" if m.vx > 0 else "╱"
+                    else:
+                        tglyph = "·" if frac < 0.35 else "*"
+                    chars[iy][ix] = tglyph
+                    fgs[iy][ix] = tcol
+            hx, hy = int(m.x), int(m.y)
+            if 0 <= hx < w and 0 <= hy < vh:
+                chars[hy][hx] = "●" if m.is_bolide else "✦"
+                fgs[hy][hx] = (255, 252, 220)
+                if m.is_bolide:
+                    bgs[hy][hx] = lerp_rgb(bgs[hy][hx], (255, 145, 45), 0.75)
+
+        for im in self.impacts:
+            ix, iy = int(im.x), int(im.y)
+            r = im.age + 1
+            fade = 1.0 - (im.age / im.max_age)
+            for dy in range(-r, 2):
+                for dx in range(-r * 2, r * 2 + 1):
+                    px, py = ix + dx, iy + dy
+                    if 0 <= px < w and 0 <= py < vh:
+                        d = math.hypot(dx * 0.55, dy)
+                        if abs(d - r * 0.65) < 0.85:
+                            if im.is_water:
+                                chars[py][px] = "▒" if fade > 0.5 else "░"
+                                fgs[py][px] = lerp_rgb((120, 200, 245), (245, 252, 255), fade)
+                            else:
+                                chars[py][px] = "*" if fade > 0.55 else "░"
+                                fgs[py][px] = lerp_rgb((210, 72, 24), (255, 242, 160), fade)
+
+        # Roaring Flash Flood / Dam-Break Surge Wall!
+        if self.flood_wave is not None:
+            fw = self.flood_wave
+            half = int(fw.width)
+            cx = int(fw.x)
+            for dx in range(-half, half + 1):
+                ix = cx + dx
+                if 0 <= ix < w:
+                    # Steep curling front face, sloping roaring tail behind
+                    rel = dx / max(1.0, fw.width)
+                    if fw.vx < 0:
+                        rel = -rel
+                    if rel > 0.35:
+                        profile = max(0.0, 1.0 - ((rel - 0.35) / 0.65) ** 1.4)
+                    else:
+                        profile = max(0.0, 1.0 - ((0.35 - rel) / 1.35) ** 1.1)
+                    if profile <= 0.05:
+                        continue
+                    base_y = int(math.floor(self.surface_y(ix)))
+                    crest_h = fw.height * profile
+                    top_y = max(2, int(base_y - crest_h))
+                    for y in range(top_y, min(vh, base_y + 2)):
+                        u = (y - top_y) / max(1.0, float(base_y - top_y + 1))
+                        if u < 0.28:
+                            chars[y][ix] = "▓" if (rel > 0.15) else "≈"
+                            fgs[y][ix] = (232, 248, 255)
+                            bgs[y][ix] = (46, 128, 192)
+                        elif u < 0.60:
+                            chars[y][ix] = "▒" if ((ix + y + int(self.sim_time * 12)) % 2 == 0) else "≈"
+                            fgs[y][ix] = (128, 208, 246)
+                            bgs[y][ix] = (22, 78, 138)
+                        else:
+                            chars[y][ix] = "█"
+                            fgs[y][ix] = (14, 48, 96)
+                            bgs[y][ix] = (10, 32, 68)
+
+        # Haboob Desert Sandstorm sweeping wall & stinging sand streaks
+        if self.sand_haze > 0.04:
+            sh = self.sand_haze
+            for sp in self.sand_puffs:
+                iy = int(sp.y)
+                if 0 <= iy < vh:
+                    fade = math.sin((sp.age / max(1, sp.max_age)) * math.pi)
+                    scol = lerp_rgb((176, 126, 68), (235, 192, 126), fade * 0.75)
+                    for k in range(sp.length):
+                        ix = int(sp.x) - (k if sp.vx >= 0 else -k)
+                        if 0 <= ix < w:
+                            chars[iy][ix] = "▒" if (k < 2) else ("░" if k % 2 == 0 else "~")
+                            fgs[iy][ix] = scol
+            # Swirling ground-hugging dust veil across the lower two-thirds
+            dust_top = max(2, int(vh * 0.25))
+            for y in range(dust_top, vh):
+                t_d = (y - dust_top) / max(1, vh - dust_top)
+                veil = sh * (0.12 + 0.24 * t_d)
+                row_bg = bgs[y]
+                for x in range(w):
+                    gust_m = 0.75 + 0.25 * math.sin(x * 0.08 - self.sim_time * (2.5 + self.wind * 2.0) + y * 0.3)
+                    row_bg[x] = lerp_rgb(row_bg[x], (178, 122, 64), veil * gust_m)
+
         # 15. Splashes
         for s in self.splashes:
             ix = int(s.x)
@@ -2493,7 +2853,7 @@ class StormSimulator:
             f" │ Snd:{snd}"
             f"{thunder_str}"
         )
-        right = f"↑↓:storm ←→:wind Space:bolt e:ext {season_hint} g:hills t:theme c:cabin d:clear s:snd h:hud q:quit "
+        right = f"↑↓:storm ←→:wind Space:bolt 0-8/e:ext {season_hint} g:hills t:theme c:cabin d:clear s:snd h:hud q:quit "
 
         if len(left) + len(right) + 1 <= w:
             line = left + (" " * (w - len(left) - len(right))) + right
@@ -2504,6 +2864,14 @@ class StormSimulator:
             bg, fg = (42, 34, 58), (255, 232, 165)
         elif self.extreme_mode == "volcanic":
             bg, fg = (48, 20, 16), (255, 198, 142)
+        elif self.extreme_mode == "aurora":
+            bg, fg = (14, 38, 42), (112, 248, 196)
+        elif self.extreme_mode == "sandstorm":
+            bg, fg = (62, 42, 22), (245, 212, 152)
+        elif self.extreme_mode == "meteor":
+            bg, fg = (34, 24, 48), (255, 224, 150)
+        elif self.extreme_mode == "tsunami":
+            bg, fg = (16, 40, 68), (168, 232, 255)
         elif self.extreme_mode != "none":
             bg, fg = (44, 24, 34), (255, 185, 185)
         else:
@@ -2550,7 +2918,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--fps", type=int, default=24, help="Target frames per second (default: 24).")
     p.add_argument("--theme", choices=THEME_ORDER, default="night", help="Color theme: night, dusk, dawn, neon (toggle live with 't').")
     p.add_argument("--winter", action="store_true", help="Start in winter blizzard mode (toggle live with 'w').")
-    p.add_argument("--extreme", choices=EXTREME_MODES, default="none", help="Start in an extreme weather event: tornado, hail, hurricane, volcanic (cycle live with 'e').")
+    p.add_argument("--extreme", choices=EXTREME_MODES, default="none", help="Start in an extreme weather event (0-8 or 'e' to switch live).")
     p.add_argument("--seed", type=int, default=None, help="Random seed for reproducible hills, trees & cabin.")
     p.add_argument("--flat", action="store_true", help="Use a flat floor instead of rolling hills and valleys.")
     p.add_argument("--no-cabin", action="store_true", help="Hide the hillside cabin (toggle live with 'c').")
@@ -2649,6 +3017,8 @@ def main() -> int:
                     sim.toggle_winter()
                 elif key in ("e", "E"):
                     sim.cycle_extreme()
+                elif key in ("0", "1", "2", "3", "4", "5", "6", "7", "8"):
+                    sim.set_extreme(EXTREME_MODES[int(key)])
                 elif key in ("c", "C"):
                     sim.show_cabin = not sim.show_cabin
                 elif key in ("d", "D"):
