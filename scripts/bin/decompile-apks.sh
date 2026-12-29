@@ -1,102 +1,417 @@
-#!/bin/bash
+#!/usr/bin/env bash
+# ==============================================================================
+# decompile-apks.sh - Batch Android APK Decompiler & Inspector
+# ==============================================================================
+# Runs apktool (resources/smali/manifest), jadx (Java source, with automatic
+# minimal fallback), and DEX extraction across one or more APK files.
+# ==============================================================================
 
-# Script to decompile all APK files in the current directory
-# Uses apktool for resources/smali and jadx for Java source code
+set -euo pipefail
 
-set -e
+readonly PROG_NAME="${0##*/}"
 
-# Colors for output
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-NC='\033[0m' # No Color
+# Defaults
+OUTPUT_DIR=""
+FORCE=false
+RUN_APKTOOL=true
+RUN_JADX=true
+RUN_DEX=true
+JADX_DEOBF=true
+JADX_TIMEOUT=300
+JADX_JOBS="$(nproc 2>/dev/null || echo 4)"
+DRY_RUN=false
+VERBOSE=false
+QUIET=false
+GROUPED=false
 
-echo -e "${GREEN}=== APK Decompiler ===${NC}"
-echo "Searching for APK files in current directory..."
-
-# Find all APK files
-apk_files=(*.apk)
-
-if [ ${#apk_files[@]} -eq 0 ] || [ ! -e "${apk_files[0]}" ]; then
-    echo -e "${RED}No APK files found in current directory${NC}"
-    exit 1
+# Colors (TTY-aware, respects NO_COLOR)
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+  C_RESET=$'\033[0m'
+  C_BOLD=$'\033[1m'
+  C_DIM=$'\033[2m'
+  C_RED=$'\033[31m'
+  C_GREEN=$'\033[32m'
+  C_YELLOW=$'\033[33m'
+  C_BLUE=$'\033[34m'
+  C_CYAN=$'\033[36m'
+else
+  C_RESET="" C_BOLD="" C_DIM="" C_RED="" C_GREEN="" C_YELLOW="" C_BLUE="" C_CYAN=""
 fi
 
-echo -e "Found ${GREEN}${#apk_files[@]}${NC} APK file(s)"
-echo ""
+info() { [[ "$QUIET" == true ]] && return 0; printf '%b[INFO]%b %s\n'  "$C_BLUE"   "$C_RESET" "$*"; }
+ok()   { [[ "$QUIET" == true ]] && return 0; printf '%b  ✓%b %s\n'     "$C_GREEN"  "$C_RESET" "$*"; }
+warn() { printf '%b  ⚠%b %s\n'     "$C_YELLOW" "$C_RESET" "$*" >&2; }
+err()  { printf '%b  ✗%b %s\n'     "$C_RED"    "$C_RESET" "$*" >&2; }
 
-# Process each APK
-for apk in "${apk_files[@]}"; do
-    if [ ! -f "$apk" ]; then
-        continue
-    fi
-    
-    basename="${apk%.apk}"
-    echo -e "${YELLOW}Processing: ${apk}${NC}"
-    
-    # Decompile with apktool
-    echo "  [1/2] Running apktool..."
-    apktool_dir="${basename}-apktool"
-    if [ -d "$apktool_dir" ]; then
-        echo "  Warning: ${apktool_dir} already exists, skipping apktool"
-    else
-        if apktool d "$apk" -o "$apktool_dir" > /dev/null 2>&1; then
-            echo -e "  ${GREEN}✓${NC} apktool completed: ${apktool_dir}"
-        else
-            echo -e "  ${RED}✗${NC} apktool failed"
-        fi
-    fi
-    
-    # Decompile with jadx (full featured)
-    echo "  [2/3] Running jadx (full)..."
-    jadx_dir="${basename}-jadx"
-    if [ -d "$jadx_dir" ]; then
-        echo "  Warning: ${jadx_dir} already exists, skipping jadx"
-    else
-        # Try jadx with full features for best output
-        if timeout 300 jadx "$apk" -d "$jadx_dir" --deobf --show-bad-code -j $(nproc) > /dev/null 2>&1; then
-            echo -e "  ${GREEN}✓${NC} jadx completed: ${jadx_dir}"
-        else
-            # If full jadx fails/times out, try minimal version
-            echo "  Trying jadx with minimal options..."
-            rm -rf "$jadx_dir"
-            if jadx "$apk" -d "$jadx_dir" --no-res --no-debug-info --no-imports --no-inline-anonymous > /dev/null 2>&1; then
-                echo -e "  ${YELLOW}✓${NC} jadx completed (minimal): ${jadx_dir}"
-            else
-                echo -e "  ${YELLOW}⚠${NC} jadx had issues but may have partial output"
-            fi
-        fi
-    fi
-    
-    # Extract classes.dex for manual inspection
-    echo "  [3/3] Extracting DEX files..."
-    dex_dir="${basename}-dex"
-    if [ -d "$dex_dir" ]; then
-        echo "  Warning: ${dex_dir} already exists, skipping extraction"
-    else
-        mkdir -p "$dex_dir"
-        if unzip -q "$apk" '*.dex' -d "$dex_dir" 2>/dev/null; then
-            dex_count=$(find "$dex_dir" -name '*.dex' | wc -l)
-            echo -e "  ${GREEN}✓${NC} Extracted ${dex_count} DEX file(s): ${dex_dir}"
-        else
-            rmdir "$dex_dir" 2>/dev/null || true
-            echo -e "  ${RED}✗${NC} No DEX files found"
-        fi
-    fi
-    
-    echo ""
-done
+has() { command -v "$1" >/dev/null 2>&1; }
 
-echo -e "${GREEN}=== Decompilation complete ===${NC}"
-echo ""
-echo "Output directories:"
-for apk in "${apk_files[@]}"; do
-    if [ ! -f "$apk" ]; then
-        continue
+usage() {
+  cat <<EOF
+${C_BOLD}Usage:${C_RESET}
+  ${PROG_NAME} [options] [file.apk | directory ...]
+
+${C_BOLD}Description:${C_RESET}
+  Decompiles specified APK file(s) or all *.apk files in given directories
+  (defaults to the current directory if no paths are given).
+
+${C_BOLD}Steps (all enabled by default):${C_RESET}
+  1. apktool  - Decoded AndroidManifest.xml, resources, and smali
+  2. jadx     - Decompiled Java source (falls back to minimal flags on timeout/error)
+  3. dex      - Raw classes*.dex files extracted via unzip
+
+${C_BOLD}Options:${C_RESET}
+  -o, --output DIR       Write output folders into DIR (default: next to each APK)
+  -g, --grouped          Group outputs under <name>/{apktool,jadx,dex} instead of <name>-*
+  -f, --force            Overwrite existing output directories instead of skipping
+      --skip-apktool     Skip the apktool step
+      --skip-jadx        Skip the jadx step
+      --skip-dex         Skip raw DEX extraction
+      --only STEP        Run only one step: apktool, jadx, or dex
+      --no-deobf         Disable jadx --deobf (faster, keeps original short names)
+  -t, --timeout SEC      Timeout per jadx pass in seconds (default: ${JADX_TIMEOUT})
+  -j, --jobs N           Thread count for jadx (default: ${JADX_JOBS})
+  -n, --dry-run          Preview APKs, target folders, and commands without running
+  -v, --verbose          Show full tool output (instead of hiding behind logs)
+  -q, --quiet            Minimal output (errors & warnings only)
+  -h, --help             Show this help message
+
+${C_BOLD}Examples:${C_RESET}
+  ${PROG_NAME}                              # Decompile all *.apk in current directory
+  ${PROG_NAME} app.apk -o ./out --grouped   # Neat ./out/app/{apktool,jadx,dex}
+  ${PROG_NAME} --only jadx --no-deobf *.apk # Fast Java source only
+  ${PROG_NAME} -f -t 600 ./apks/            # Force re-decompile a folder with 10m timeout
+EOF
+}
+
+human_size() {
+  local f="$1" bytes
+  bytes="$(stat -c%s -- "$f" 2>/dev/null || echo 0)"
+  if (( bytes >= 1048576 )); then
+    printf '%d.%d MiB' $(( bytes / 1048576 )) $(( (bytes % 1048576) * 10 / 1048576 ))
+  elif (( bytes >= 1024 )); then
+    printf '%d KiB' $(( bytes / 1024 ))
+  else
+    printf '%d B' "$bytes"
+  fi
+}
+
+# Run a command, capturing output to a temp log unless --verbose is set.
+# Prints the last few lines of stderr/stdout on failure so errors are never silent.
+run_logged() {
+  local label="$1"
+  shift
+  if [[ "$DRY_RUN" == true ]]; then
+    printf '%b  [DRY-RUN]%b' "$C_CYAN" "$C_RESET"
+    printf ' %q' "$@"
+    printf '\n'
+    return 0
+  fi
+
+  if [[ "$VERBOSE" == true ]]; then
+    "$@"
+    return $?
+  fi
+
+  local log_file rc=0
+  log_file="$(mktemp /tmp/decompile-apks.XXXXXX.log)"
+  "$@" >"$log_file" 2>&1 || rc=$?
+
+  if (( rc != 0 )); then
+    local tail_out
+    tail_out="$(tail -n 6 "$log_file" 2>/dev/null || true)"
+    if [[ -n "$tail_out" ]]; then
+      printf '%b    --- %s error (exit %d) ---%b\n' "$C_DIM" "$label" "$rc" "$C_RESET" >&2
+      printf '%s\n' "$tail_out" | sed 's/^/    /' >&2
     fi
-    basename="${apk%.apk}"
-    echo "  ${apk}:"
-    [ -d "${basename}-apktool" ] && echo "    - ${basename}-apktool/ (resources, smali, AndroidManifest.xml)"
-    [ -d "${basename}-jadx" ] && echo "    - ${basename}-jadx/ (Java source code)"
-    [ -d "${basename}-dex" ] && echo "    - ${basename}-dex/ (raw DEX files)"
-done
+  fi
+  rm -f -- "$log_file"
+  return "$rc"
+}
+
+check_tools() {
+  local any_enabled=false
+  local missing_any=false
+
+  if [[ "$RUN_APKTOOL" == true ]]; then
+    if ! has apktool; then
+      warn "apktool not found in PATH — skipping apktool step."
+      RUN_APKTOOL=false
+      missing_any=true
+    else
+      any_enabled=true
+    fi
+  fi
+
+  if [[ "$RUN_JADX" == true ]]; then
+    if ! has jadx; then
+      warn "jadx not found in PATH — skipping jadx step."
+      RUN_JADX=false
+      missing_any=true
+    else
+      any_enabled=true
+    fi
+  fi
+
+  if [[ "$RUN_DEX" == true ]]; then
+    if ! has unzip; then
+      warn "unzip not found in PATH — skipping DEX extraction step."
+      RUN_DEX=false
+      missing_any=true
+    else
+      any_enabled=true
+    fi
+  fi
+
+  if [[ "$missing_any" == true ]]; then
+    info "Tip: install missing Android decompilers with install-decompilers.sh"
+  fi
+
+  if [[ "$any_enabled" == false ]]; then
+    err "No usable decompilation tools available for the selected steps."
+    exit 1
+  fi
+}
+
+# Resolve target output path for a step
+step_dir_for() {
+  local parent="$1" base="$2" step="$3"
+  if [[ "$GROUPED" == true ]]; then
+    printf '%s/%s/%s' "$parent" "$base" "$step"
+  else
+    printf '%s/%s-%s' "$parent" "$base" "$step"
+  fi
+}
+
+process_apk() {
+  local apk="$1"
+  local apk_dir apk_file base parent_dir size_str
+  apk_dir="$(dirname -- "$apk")"
+  apk_file="${apk##*/}"
+  # Strip .apk case-insensitively
+  base="${apk_file%.[aA][pP][kK]}"
+  parent_dir="${OUTPUT_DIR:-$apk_dir}"
+  size_str="$(human_size "$apk")"
+
+  if [[ "$QUIET" == false ]]; then
+    printf '\n%b==> %s%b %b(%s)%b\n' "$C_BOLD$C_YELLOW" "$apk" "$C_RESET" "$C_DIM" "$size_str" "$C_RESET"
+  fi
+
+  if [[ "$DRY_RUN" == false ]]; then
+    mkdir -p -- "$parent_dir"
+  fi
+
+  # Count active steps for clean [i/N] progress labels
+  local total_steps=0 cur_step=0 step_failures=0
+  [[ "$RUN_APKTOOL" == true ]] && total_steps=$(( total_steps + 1 ))
+  [[ "$RUN_JADX" == true ]]    && total_steps=$(( total_steps + 1 ))
+  [[ "$RUN_DEX" == true ]]     && total_steps=$(( total_steps + 1 ))
+
+  local apktool_dir jadx_dir dex_dir
+  apktool_dir="$(step_dir_for "$parent_dir" "$base" "apktool")"
+  jadx_dir="$(step_dir_for "$parent_dir" "$base" "jadx")"
+  dex_dir="$(step_dir_for "$parent_dir" "$base" "dex")"
+
+  # --- Step: apktool ---
+  if [[ "$RUN_APKTOOL" == true ]]; then
+    cur_step=$(( cur_step + 1 ))
+    info "[${cur_step}/${total_steps}] Running apktool -> ${apktool_dir}"
+    if [[ -d "$apktool_dir" && "$FORCE" == false ]]; then
+      warn "${apktool_dir} already exists (use -f/--force to overwrite), skipping"
+    else
+      local t0=$SECONDS
+      local -a cmd=(apktool d)
+      [[ "$FORCE" == true ]] && cmd+=(-f)
+      cmd+=("$apk" -o "$apktool_dir")
+      if run_logged "apktool" "${cmd[@]}"; then
+        ok "apktool completed in $(( SECONDS - t0 ))s: ${apktool_dir}"
+      else
+        err "apktool failed for ${apk}"
+        step_failures=$(( step_failures + 1 ))
+      fi
+    fi
+  fi
+
+  # --- Step: jadx ---
+  if [[ "$RUN_JADX" == true ]]; then
+    cur_step=$(( cur_step + 1 ))
+    info "[${cur_step}/${total_steps}] Running jadx (jobs=${JADX_JOBS}, timeout=${JADX_TIMEOUT}s) -> ${jadx_dir}"
+    if [[ -d "$jadx_dir" && "$FORCE" == false ]]; then
+      warn "${jadx_dir} already exists (use -f/--force to overwrite), skipping"
+    else
+      if [[ "$DRY_RUN" == false && "$FORCE" == true && -d "$jadx_dir" ]]; then
+        rm -rf -- "$jadx_dir"
+      fi
+      local t0=$SECONDS
+      local -a jadx_full=(jadx "$apk" -d "$jadx_dir" --show-bad-code -j "$JADX_JOBS")
+      [[ "$JADX_DEOBF" == true ]] && jadx_full+=(--deobf)
+
+      local -a full_cmd=("${jadx_full[@]}")
+      has timeout && full_cmd=(timeout "$JADX_TIMEOUT" "${jadx_full[@]}")
+
+      if run_logged "jadx" "${full_cmd[@]}"; then
+        ok "jadx completed in $(( SECONDS - t0 ))s: ${jadx_dir}"
+      else
+        warn "Full jadx pass failed or timed out — retrying with minimal options..."
+        if [[ "$DRY_RUN" == false ]]; then
+          rm -rf -- "$jadx_dir"
+        fi
+        local -a jadx_min=(jadx "$apk" -d "$jadx_dir" --no-res --no-debug-info --no-imports --no-inline-anonymous -j "$JADX_JOBS")
+        local -a min_cmd=("${jadx_min[@]}")
+        has timeout && min_cmd=(timeout "$JADX_TIMEOUT" "${jadx_min[@]}")
+
+        if run_logged "jadx (minimal)" "${min_cmd[@]}"; then
+          ok "jadx (minimal) completed in $(( SECONDS - t0 ))s: ${jadx_dir}"
+        else
+          if [[ -d "$jadx_dir" ]] && [[ -n "$(find "$jadx_dir" -mindepth 1 -maxdepth 1 2>/dev/null | head -n 1)" ]]; then
+            warn "jadx exited with errors, but partial output exists in ${jadx_dir}"
+          else
+            err "jadx failed with no output for ${apk}"
+            [[ "$DRY_RUN" == false ]] && rm -rf -- "$jadx_dir" 2>/dev/null || true
+          fi
+          step_failures=$(( step_failures + 1 ))
+        fi
+      fi
+    fi
+  fi
+
+  # --- Step: raw DEX extraction ---
+  if [[ "$RUN_DEX" == true ]]; then
+    cur_step=$(( cur_step + 1 ))
+    info "[${cur_step}/${total_steps}] Extracting DEX files -> ${dex_dir}"
+    if [[ -d "$dex_dir" && "$FORCE" == false ]]; then
+      warn "${dex_dir} already exists (use -f/--force to overwrite), skipping"
+    else
+      if [[ "$DRY_RUN" == true ]]; then
+        run_logged "unzip" unzip -q -o "$apk" '*.dex' -d "$dex_dir"
+      else
+        [[ "$FORCE" == true ]] && rm -rf -- "$dex_dir"
+        mkdir -p -- "$dex_dir"
+        if run_logged "unzip" unzip -q -o "$apk" '*.dex' -d "$dex_dir"; then
+          local dex_count
+          dex_count="$(find "$dex_dir" -type f -name '*.dex' | wc -l)"
+          ok "Extracted ${dex_count} DEX file(s): ${dex_dir}"
+        else
+          rm -rf -- "$dex_dir" 2>/dev/null || true
+          warn "No DEX files found in ${apk}"
+        fi
+      fi
+    fi
+  fi
+
+  (( step_failures == 0 ))
+}
+
+collect_apks() {
+  local -a inputs=("$@")
+  APK_FILES=()
+
+  if (( ${#inputs[@]} == 0 )); then
+    inputs=(".")
+  fi
+
+  local item found
+  for item in "${inputs[@]}"; do
+    if [[ -d "$item" ]]; then
+      while IFS= read -r -d '' found; do
+        APK_FILES+=("$found")
+      done < <(find "$item" -maxdepth 1 -type f -iname '*.apk' -print0 | sort -z)
+    elif [[ -f "$item" ]]; then
+      APK_FILES+=("$item")
+    else
+      err "Path not found: ${item}"
+      exit 1
+    fi
+  done
+}
+
+parse_args() {
+  INPUT_PATHS=()
+  while (( $# > 0 )); do
+    case "$1" in
+      -o|--output)
+        [[ $# -ge 2 ]] || { err "Option '$1' requires a directory."; exit 2; }
+        OUTPUT_DIR="$2"
+        shift 2
+        ;;
+      -g|--grouped)      GROUPED=true; shift ;;
+      -f|--force)        FORCE=true; shift ;;
+      --skip-apktool)    RUN_APKTOOL=false; shift ;;
+      --skip-jadx)       RUN_JADX=false; shift ;;
+      --skip-dex)        RUN_DEX=false; shift ;;
+      --only)
+        [[ $# -ge 2 ]] || { err "Option '--only' requires one of: apktool, jadx, dex."; exit 2; }
+        RUN_APKTOOL=false; RUN_JADX=false; RUN_DEX=false
+        case "$2" in
+          apktool) RUN_APKTOOL=true ;;
+          jadx)    RUN_JADX=true ;;
+          dex)     RUN_DEX=true ;;
+          *)       err "Invalid --only step '$2' (expected: apktool, jadx, or dex)."; exit 2 ;;
+        esac
+        shift 2
+        ;;
+      --no-deobf)        JADX_DEOBF=false; shift ;;
+      -t|--timeout)
+        [[ $# -ge 2 && "$2" =~ ^[1-9][0-9]*$ ]] || { err "Option '$1' requires a positive integer (seconds)."; exit 2; }
+        JADX_TIMEOUT="$2"
+        shift 2
+        ;;
+      -j|--jobs)
+        [[ $# -ge 2 && "$2" =~ ^[1-9][0-9]*$ ]] || { err "Option '$1' requires a positive integer."; exit 2; }
+        JADX_JOBS="$2"
+        shift 2
+        ;;
+      -n|--dry-run)      DRY_RUN=true; shift ;;
+      -v|--verbose)      VERBOSE=true; shift ;;
+      -q|--quiet)        QUIET=true; shift ;;
+      -h|--help)         usage; exit 0 ;;
+      --)                shift; INPUT_PATHS+=("$@"); break ;;
+      -*)
+        err "Unknown option: $1 (try '${PROG_NAME} --help')"
+        exit 2
+        ;;
+      *)
+        INPUT_PATHS+=("$1")
+        shift
+        ;;
+    esac
+  done
+}
+
+main() {
+  parse_args "$@"
+
+  if [[ "$QUIET" == false ]]; then
+    printf '%b=== APK Decompiler ===%b\n' "$C_BOLD$C_GREEN" "$C_RESET"
+  fi
+
+  collect_apks "${INPUT_PATHS[@]}"
+
+  if (( ${#APK_FILES[@]} == 0 )); then
+    err "No APK files found."
+    exit 1
+  fi
+
+  if [[ "$DRY_RUN" == false ]]; then
+    check_tools
+  fi
+
+  info "Found ${#APK_FILES[@]} APK file(s)"
+
+  local ok_apks=0 failed_apks=0 apk
+  for apk in "${APK_FILES[@]}"; do
+    if process_apk "$apk"; then
+      ok_apks=$(( ok_apks + 1 ))
+    else
+      failed_apks=$(( failed_apks + 1 ))
+    fi
+  done
+
+  if [[ "$QUIET" == false ]]; then
+    printf '\n%b=== Complete: %d/%d APK(s) succeeded ===%b\n' \
+      "$C_BOLD$C_GREEN" "$ok_apks" "${#APK_FILES[@]}" "$C_RESET"
+  fi
+
+  (( failed_apks == 0 ))
+}
+
+main "$@"
