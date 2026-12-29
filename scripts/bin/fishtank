@@ -1,0 +1,2598 @@
+#!/usr/bin/env python3
+"""
+fishtank — Terminal Aquarium Simulator
+--------------------------------------
+A real-time, 24-bit true-color terminal aquarium featuring:
+  • Sunlit water gradient, swaying god-rays, surface meniscus & dancing sand caustics
+  • Adjustable underwater filter current (←/→) bending kelp, bubbles & food
+  • Sculpted sandy seabed, boulders, corals, kelp forest, starfish, pearl clams,
+    air-stone bubbler & bubbling sunken treasure chest
+  • Rich marine ecosystem:
+      - Cohesive schooling neon tetras (parting dynamically around predators!)
+      - Colorful tropical reef fish (clownfish, tangs, angelfish, butterfly/koi)
+      - Prowling reef shark (toggle with 'r') & gliding manta ray kicking up sand puffs
+      - Pulsing jellyfish, cruising sea turtle, bobbing kelp seahorses & seabed crabs
+      - Shy octopus that jets away in a swirling ink cloud when you tap the glass!
+      - Optional mini-submarine ('u') with a volumetric spotlight beam (amazing in abyss!)
+  • Interactive feeding (Space/f), tap-the-glass startle (k), bubble bursts (b),
+    live fish stocking (a/x), 4 moods (reef, twilight, abyss, koi) & underwater audio
+
+Zero external dependencies (Python 3 standard library only).
+"""
+
+from __future__ import annotations
+
+import argparse
+import math
+import os
+import random
+import select
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import termios
+import threading
+import time
+import tty
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Tuple
+
+RGB = Tuple[int, int, int]
+
+BLOCKS = (" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█")
+
+THEMES: Dict[str, Dict[str, RGB]] = {
+    "reef": {
+        "water_top": (18, 96, 138),
+        "water_mid": (10, 54, 96),
+        "water_bot": (6, 26, 58),
+        "surface": (138, 228, 250),
+        "ray": (76, 184, 214),
+        "sand_hi": (198, 172, 122),
+        "sand_lo": (112, 92, 62),
+        "rock": (68, 78, 92),
+        "kelp_hi": (56, 182, 100),
+        "kelp_lo": (22, 96, 62),
+        "bubble": (192, 242, 255),
+        "hud_bg": (10, 24, 42),
+        "hud_fg": (178, 224, 242),
+    },
+    "twilight": {
+        "water_top": (20, 42, 86),
+        "water_mid": (12, 24, 58),
+        "water_bot": (6, 12, 32),
+        "surface": (118, 168, 232),
+        "ray": (68, 108, 182),
+        "sand_hi": (110, 106, 122),
+        "sand_lo": (52, 50, 68),
+        "rock": (46, 52, 74),
+        "kelp_hi": (42, 134, 112),
+        "kelp_lo": (16, 62, 64),
+        "bubble": (165, 210, 248),
+        "hud_bg": (10, 16, 36),
+        "hud_fg": (168, 198, 238),
+    },
+    "abyss": {
+        "water_top": (6, 12, 28),
+        "water_mid": (4, 8, 18),
+        "water_bot": (2, 4, 10),
+        "surface": (56, 118, 168),
+        "ray": (22, 48, 86),
+        "sand_hi": (44, 48, 62),
+        "sand_lo": (18, 20, 30),
+        "rock": (30, 34, 48),
+        "kelp_hi": (32, 176, 168),
+        "kelp_lo": (12, 64, 78),
+        "bubble": (112, 235, 255),
+        "hud_bg": (6, 10, 22),
+        "hud_fg": (120, 232, 246),
+    },
+    "koi": {
+        "water_top": (24, 84, 78),
+        "water_mid": (14, 54, 54),
+        "water_bot": (8, 30, 34),
+        "surface": (162, 224, 196),
+        "ray": (128, 186, 134),
+        "sand_hi": (152, 138, 102),
+        "sand_lo": (84, 74, 54),
+        "rock": (74, 82, 76),
+        "kelp_hi": (78, 172, 86),
+        "kelp_lo": (30, 92, 48),
+        "bubble": (200, 242, 228),
+        "hud_bg": (12, 30, 28),
+        "hud_fg": (192, 232, 212),
+    },
+}
+THEME_ORDER = ("reef", "twilight", "abyss", "koi")
+PREDATOR_MODES = ("normal", "apex", "peaceful")
+
+# Tropical fish palettes: (body_rgb, accent_rgb, biolum_rgb)
+FISH_PALETTES: List[Tuple[RGB, RGB, RGB]] = [
+    ((255, 128, 42), (255, 248, 240), (255, 165, 62)),   # Clownfish orange/white
+    ((52, 152, 255), (255, 224, 66), (72, 220, 255)),    # Royal Blue Tang
+    ((255, 212, 62), (242, 122, 46), (255, 236, 98)),    # Yellow Tang / Butterfly
+    ((248, 92, 146), (255, 206, 112), (255, 104, 214)),  # Anthias coral pink
+    ((82, 232, 198), (186, 255, 242), (72, 255, 218)),   # Seafoam Chromis
+    ((188, 118, 255), (255, 212, 104), (208, 130, 255)), # Royal Gramma violet/gold
+    ((242, 86, 62), (255, 242, 232), (255, 118, 92)),    # Koi vermilion/white
+]
+
+
+def clamp(v: float, lo: float, hi: float) -> float:
+    return lo if v < lo else (hi if v > hi else v)
+
+
+def lerp(a: float, b: float, t: float) -> float:
+    return a + (b - a) * t
+
+
+def lerp_rgb(c1: RGB, c2: RGB, t: float) -> RGB:
+    t = clamp(t, 0.0, 1.0)
+    return (
+        int(c1[0] + (c2[0] - c1[0]) * t),
+        int(c1[1] + (c2[1] - c1[1]) * t),
+        int(c1[2] + (c2[2] - c1[2]) * t),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Optional Procedural Underwater Audio (Gentle Water Hum + Rising Bubbles)
+# ---------------------------------------------------------------------------
+
+class AquariumAudio:
+    """Zero-dependency procedural underwater current & bubbling air-stone synth."""
+
+    def __init__(self, enabled: bool = False) -> None:
+        self._enabled = False
+        self.player: Optional[List[str]] = self._detect_player()
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._proc: Optional[subprocess.Popen[bytes]] = None
+        self._thread: Optional[threading.Thread] = None
+        self.bubble_boost = 0.0
+        self.current_mag = 0.2
+        if enabled:
+            self.set_enabled(True)
+
+    @staticmethod
+    def _detect_player() -> Optional[List[str]]:
+        if shutil.which("pw-play"):
+            return ["pw-play", "--raw", "--rate=22050", "--channels=1", "--format=s16", "-"]
+        if shutil.which("paplay"):
+            return ["paplay", "--raw", "--rate=22050", "--channels=1", "--format=s16le"]
+        if shutil.which("aplay"):
+            return ["aplay", "-q", "-t", "raw", "-r", "22050", "-c", "1", "-f", "S16_LE"]
+        return None
+
+    @property
+    def available(self) -> bool:
+        return self.player is not None
+
+    @property
+    def enabled(self) -> bool:
+        return self._enabled and self.available
+
+    def set_enabled(self, state: bool) -> None:
+        if not self.available:
+            self._enabled = False
+            return
+        if state == self._enabled:
+            return
+        self._enabled = state
+        if state:
+            self._start()
+        else:
+            self._stop()
+
+    def close(self) -> None:
+        self._enabled = False
+        self._stop()
+
+    def _start(self) -> None:
+        self._stop()
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def _stop(self) -> None:
+        self._stop_event.set()
+        with self._lock:
+            proc = self._proc
+            self._proc = None
+        if proc is not None:
+            try:
+                if proc.stdin:
+                    proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                proc.terminate()
+                proc.wait(timeout=0.5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    def _loop(self) -> None:
+        if not self.player:
+            return
+        try:
+            proc = subprocess.Popen(
+                self.player,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            with self._lock:
+                self._proc = proc
+
+            rate = 22050
+            chunk_n = 2205
+            buf = bytearray(chunk_n * 2)
+            pack_into = struct.pack_into
+            rand = random.random
+
+            lp1 = 0.0
+            lp2 = 0.0
+            blips: List[List[float]] = []
+
+            while not self._stop_event.is_set() and proc.poll() is None:
+                boost = clamp(self.bubble_boost, 0.0, 1.0)
+                self.bubble_boost = max(0.0, self.bubble_boost - 0.15)
+                cmag = clamp(self.current_mag, 0.0, 1.5)
+                flow_gain = lerp(2200.0, 4200.0, cmag / 1.5)
+
+                if rand() < (0.35 + boost * 0.55) and len(blips) < 5:
+                    f0 = random.uniform(260.0, 620.0)
+                    blips.append([0.0, f0, random.uniform(2200.0, 4200.0), random.uniform(700.0, 1800.0), random.uniform(750, 1400)])
+
+                for i in range(chunk_n):
+                    n = rand() * 2.0 - 1.0
+                    lp1 += 0.025 * (n - lp1)
+                    lp2 += 0.018 * (lp1 - lp2)
+                    sig = lp2 * flow_gain
+
+                    next_blips: List[List[float]] = []
+                    for b in blips:
+                        b[0] += math.tau * b[1] / rate
+                        b[1] += b[2] / rate
+                        b[4] -= 1.0
+                        if b[4] > 0:
+                            env = math.sin(min(1.0, b[4] / 900.0) * math.pi)
+                            sig += math.sin(b[0]) * b[3] * env
+                            next_blips.append(b)
+                    blips = next_blips
+
+                    s = int(sig)
+                    if s > 32767:
+                        s = 32767
+                    elif s < -32768:
+                        s = -32768
+                    pack_into("<h", buf, i * 2, s)
+
+                if proc.stdin:
+                    proc.stdin.write(buf)
+                    proc.stdin.flush()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Aquarium Entities
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Kelp:
+    x: int
+    height: int
+    phase: float
+    shade: float
+
+
+@dataclass
+class Coral:
+    x: int
+    height: int
+    width: int
+    color: RGB
+    style: int  # 0=fan, 1=brain, 2=staghorn
+
+
+@dataclass
+class Rock:
+    x: int
+    rx: float
+    ry: float
+
+
+@dataclass
+class Starfish:
+    x: int
+    color: RGB
+
+
+@dataclass
+class PearlClam:
+    x: int
+    open_timer: float
+    is_open: bool = False
+
+
+@dataclass
+class Fish:
+    x: float
+    y: float
+    vx: float
+    vy: float
+    facing: int  # 1 right, -1 left
+    species: int  # 0=clown, 1=angel, 2=tang, 3=butterfly, 4=puffer, 5=lionfish, 6=moorish idol, 7=lanternfish
+    color: RGB
+    accent: RGB
+    biolum: RGB
+    phase: float
+    panic: float = 0.0
+    happy_glow: float = 0.0
+    puffed: float = 0.0  # pufferfish defensive inflation 0..1
+
+
+@dataclass
+class SchoolFish:
+    x: float
+    y: float
+    vx: float
+    vy: float
+    facing: int
+    color: RGB
+    tail_color: RGB
+    phase: float
+
+
+@dataclass
+class Jellyfish:
+    x: float
+    y: float
+    vx: float
+    vy: float
+    color: RGB
+    phase: float
+
+
+@dataclass
+class SeaTurtle:
+    x: float
+    y: float
+    vx: float
+    facing: int
+    phase: float
+
+
+@dataclass
+class ReefShark:
+    x: float
+    y: float
+    vx: float
+    facing: int
+    phase: float
+    lunge_timer: float = 0.0
+    eat_cooldown: float = 1.5
+    chomp_timer: float = 0.0
+
+
+@dataclass
+class Barracuda:
+    """Ambush predator: hovers motionless stalking, then rockets across in a high-speed lunge."""
+    x: float
+    y: float
+    vx: float
+    facing: int
+    phase: float
+    state: str = "stalk"  # "stalk" or "lunge"
+    state_timer: float = 2.0
+    eat_cooldown: float = 1.2
+    chomp_timer: float = 0.0
+
+
+@dataclass
+class Swordfish:
+    """Fast iridescent pelagic predator with sweeping sail fin & long sword bill."""
+    x: float
+    y: float
+    vx: float
+    facing: int
+    phase: float
+    eat_cooldown: float = 1.5
+    chomp_timer: float = 0.0
+
+
+@dataclass
+class MorayEel:
+    """Reef-cave ambush predator that slithers out of a boulder to snap at passersby."""
+    den_x: int
+    facing: int
+    extension: float = 0.0  # 0 (hidden) .. 1 (fully emerged)
+    target_ext: float = 0.0
+    timer: float = 2.0
+    snap_timer: float = 0.0
+    eat_cooldown: float = 1.5
+    phase: float = 0.0
+
+
+@dataclass
+class Anglerfish:
+    """Deep-sea toothy predator with a glowing bobbing bioluminescent lure."""
+    x: float
+    y: float
+    vx: float
+    vy: float
+    facing: int
+    phase: float
+    snap_timer: float = 0.0
+    eat_cooldown: float = 1.2
+
+
+@dataclass
+class MantaRay:
+    x: float
+    y: float
+    vx: float
+    facing: int
+    phase: float
+
+
+@dataclass
+class Octopus:
+    x: float
+    y: float
+    vx: float
+    vy: float
+    color: RGB
+    phase: float
+    jet_timer: float = 0.0
+
+
+@dataclass
+class Seahorse:
+    home_x: int
+    x: float
+    y: float
+    color: RGB
+    phase: float
+
+
+@dataclass
+class MiniSub:
+    x: float
+    y: float
+    vx: float
+    facing: int
+    phase: float
+
+
+@dataclass
+class Crab:
+    x: float
+    vx: float
+    facing: int
+    pause_timer: float
+    phase: float
+
+
+@dataclass
+class Bubble:
+    x: float
+    y: float
+    vy: float
+    size: int  # 0=·, 1=∘, 2=○
+    phase: float
+
+
+@dataclass
+class InkCloud:
+    x: float
+    y: float
+    vx: float
+    vy: float
+    age: float
+    max_age: float
+
+
+@dataclass
+class SandPuff:
+    x: float
+    y: float
+    vx: float
+    vy: float
+    age: float
+    max_age: float
+
+
+@dataclass
+class ChompParticle:
+    """Scales, bubbles & crimson flash puff burst when a predator catches prey."""
+    x: float
+    y: float
+    vx: float
+    vy: float
+    color: RGB
+    glyph: str
+    age: float
+    max_age: float
+
+
+@dataclass
+class FoodFlake:
+    x: float
+    y: float
+    vx: float
+    vy: float
+    age: float
+    phase: float
+
+
+@dataclass
+class Plankton:
+    x: float
+    y: float
+    vx: float
+    vy: float
+    phase: float
+
+
+# ---------------------------------------------------------------------------
+# Aquarium Simulator Engine
+# ---------------------------------------------------------------------------
+
+class AquariumSimulator:
+    def __init__(
+        self,
+        width: int,
+        height: int,
+        fish_count: Optional[int] = None,
+        theme: str = "reef",
+        show_hud: bool = True,
+        predators: str = "normal",
+        show_sub: bool = False,
+        seed: Optional[int] = None,
+        audio: Optional[AquariumAudio] = None,
+    ) -> None:
+        self.width = max(44, width)
+        self.height = max(16, height)
+        self.theme_idx = THEME_ORDER.index(theme) if theme in THEME_ORDER else 0
+        self.show_hud = show_hud
+        self.predator_mode = predators if predators in PREDATOR_MODES else "normal"
+        self.show_sub = show_sub
+        self.audio = audio or AquariumAudio(enabled=False)
+        self.seed = seed if seed is not None else random.randint(1, 999999)
+        self.requested_fish = fish_count
+
+        self.sim_time = random.uniform(0.0, 20.0)
+        self.paused = False
+        self.show_decor = True
+        self.current = 0.25  # underwater filter current (-1.5 .. +1.5)
+        self.tap_flash = 0.0
+        self.chest_open = 0.0
+        self.chest_timer = random.uniform(5.0, 10.0)
+        self.chest_x = self.width // 2
+        self.bubbler_x = max(5, int(self.width * 0.16))
+
+        # Landscape
+        self.sand: List[float] = []
+        self.rocks: List[Rock] = []
+        self.kelp: List[Kelp] = []
+        self.corals: List[Coral] = []
+        self.starfish: List[Starfish] = []
+        self.clams: List[PearlClam] = []
+
+        # Living creatures & particles
+        self.fish: List[Fish] = []
+        self.school: List[SchoolFish] = []
+        self.jellies: List[Jellyfish] = []
+        self.turtle: Optional[SeaTurtle] = None
+        self.shark: Optional[ReefShark] = None
+        self.barracuda: Optional[Barracuda] = None
+        self.swordfish: Optional[Swordfish] = None
+        self.moray: Optional[MorayEel] = None
+        self.angler: Optional[Anglerfish] = None
+        self.manta: Optional[MantaRay] = None
+        self.octopus: Optional[Octopus] = None
+        self.seahorses: List[Seahorse] = []
+        self.sub: Optional[MiniSub] = None
+        self.crabs: List[Crab] = []
+        self.bubbles: List[Bubble] = []
+        self.ink: List[InkCloud] = []
+        self.sand_puffs: List[SandPuff] = []
+        self.chomps: List[ChompParticle] = []
+        self.food: List[FoodFlake] = []
+        self.plankton: List[Plankton] = []
+        self.eaten_count = 0
+        self.restock_timer = 4.0
+        self.base_fish_target = 10
+        self.base_school_target = 10
+
+        self._init_seabed()
+        self._init_creatures()
+
+    @property
+    def theme_name(self) -> str:
+        return THEME_ORDER[self.theme_idx]
+
+    @property
+    def palette(self) -> Dict[str, RGB]:
+        return THEMES[self.theme_name]
+
+    @property
+    def view_height(self) -> int:
+        return self.height - (1 if self.show_hud else 0)
+
+    def cycle_theme(self) -> None:
+        self.theme_idx = (self.theme_idx + 1) % len(THEME_ORDER)
+        self._sync_predators()
+
+    def seabed_y(self, x: int) -> float:
+        ix = int(clamp(x, 0, self.width - 1))
+        return self.view_height - self.sand[ix]
+
+    def regenerate_reef(self) -> None:
+        self.seed = random.randint(1, 999999)
+        self._init_seabed()
+        self._init_seahorses()
+        self._sync_predators(respawn_moray=True)
+        for f in self.fish:
+            f.y = clamp(f.y, 3.0, max(4.0, self.seabed_y(int(f.x)) - 2.0))
+
+    def _init_seabed(self) -> None:
+        w = self.width
+        vh = self.view_height
+        rng = random.Random(self.seed)
+
+        p1 = rng.uniform(0.0, math.tau)
+        p2 = rng.uniform(0.0, math.tau)
+        max_sand = max(2.8, min(5.0, vh * 0.16))
+        self.sand = []
+        for x in range(w):
+            u = x / max(1, w - 1)
+            h = (
+                1.6
+                + 0.9 * (0.5 + 0.5 * math.sin(u * math.tau * 1.4 + p1))
+                + 0.5 * (0.5 + 0.5 * math.cos(u * math.tau * 3.1 + p2))
+            )
+            self.sand.append(clamp(h, 1.3, max_sand))
+
+        self.bubbler_x = rng.randint(max(5, int(w * 0.08)), max(6, int(w * 0.24)))
+        self.chest_x = rng.randint(max(12, int(w * 0.56)), max(13, int(w * 0.84)))
+
+        self.rocks = []
+        for _ in range(max(2, w // 36)):
+            rx = rng.randint(6, max(7, w - 7))
+            if abs(rx - self.chest_x) < 7 or abs(rx - self.bubbler_x) < 5:
+                continue
+            self.rocks.append(Rock(x=rx, rx=rng.uniform(2.5, 5.0), ry=rng.uniform(1.4, 2.6)))
+
+        self.kelp = []
+        max_kelp_h = max(4, int(vh * 0.44))
+        for _ in range(max(3, w // 24)):
+            cx = rng.randint(3, max(4, w - 4))
+            if abs(cx - self.chest_x) < 5:
+                continue
+            for _ in range(rng.randint(2, 4)):
+                kx = int(clamp(cx + rng.randint(-3, 3), 2, w - 3))
+                if abs(kx - self.chest_x) < 4:
+                    continue
+                self.kelp.append(
+                    Kelp(
+                        x=kx,
+                        height=rng.randint(max(3, max_kelp_h // 3), max_kelp_h),
+                        phase=rng.uniform(0.0, math.tau),
+                        shade=rng.uniform(0.0, 1.0),
+                    )
+                )
+
+        coral_colors: List[RGB] = [
+            (244, 114, 118),
+            (248, 152, 74),
+            (192, 108, 224),
+            (236, 188, 78),
+            (218, 86, 146),
+        ]
+        self.corals = []
+        for _ in range(max(3, w // 22)):
+            cx = rng.randint(4, max(5, w - 5))
+            if abs(cx - self.chest_x) < 6 or abs(cx - self.bubbler_x) < 4:
+                continue
+            self.corals.append(
+                Coral(
+                    x=cx,
+                    height=rng.randint(2, 4),
+                    width=rng.randint(2, 4),
+                    color=rng.choice(coral_colors),
+                    style=rng.randint(0, 2),
+                )
+            )
+
+        # Starfish resting on the sandbed
+        star_colors: List[RGB] = [(255, 112, 82), (255, 186, 72), (242, 92, 162)]
+        self.starfish = [
+            Starfish(x=rng.randint(5, max(6, w - 6)), color=rng.choice(star_colors))
+            for _ in range(max(2, w // 35))
+        ]
+
+        # Pearl clams nestled on the seabed
+        self.clams = []
+        for _ in range(2 if w >= 80 else 1):
+            cx = rng.randint(8, max(9, w - 9))
+            if abs(cx - self.chest_x) >= 6:
+                self.clams.append(PearlClam(x=cx, open_timer=rng.uniform(2.0, 9.0)))
+
+    def _init_seahorses(self) -> None:
+        self.seahorses = []
+        if not self.kelp:
+            return
+        sh_cols: List[RGB] = [(255, 196, 72), (255, 138, 96), (168, 224, 112)]
+        sample_kelp = random.sample(self.kelp, min(2, len(self.kelp)))
+        for k in sample_kelp:
+            base = self.seabed_y(k.x)
+            y = clamp(base - max(2.5, k.height * 0.55), 4.0, max(5.0, base - 2.0))
+            self.seahorses.append(
+                Seahorse(
+                    home_x=k.x,
+                    x=float(k.x),
+                    y=y,
+                    color=random.choice(sh_cols),
+                    phase=random.uniform(0.0, math.tau),
+                )
+            )
+
+    def _spawn_fish(self, x: Optional[float] = None, y: Optional[float] = None, species: Optional[int] = None) -> Fish:
+        fx = x if x is not None else random.uniform(6.0, max(7.0, self.width - 7.0))
+        max_y = max(5.0, self.seabed_y(int(clamp(fx, 0, self.width - 1))) - 2.5)
+        fy = y if y is not None else random.uniform(3.5, max_y)
+        facing = random.choice((-1, 1))
+        sp = species if species is not None else random.choices(
+            [0, 1, 2, 3, 4, 5, 6, 7],
+            weights=[0.20, 0.14, 0.16, 0.11, 0.12, 0.09, 0.10, 0.08],
+        )[0]
+        if sp == 4:  # Pufferfish: warm golden-sand
+            col, acc, bio = (232, 198, 92), (255, 244, 198), (242, 232, 128)
+            speed = random.uniform(3.2, 5.2)
+        elif sp == 5:  # Lionfish: dramatic crimson/white stripes
+            col, acc, bio = (224, 68, 62), (252, 240, 236), (255, 102, 128)
+            speed = random.uniform(2.8, 4.4)
+        elif sp == 6:  # Moorish Idol: bold gold/black/white
+            col, acc, bio = (252, 214, 64), (245, 248, 255), (255, 236, 118)
+            speed = random.uniform(4.8, 7.6)
+        elif sp == 7:  # Lanternfish: deep sapphire + glowing cyan lure
+            col, acc, bio = (58, 128, 212), (120, 255, 242), (96, 248, 255)
+            speed = random.uniform(4.2, 6.8)
+        else:
+            col, acc, bio = random.choice(FISH_PALETTES)
+            speed = random.uniform(4.5, 10.5)
+        return Fish(
+            x=fx,
+            y=fy,
+            vx=facing * speed,
+            vy=random.uniform(-0.8, 0.8),
+            facing=facing,
+            species=sp,
+            color=col,
+            accent=acc,
+            biolum=bio,
+            phase=random.uniform(0.0, math.tau),
+        )
+
+    def _spawn_jelly(self) -> Jellyfish:
+        vh = self.view_height
+        j_cols: List[RGB] = [(228, 126, 255), (102, 232, 255), (255, 128, 198), (132, 255, 214)]
+        return Jellyfish(
+            x=random.uniform(8.0, max(9.0, self.width - 9.0)),
+            y=random.uniform(4.0, max(5.0, vh * 0.62)),
+            vx=random.uniform(-1.2, 1.2),
+            vy=random.uniform(-0.8, 0.6),
+            color=random.choice(j_cols),
+            phase=random.uniform(0.0, math.tau),
+        )
+
+    def _spawn_shark(self) -> ReefShark:
+        d = random.choice((-1, 1))
+        return ReefShark(
+            x=12.0 if d > 0 else float(self.width - 13),
+            y=random.uniform(4.2, max(5.2, self.view_height * 0.36)),
+            vx=d * random.uniform(8.5, 11.5),
+            facing=d,
+            phase=random.uniform(0.0, math.tau),
+        )
+
+    def _spawn_barracuda(self) -> Barracuda:
+        d = random.choice((-1, 1))
+        return Barracuda(
+            x=random.uniform(14.0, max(15.0, self.width - 15.0)),
+            y=random.uniform(5.0, max(6.0, self.view_height * 0.56)),
+            vx=d * 1.4,
+            facing=d,
+            phase=random.uniform(0.0, math.tau),
+            state="stalk",
+            state_timer=random.uniform(2.0, 4.5),
+        )
+
+    def _spawn_swordfish(self) -> Swordfish:
+        d = random.choice((-1, 1))
+        return Swordfish(
+            x=14.0 if d > 0 else float(self.width - 15),
+            y=random.uniform(3.5, max(4.5, self.view_height * 0.30)),
+            vx=d * random.uniform(14.5, 18.5),
+            facing=d,
+            phase=random.uniform(0.0, math.tau),
+        )
+
+    def _spawn_moray(self) -> MorayEel:
+        if self.rocks:
+            rk = random.choice(self.rocks)
+            dx = int(clamp(rk.x, 8, self.width - 9))
+        else:
+            dx = random.randint(10, max(11, self.width - 11))
+        return MorayEel(
+            den_x=dx,
+            facing=1 if dx < self.width // 2 else -1,
+            extension=0.25,
+            target_ext=0.85,
+            timer=random.uniform(2.5, 5.0),
+            phase=random.uniform(0.0, math.tau),
+        )
+
+    def _spawn_angler(self) -> Anglerfish:
+        d = random.choice((-1, 1))
+        return Anglerfish(
+            x=random.uniform(14.0, max(15.0, self.width - 15.0)),
+            y=random.uniform(max(5.0, self.view_height * 0.45), max(6.0, self.view_height * 0.72)),
+            vx=d * 3.4,
+            vy=0.0,
+            facing=d,
+            phase=random.uniform(0.0, math.tau),
+        )
+
+    def _sync_predators(self, respawn_moray: bool = False) -> None:
+        m = self.predator_mode
+        if m == "peaceful":
+            self.shark = None
+            self.barracuda = None
+            self.swordfish = None
+            self.moray = None
+            self.angler = None
+            return
+        if self.shark is None:
+            self.shark = self._spawn_shark()
+        if self.barracuda is None:
+            self.barracuda = self._spawn_barracuda()
+        if self.moray is None or respawn_moray:
+            self.moray = self._spawn_moray()
+        if m == "apex":
+            if self.swordfish is None:
+                self.swordfish = self._spawn_swordfish()
+            if self.angler is None:
+                self.angler = self._spawn_angler()
+        else:
+            self.swordfish = None
+            if self.theme_name == "abyss":
+                if self.angler is None:
+                    self.angler = self._spawn_angler()
+            else:
+                self.angler = None
+
+    def _spawn_sub(self) -> MiniSub:
+        d = random.choice((-1, 1))
+        return MiniSub(
+            x=14.0 if d > 0 else float(self.width - 15),
+            y=random.uniform(5.0, max(6.0, self.view_height * 0.52)),
+            vx=d * 5.2,
+            facing=d,
+            phase=random.uniform(0.0, math.tau),
+        )
+
+    def _init_creatures(self) -> None:
+        w = self.width
+        vh = self.view_height
+
+        n_fish = self.requested_fish if self.requested_fish is not None else max(8, min(20, (w * vh) // 230))
+        self.base_fish_target = n_fish
+        self.fish = []
+        guaranteed = [4, 5, 6, 7] if n_fish >= 6 else []
+        for sp in guaranteed:
+            self.fish.append(self._spawn_fish(species=sp))
+        while len(self.fish) < n_fish:
+            self.fish.append(self._spawn_fish())
+
+        n_school = max(6, min(14, w // 10))
+        self.base_school_target = n_school
+        sx0 = random.uniform(w * 0.2, w * 0.8)
+        sy0 = random.uniform(4.0, max(5.0, vh * 0.45))
+        sdir = random.choice((-1, 1))
+        self.school = [
+            SchoolFish(
+                x=clamp(sx0 + random.uniform(-8, 8), 3, w - 4),
+                y=clamp(sy0 + random.uniform(-3, 3), 3, max(4, vh - 6)),
+                vx=sdir * random.uniform(7.5, 11.5),
+                vy=random.uniform(-0.8, 0.8),
+                facing=sdir,
+                color=(64, 238, 255),
+                tail_color=(255, 76, 98),
+                phase=random.uniform(0.0, math.tau),
+            )
+            for _ in range(n_school)
+        ]
+
+        self.jellies = [self._spawn_jelly() for _ in range(2 if w >= 90 else 1)]
+
+        tdir = random.choice((-1, 1))
+        self.turtle = SeaTurtle(
+            x=random.uniform(12.0, max(13.0, w - 13.0)),
+            y=random.uniform(4.5, max(5.5, vh * 0.48)),
+            vx=tdir * random.uniform(3.2, 4.6),
+            facing=tdir,
+            phase=random.uniform(0.0, math.tau),
+        )
+
+        self._sync_predators(respawn_moray=True)
+
+        # Graceful gliding manta ray swooping above the seabed
+        mdir = random.choice((-1, 1))
+        self.manta = MantaRay(
+            x=random.uniform(12.0, max(13.0, w - 13.0)),
+            y=max(6.0, vh * 0.68),
+            vx=mdir * random.uniform(4.8, 6.6),
+            facing=mdir,
+            phase=random.uniform(0.0, math.tau),
+        )
+
+        # Shy reef octopus (releases ink cloud if startled!)
+        self.octopus = Octopus(
+            x=random.uniform(w * 0.25, w * 0.75),
+            y=max(6.0, vh * 0.64),
+            vx=random.uniform(-2.5, 2.5),
+            vy=random.uniform(-0.8, 0.8),
+            color=(226, 98, 142),
+            phase=random.uniform(0.0, math.tau),
+        )
+
+        self._init_seahorses()
+        self.sub = self._spawn_sub() if self.show_sub else None
+
+        self.crabs = [
+            Crab(
+                x=random.uniform(6.0, max(7.0, w - 7.0)),
+                vx=random.choice((-1.0, 1.0)) * random.uniform(2.0, 3.8),
+                facing=1,
+                pause_timer=random.uniform(0.0, 2.0),
+                phase=random.uniform(0.0, math.tau),
+            )
+            for _ in range(2 if w >= 85 else 1)
+        ]
+
+        self.plankton = [
+            Plankton(
+                x=random.uniform(1, w - 2),
+                y=random.uniform(2.5, max(3.5, vh - 4)),
+                vx=random.uniform(-0.8, 1.2),
+                vy=random.uniform(-0.3, 0.3),
+                phase=random.uniform(0.0, math.tau),
+            )
+            for _ in range(max(12, (w * vh) // 180))
+        ]
+
+        self.bubbles = []
+        self.burst_bubbles(self.bubbler_x, count=6)
+
+    def resize(self, new_w: int, new_h: int) -> None:
+        new_w = max(44, new_w)
+        new_h = max(16, new_h)
+        if new_w == self.width and new_h == self.height:
+            return
+        self.width = new_w
+        self.height = new_h
+        self._init_seabed()
+        self._init_seahorses()
+        for f in self.fish:
+            f.x = clamp(f.x, 3.0, new_w - 4.0)
+            f.y = clamp(f.y, 3.0, max(4.0, self.seabed_y(int(f.x)) - 2.0))
+        for sf in self.school:
+            sf.x = clamp(sf.x, 3.0, new_w - 4.0)
+            sf.y = clamp(sf.y, 3.0, max(4.0, self.seabed_y(int(sf.x)) - 2.0))
+
+    # --- Interactive Actions ---
+
+    def drop_food(self, count: int = 8) -> None:
+        center = random.uniform(self.width * 0.18, self.width * 0.82)
+        for _ in range(count):
+            fx = clamp(center + random.uniform(-10.0, 10.0), 3.0, self.width - 4.0)
+            self.food.append(
+                FoodFlake(
+                    x=fx,
+                    y=2.0 + random.uniform(0.0, 1.2),
+                    vx=random.uniform(-1.2, 1.2),
+                    vy=random.uniform(1.6, 2.8),
+                    age=0.0,
+                    phase=random.uniform(0.0, math.tau),
+                )
+            )
+
+    def tap_glass(self) -> None:
+        self.tap_flash = 0.65
+        cx = self.width * 0.5
+        for f in self.fish:
+            f.panic = random.uniform(1.0, 1.8)
+            if f.species == 4:
+                f.puffed = 1.0  # Pufferfish immediately inflates defensively!
+            away = 1.0 if f.x >= cx else -1.0
+            f.vx = away * random.uniform(18.0, 28.0)
+            f.vy += random.uniform(-4.0, 4.0)
+            f.facing = 1 if f.vx >= 0 else -1
+        if self.moray is not None:
+            self.moray.target_ext = 0.0  # Moray darts back into its cave!
+            self.moray.timer = random.uniform(3.5, 6.0)
+        for sf in self.school:
+            away = 1.0 if sf.x >= cx else -1.0
+            sf.vx = away * random.uniform(20.0, 30.0)
+            sf.vy += random.uniform(-5.0, 5.0)
+            sf.facing = 1 if sf.vx >= 0 else -1
+        # Startled octopus releases a swirling dark ink cloud and jets away!
+        if self.octopus is not None:
+            oc = self.octopus
+            for _ in range(14):
+                self.ink.append(
+                    InkCloud(
+                        x=oc.x + random.uniform(-1.5, 1.5),
+                        y=oc.y + random.uniform(-0.8, 0.8),
+                        vx=random.uniform(-2.2, 2.2) + self.current * 1.5,
+                        vy=random.uniform(-1.2, 1.2),
+                        age=0.0,
+                        max_age=random.uniform(2.4, 4.2),
+                    )
+                )
+            away = 1.0 if oc.x >= cx else -1.0
+            oc.vx = away * 17.0
+            oc.vy = -5.0
+            oc.jet_timer = 1.4
+        self.burst_bubbles(self.bubbler_x, count=10)
+
+    def burst_bubbles(self, x: Optional[int] = None, count: int = 12) -> None:
+        bx = x if x is not None else self.bubbler_x
+        base_y = self.seabed_y(bx) - 0.5
+        self.audio.bubble_boost = min(1.0, self.audio.bubble_boost + 0.65)
+        for _ in range(count):
+            self.bubbles.append(
+                Bubble(
+                    x=float(bx) + random.uniform(-1.5, 1.5),
+                    y=base_y - random.uniform(0.0, 2.0),
+                    vy=random.uniform(4.5, 8.5),
+                    size=random.choices([0, 1, 2], weights=[0.45, 0.35, 0.20])[0],
+                    phase=random.uniform(0.0, math.tau),
+                )
+            )
+
+    def add_fish(self) -> None:
+        if len(self.fish) < 40:
+            self.fish.append(self._spawn_fish())
+
+    def remove_fish(self) -> None:
+        if len(self.fish) > 1:
+            self.fish.pop()
+
+    def toggle_jelly(self) -> None:
+        if len(self.jellies) < 4:
+            self.jellies.append(self._spawn_jelly())
+        else:
+            self.jellies = self.jellies[:1]
+
+    def cycle_predators(self) -> None:
+        idx = (PREDATOR_MODES.index(self.predator_mode) + 1) % len(PREDATOR_MODES)
+        self.predator_mode = PREDATOR_MODES[idx]
+        self._sync_predators()
+
+    def toggle_sub(self) -> None:
+        self.show_sub = not self.show_sub
+        self.sub = self._spawn_sub() if self.show_sub else None
+
+    # --- Simulation Tick ---
+
+    def step(self, dt: float) -> None:
+        if self.paused:
+            return
+
+        self.sim_time += dt
+        w = self.width
+        cur = self.current
+        self.audio.current_mag = abs(cur)
+
+        if self.tap_flash > 0.0:
+            self.tap_flash = max(0.0, self.tap_flash - dt * 1.8)
+
+        # 1. Pearl clams opening/closing + air-stone & treasure chest bubbles
+        for cl in self.clams:
+            cl.open_timer -= dt
+            if cl.open_timer <= 0.0:
+                cl.is_open = not cl.is_open
+                cl.open_timer = random.uniform(3.0, 6.0) if cl.is_open else random.uniform(5.0, 11.0)
+                if cl.is_open:
+                    self.bubbles.append(
+                        Bubble(x=float(cl.x), y=self.seabed_y(cl.x) - 1.2, vy=5.5, size=1, phase=random.uniform(0, 6.28))
+                    )
+
+        if self.show_decor:
+            if random.random() < 3.4 * dt:
+                self.bubbles.append(
+                    Bubble(
+                        x=float(self.bubbler_x) + random.uniform(-0.8, 0.8),
+                        y=self.seabed_y(self.bubbler_x) - 0.5,
+                        vy=random.uniform(4.2, 7.6),
+                        size=random.choices([0, 1, 2], weights=[0.50, 0.35, 0.15])[0],
+                        phase=random.uniform(0.0, math.tau),
+                    )
+                )
+            self.chest_timer -= dt
+            if self.chest_timer <= 0.0:
+                if self.chest_open <= 0.0:
+                    self.chest_open = 2.6
+                    self.chest_timer = 2.6
+                    self.burst_bubbles(self.chest_x, count=14)
+                else:
+                    self.chest_open = 0.0
+                    self.chest_timer = random.uniform(7.0, 14.0)
+            elif self.chest_open > 0.0:
+                self.chest_open = max(0.0, self.chest_open - dt)
+                if random.random() < 5.0 * dt:
+                    self.bubbles.append(
+                        Bubble(
+                            x=float(self.chest_x) + random.uniform(-1.0, 1.0),
+                            y=self.seabed_y(self.chest_x) - 1.5,
+                            vy=random.uniform(5.0, 8.5),
+                            size=random.choice((1, 2)),
+                            phase=random.uniform(0.0, math.tau),
+                        )
+                    )
+
+        # Advance bubbles (pushed gently by underwater current!)
+        next_bubbles: List[Bubble] = []
+        for b in self.bubbles:
+            b.y -= b.vy * dt
+            b.x += (cur * 3.8 + math.sin(self.sim_time * 4.5 + b.phase) * 1.8) * dt
+            if b.y > 1.8 and 1 <= b.x < w - 1:
+                next_bubbles.append(b)
+        self.bubbles = next_bubbles
+
+        # Advance octopus ink clouds & manta sand puffs
+        next_ink: List[InkCloud] = []
+        for ik in self.ink:
+            ik.age += dt
+            if ik.age < ik.max_age:
+                ik.x += (ik.vx + cur * 1.8) * dt
+                ik.y += ik.vy * dt
+                ik.vx *= 0.96
+                ik.vy *= 0.96
+                if 1 <= ik.x < w - 1 and 2 <= ik.y < self.view_height - 1:
+                    next_ink.append(ik)
+        self.ink = next_ink
+
+        next_sp: List[SandPuff] = []
+        for sp in self.sand_puffs:
+            sp.age += dt
+            if sp.age < sp.max_age:
+                sp.x += (sp.vx + cur * 2.5) * dt
+                sp.y += sp.vy * dt
+                sp.vy += 1.6 * dt
+                if 1 <= sp.x < w - 1 and 2 <= sp.y < self.view_height:
+                    next_sp.append(sp)
+        self.sand_puffs = next_sp
+
+        next_chomps: List[ChompParticle] = []
+        for cp in self.chomps:
+            cp.age += dt
+            if cp.age < cp.max_age:
+                cp.x += (cp.vx + cur * 1.5) * dt
+                cp.y += cp.vy * dt
+                cp.vx *= 0.93
+                cp.vy *= 0.94
+                if 1 <= cp.x < w - 1 and 2 <= cp.y < self.view_height - 1:
+                    next_chomps.append(cp)
+        self.chomps = next_chomps
+
+        # 2. Advance sinking food flakes
+        next_food: List[FoodFlake] = []
+        for fl in self.food:
+            fl.age += dt
+            ix = int(clamp(fl.x, 0, w - 1))
+            floor_y = self.seabed_y(ix) - 0.4
+            if fl.y < floor_y:
+                fl.y = min(floor_y, fl.y + fl.vy * dt)
+                fl.x = clamp(fl.x + (fl.vx + cur * 3.0 + math.sin(self.sim_time * 2.5 + fl.phase) * 1.4) * dt, 2.0, w - 3.0)
+            if fl.age < 26.0:
+                next_food.append(fl)
+        self.food = next_food
+
+        # 3. Ambient drifting plankton
+        for p in self.plankton:
+            p.x += (p.vx + cur * 3.5 + math.sin(self.sim_time * 0.7 + p.phase) * 0.5) * dt
+            p.y += (p.vy + math.cos(self.sim_time * 0.9 + p.phase) * 0.35) * dt
+            if p.x < 1:
+                p.x = w - 2
+            elif p.x >= w - 1:
+                p.x = 1
+            floor = max(4.0, self.seabed_y(int(clamp(p.x, 0, w - 1))) - 1.5)
+            if p.y < 2.5:
+                p.y = 2.5
+                p.vy = abs(p.vy)
+            elif p.y > floor:
+                p.y = floor
+                p.vy = -abs(p.vy)
+
+        # 4. Apex & Reef Predators (Active Hunting, Pursuit, Catching & Eating!)
+        pred_positions: List[Tuple[float, float, float]] = []
+        caught_fish = set()
+        caught_school = set()
+
+        def is_edible_fish(idx: int) -> bool:
+            if idx in caught_fish:
+                return False
+            f = self.fish[idx]
+            # Venomous lionfish (5) and fully inflated spiky pufferfish (4) are avoided!
+            if f.species == 5:
+                return False
+            if f.species == 4 and f.puffed > 0.45:
+                return False
+            return True
+
+        def find_nearest_prey(px: float, py: float, facing: int, max_dx: float, max_dy: float, ahead_only: bool = True) -> Optional[Tuple[str, int, float, float]]:
+            best = None
+            best_d = 1e9
+            for idx, f in enumerate(self.fish):
+                if not is_edible_fish(idx):
+                    continue
+                dx = (f.x - px) * facing if ahead_only else abs(f.x - px)
+                dy = abs(f.y - py)
+                if (not ahead_only or dx > -1.0) and dx < max_dx and dy < max_dy:
+                    d = math.hypot(f.x - px, (f.y - py) * 2.0)
+                    if d < best_d:
+                        best_d = d
+                        best = ("fish", idx, f.x, f.y)
+            for idx, sf in enumerate(self.school):
+                if idx in caught_school:
+                    continue
+                dx = (sf.x - px) * facing if ahead_only else abs(sf.x - px)
+                dy = abs(sf.y - py)
+                if (not ahead_only or dx > -1.0) and dx < max_dx and dy < max_dy:
+                    d = math.hypot(sf.x - px, (sf.y - py) * 2.0)
+                    if d < best_d:
+                        best_d = d
+                        best = ("school", idx, sf.x, sf.y)
+            return best
+
+        def try_eat_near(mouth_x: float, mouth_y: float, rx: float, ry: float) -> bool:
+            for idx, f in enumerate(self.fish):
+                if not is_edible_fish(idx):
+                    continue
+                if abs(f.x - mouth_x) <= rx and abs(f.y - mouth_y) <= ry:
+                    caught_fish.add(idx)
+                    self._spawn_chomp(f.x, f.y, f.color)
+                    return True
+            for idx, sf in enumerate(self.school):
+                if idx in caught_school:
+                    continue
+                if abs(sf.x - mouth_x) <= rx and abs(sf.y - mouth_y) <= ry:
+                    caught_school.add(idx)
+                    self._spawn_chomp(sf.x, sf.y, sf.color)
+                    return True
+            return False
+
+        if self.shark is not None:
+            sh = self.shark
+            sh.eat_cooldown = max(0.0, sh.eat_cooldown - dt)
+            sh.chomp_timer = max(0.0, sh.chomp_timer - dt)
+            target = find_nearest_prey(sh.x, sh.y, sh.facing, 26.0, 6.5, ahead_only=True) if sh.eat_cooldown <= 0.0 else None
+
+            if target is not None:
+                _, _, tx, ty = target
+                sh.lunge_timer = 0.6
+                spd = 21.5
+                # Actively steer vertically into the prey!
+                dy = ty - sh.y
+                sh.y += clamp(dy * 3.8, -7.5, 7.5) * dt
+            elif sh.lunge_timer > 0.0:
+                sh.lunge_timer = max(0.0, sh.lunge_timer - dt)
+                spd = 16.0
+                sh.y += math.sin(self.sim_time * 1.3 + sh.phase) * 1.1 * dt
+            else:
+                spd = 9.5
+                sh.y += math.sin(self.sim_time * 1.3 + sh.phase) * 1.1 * dt
+
+            sh.vx = sh.facing * spd
+            sh.x += sh.vx * dt
+            if sh.x < 10:
+                sh.x = 10
+                sh.facing = 1
+                sh.vx = abs(sh.vx)
+            elif sh.x > w - 11:
+                sh.x = w - 11
+                sh.facing = -1
+                sh.vx = -abs(sh.vx)
+            sh.y = clamp(sh.y, 3.4, max(5.0, self.seabed_y(int(sh.x)) - 3.2))
+
+            if sh.eat_cooldown <= 0.0 and try_eat_near(sh.x + sh.facing * 4.0, sh.y, 4.2, 2.0):
+                sh.eat_cooldown = random.uniform(3.8, 6.0)
+                sh.chomp_timer = 0.55
+                sh.lunge_timer = 0.0
+            pred_positions.append((sh.x, sh.y, 11.5 if sh.eat_cooldown > 0.0 else 9.0))
+
+        if self.barracuda is not None:
+            bc = self.barracuda
+            bc.eat_cooldown = max(0.0, bc.eat_cooldown - dt)
+            bc.chomp_timer = max(0.0, bc.chomp_timer - dt)
+            bc.state_timer -= dt
+            if bc.state == "stalk":
+                bc.vx = bc.facing * 1.2
+                bc.x += bc.vx * dt
+                target = find_nearest_prey(bc.x, bc.y, bc.facing, 34.0, 7.0, ahead_only=True) if bc.eat_cooldown <= 0.0 else None
+                if target is not None:
+                    _, _, tx, ty = target
+                    # Line up smoothly with target depth before rocketing!
+                    bc.y += clamp((ty - bc.y) * 3.0, -4.5, 4.5) * dt
+                    if abs(ty - bc.y) < 1.6 and bc.state_timer < 2.2:
+                        bc.state = "lunge"
+                        bc.state_timer = random.uniform(0.75, 1.15)
+                        bc.vx = bc.facing * 35.0
+                else:
+                    bc.y += math.sin(self.sim_time * 1.2 + bc.phase) * 0.35 * dt
+                    if bc.state_timer <= 0.0:
+                        bc.state = "lunge"
+                        bc.state_timer = random.uniform(0.65, 1.0)
+                        bc.vx = bc.facing * 30.0
+            else:
+                bc.x += bc.vx * dt
+                if random.random() < 12.0 * dt:
+                    self.bubbles.append(Bubble(x=bc.x - bc.facing * 5.0, y=bc.y, vy=4.8, size=0, phase=random.uniform(0, 6.28)))
+                if bc.eat_cooldown <= 0.0 and try_eat_near(bc.x + bc.facing * 4.5, bc.y, 4.5, 1.8):
+                    bc.eat_cooldown = random.uniform(3.5, 5.8)
+                    bc.chomp_timer = 0.55
+                    bc.state = "stalk"
+                    bc.state_timer = random.uniform(3.0, 5.0)
+                elif bc.state_timer <= 0.0:
+                    bc.state = "stalk"
+                    bc.state_timer = random.uniform(2.4, 4.5)
+            if bc.x < 9:
+                bc.x = 9
+                bc.facing = 1
+                bc.state = "stalk"
+                bc.state_timer = random.uniform(1.8, 3.5)
+            elif bc.x > w - 10:
+                bc.x = w - 10
+                bc.facing = -1
+                bc.state = "stalk"
+                bc.state_timer = random.uniform(1.8, 3.5)
+            bc.y = clamp(bc.y, 3.8, max(5.5, self.seabed_y(int(bc.x)) - 3.2))
+            pred_positions.append((bc.x, bc.y, 13.0 if bc.state == "lunge" else 7.5))
+
+        if self.swordfish is not None:
+            sw = self.swordfish
+            sw.eat_cooldown = max(0.0, sw.eat_cooldown - dt)
+            sw.chomp_timer = max(0.0, sw.chomp_timer - dt)
+            target = find_nearest_prey(sw.x, sw.y, sw.facing, 28.0, 5.5, ahead_only=True) if sw.eat_cooldown <= 0.0 else None
+            if target is not None:
+                _, _, _, ty = target
+                sw.y += clamp((ty - sw.y) * 3.5, -6.0, 6.0) * dt
+            else:
+                sw.y += math.sin(self.sim_time * 1.9 + sw.phase) * 1.4 * dt
+            sw.x += sw.vx * dt
+            if sw.x < 12:
+                sw.x = 12
+                sw.vx = abs(sw.vx)
+                sw.facing = 1
+            elif sw.x > w - 13:
+                sw.x = w - 13
+                sw.vx = -abs(sw.vx)
+                sw.facing = -1
+            sw.y = clamp(sw.y, 3.2, max(4.5, self.view_height * 0.42))
+            if sw.eat_cooldown <= 0.0 and try_eat_near(sw.x + sw.facing * 5.0, sw.y, 4.5, 1.8):
+                sw.eat_cooldown = random.uniform(3.5, 5.5)
+                sw.chomp_timer = 0.50
+            pred_positions.append((sw.x + sw.facing * 3.0, sw.y, 11.0))
+
+        if self.moray is not None:
+            mo = self.moray
+            mo.timer -= dt
+            mo.eat_cooldown = max(0.0, mo.eat_cooldown - dt)
+            if mo.snap_timer > 0.0:
+                mo.snap_timer = max(0.0, mo.snap_timer - dt)
+            if mo.timer <= 0.0:
+                mo.target_ext = 0.0 if mo.target_ext > 0.5 else random.uniform(0.75, 1.0)
+                mo.timer = random.uniform(3.0, 6.5)
+            mo.extension += (mo.target_ext - mo.extension) * min(1.0, dt * 2.8)
+            if mo.extension > 0.40:
+                head_x = mo.den_x + mo.facing * (mo.extension * 6.5)
+                head_y = self.seabed_y(mo.den_x) - 1.5
+                pred_positions.append((head_x, head_y, 7.5))
+                if mo.eat_cooldown <= 0.0 and try_eat_near(head_x, head_y, 4.0, 2.2):
+                    mo.snap_timer = 0.65
+                    mo.eat_cooldown = random.uniform(4.5, 7.5)
+                    mo.target_ext = 0.0  # Pulls back into cave after eating!
+                    mo.timer = random.uniform(4.0, 6.5)
+                elif find_nearest_prey(head_x, head_y, mo.facing, 7.0, 2.5, ahead_only=False) is not None:
+                    mo.snap_timer = 0.40
+
+        if self.angler is not None:
+            ag = self.angler
+            ag.eat_cooldown = max(0.0, ag.eat_cooldown - dt)
+            if ag.snap_timer > 0.0:
+                ag.snap_timer = max(0.0, ag.snap_timer - dt)
+            target = find_nearest_prey(ag.x, ag.y, ag.facing, 18.0, 5.0, ahead_only=True) if ag.eat_cooldown <= 0.0 else None
+            if target is not None:
+                _, _, _, ty = target
+                ag.y += clamp((ty - ag.y) * 2.2, -3.5, 3.5) * dt
+            else:
+                ag.y += math.sin(self.sim_time * 0.9 + ag.phase) * 0.7 * dt
+            ag.x += ag.vx * dt
+            if ag.x < 10:
+                ag.x = 10
+                ag.vx = abs(ag.vx)
+                ag.facing = 1
+            elif ag.x > w - 11:
+                ag.x = w - 11
+                ag.vx = -abs(ag.vx)
+                ag.facing = -1
+            floor = max(6.0, self.seabed_y(int(clamp(ag.x, 0, w - 1))) - 3.2)
+            ag.y = clamp(ag.y, 4.5, floor)
+            lure_x = ag.x + ag.facing * 4.0
+            lure_y = ag.y - 0.5
+            # Hypnotic bioluminescent lure draws curious nearby fish right toward its jaws!
+            if ag.eat_cooldown <= 0.0:
+                for idx, f in enumerate(self.fish):
+                    if not is_edible_fish(idx):
+                        continue
+                    d = math.hypot(lure_x - f.x, (lure_y - f.y) * 2.0)
+                    if 2.0 < d < 14.0:
+                        f.vx += ((lure_x - f.x) / d) * 14.0 * dt
+                        f.vy += ((lure_y - f.y) / d) * 8.0 * dt
+                for idx, sf in enumerate(self.school):
+                    if idx in caught_school:
+                        continue
+                    d = math.hypot(lure_x - sf.x, (lure_y - sf.y) * 2.0)
+                    if 2.0 < d < 14.0:
+                        sf.vx += ((lure_x - sf.x) / d) * 16.0 * dt
+                        sf.vy += ((lure_y - sf.y) / d) * 9.0 * dt
+                if try_eat_near(ag.x + ag.facing * 3.0, ag.y, 3.8, 2.0):
+                    ag.snap_timer = 0.65
+                    ag.eat_cooldown = random.uniform(4.0, 6.5)
+            else:
+                pred_positions.append((ag.x, ag.y, 9.0))
+
+        # Remove caught prey immediately and slowly replenish the reef from the tank edges!
+        if caught_fish:
+            self.fish = [f for i, f in enumerate(self.fish) if i not in caught_fish]
+        if caught_school:
+            self.school = [sf for i, sf in enumerate(self.school) if i not in caught_school]
+
+        self.restock_timer -= dt
+        if self.restock_timer <= 0.0:
+            self.restock_timer = random.uniform(3.2, 5.5)
+            if len(self.fish) < self.base_fish_target:
+                from_left = random.choice((True, False))
+                nf = self._spawn_fish(x=5.0 if from_left else float(w - 6))
+                nf.facing = 1 if from_left else -1
+                nf.vx = abs(nf.vx) * nf.facing
+                self.fish.append(nf)
+            if len(self.school) < self.base_school_target:
+                from_left = random.choice((True, False))
+                sx = 4.0 if from_left else float(w - 5)
+                sy = random.uniform(4.0, max(5.0, self.view_height * 0.55))
+                sd = 1 if from_left else -1
+                self.school.append(
+                    SchoolFish(
+                        x=sx, y=sy, vx=sd * 9.0, vy=0.0, facing=sd,
+                        color=(64, 238, 255), tail_color=(255, 76, 98), phase=random.uniform(0, math.tau),
+                    )
+                )
+
+        # 5. Gliding Manta Ray (swoops low & kicks up golden sand dust puffs!)
+        if self.manta is not None:
+            m = self.manta
+            m.x += (m.vx + cur * 0.8) * dt
+            floor = max(6.0, self.seabed_y(int(clamp(m.x, 0, w - 1))) - 2.2)
+            target_y = floor - 1.5 - 2.2 * (0.5 + 0.5 * math.sin(self.sim_time * 0.6 + m.phase))
+            m.y += (target_y - m.y) * min(1.0, dt * 1.6)
+            if m.x < 9:
+                m.x = 9
+                m.vx = abs(m.vx)
+                m.facing = 1
+            elif m.x > w - 10:
+                m.x = w - 10
+                m.vx = -abs(m.vx)
+                m.facing = -1
+            if floor - m.y < 1.8 and random.random() < 4.5 * dt and len(self.sand_puffs) < 18:
+                self.sand_puffs.append(
+                    SandPuff(
+                        x=m.x - m.facing * 2.0 + random.uniform(-1.5, 1.5),
+                        y=floor + 0.8,
+                        vx=-m.facing * random.uniform(1.5, 3.5),
+                        vy=random.uniform(-2.0, -0.8),
+                        age=0.0,
+                        max_age=random.uniform(1.0, 1.8),
+                    )
+                )
+
+        # 6. Shy Octopus
+        if self.octopus is not None:
+            oc = self.octopus
+            if oc.jet_timer > 0.0:
+                oc.jet_timer = max(0.0, oc.jet_timer - dt)
+                oc.vx *= 1.0 - min(0.5, dt * 1.4)
+                oc.vy *= 1.0 - min(0.5, dt * 1.4)
+            else:
+                oc.vx += (math.sin(self.sim_time * 0.7 + oc.phase) * 3.0 - oc.vx) * min(1.0, dt * 1.2)
+                oc.vy += (math.cos(self.sim_time * 1.1 + oc.phase) * 1.4 - oc.vy) * min(1.0, dt * 1.4)
+            oc.x += oc.vx * dt
+            oc.y += oc.vy * dt
+            if oc.x < 6:
+                oc.x = 6
+                oc.vx = abs(oc.vx) + 1.5
+            elif oc.x > w - 7:
+                oc.x = w - 7
+                oc.vx = -abs(oc.vx) - 1.5
+            floor = max(6.0, self.seabed_y(int(clamp(oc.x, 0, w - 1))) - 3.0)
+            oc.y = clamp(oc.y, 4.0, floor)
+
+        # 7. Kelp Seahorses (bob gently near their home kelp stalk)
+        for sh in self.seahorses:
+            sh.x = clamp(sh.home_x + math.sin(self.sim_time * 1.5 + sh.phase) * 1.6 + cur * 0.8, 3.0, w - 4.0)
+            base = self.seabed_y(int(sh.x))
+            sh.y = clamp(base - 3.5 + math.sin(self.sim_time * 2.1 + sh.phase) * 1.1, 4.0, max(5.0, base - 2.0))
+
+        # 8. Mini-Submarine with spotlight beam & trailing prop bubbles
+        if self.sub is not None:
+            sb = self.sub
+            sb.x += sb.vx * dt
+            sb.y += math.sin(self.sim_time * 0.9 + sb.phase) * 1.2 * dt
+            if sb.x < 10:
+                sb.x = 10
+                sb.vx = abs(sb.vx)
+                sb.facing = 1
+            elif sb.x > w - 11:
+                sb.x = w - 11
+                sb.vx = -abs(sb.vx)
+                sb.facing = -1
+            floor = max(6.0, self.seabed_y(int(clamp(sb.x, 0, w - 1))) - 4.0)
+            sb.y = clamp(sb.y, 4.2, floor)
+            if random.random() < 5.0 * dt:
+                self.bubbles.append(
+                    Bubble(x=sb.x - sb.facing * 5.0, y=sb.y, vy=random.uniform(4.0, 6.5), size=0, phase=random.uniform(0, 6.28))
+                )
+
+        # 9. Reef Fish AI (feeding + predator avoidance + pufferfish inflation + calm cruising)
+        eaten_indices = set()
+        for f in self.fish:
+            if f.happy_glow > 0.0:
+                f.happy_glow = max(0.0, f.happy_glow - dt)
+            if f.puffed > 0.0:
+                f.puffed = max(0.0, f.puffed - dt * 0.35)
+
+            if f.species != 5:  # Venomous lionfish glides fearlessly
+                for px, py, prad in pred_positions:
+                    dx = f.x - px
+                    dy = (f.y - py) * 2.2
+                    if dx * dx + dy * dy < prad * prad:
+                        if f.species == 4:
+                            f.puffed = min(1.0, f.puffed + dt * 4.5)
+                        f.panic = max(f.panic, 0.55)
+                        f.vx += math.copysign(26.0, dx if dx != 0 else 1.0) * dt
+                        f.vy += math.copysign(13.0, dy if dy != 0 else -1.0) * dt
+
+            if f.panic > 0.0:
+                f.panic = max(0.0, f.panic - dt)
+                f.vx *= 1.0 - min(0.5, dt * 1.6)
+                f.vy *= 1.0 - min(0.5, dt * 1.8)
+            else:
+                best_i = -1
+                best_d = 34.0
+                for idx, fl in enumerate(self.food):
+                    if idx in eaten_indices:
+                        continue
+                    d = math.hypot(fl.x - f.x, (fl.y - f.y) * 2.0)
+                    if d < best_d:
+                        best_d = d
+                        best_i = idx
+
+                if best_i >= 0:
+                    target = self.food[best_i]
+                    dx = target.x - f.x
+                    dy = target.y - f.y
+                    dist = max(0.1, math.hypot(dx, dy))
+                    f.vx += ((dx / dist) * 15.5 - f.vx) * min(1.0, dt * 4.5)
+                    f.vy += ((dy / dist) * 8.5 - f.vy) * min(1.0, dt * 4.5)
+                    if dist < 2.2:
+                        eaten_indices.add(best_i)
+                        f.happy_glow = 0.8
+                        self.bubbles.append(Bubble(x=f.x, y=f.y - 0.4, vy=5.5, size=1, phase=random.uniform(0, 6.28)))
+                else:
+                    cruise = 5.0 + (f.species % 3) * 1.8
+                    target_vx = f.facing * cruise + cur * 1.4
+                    f.vx += (target_vx - f.vx) * min(1.0, dt * 1.4)
+                    f.vy += (math.sin(self.sim_time * 1.6 + f.phase) * 1.1 - f.vy) * min(1.0, dt * 2.0)
+                    if random.random() < 0.08 * dt:
+                        f.facing = -f.facing
+
+            f.x += f.vx * dt
+            f.y += f.vy * dt
+
+            margin = 5.0
+            if f.x < margin:
+                f.x = margin
+                f.vx = abs(f.vx)
+                f.facing = 1
+            elif f.x > w - margin - 1:
+                f.x = w - margin - 1
+                f.vx = -abs(f.vx)
+                f.facing = -1
+
+            if abs(f.vx) > 0.8:
+                f.facing = 1 if f.vx > 0 else -1
+
+            floor = max(4.5, self.seabed_y(int(clamp(f.x, 0, w - 1))) - 2.2)
+            if f.y < 3.0:
+                f.y = 3.0
+                f.vy = abs(f.vy) * 0.6
+            elif f.y > floor:
+                f.y = floor
+                f.vy = -abs(f.vy) * 0.6
+
+        # 10. Cohesive Schooling Neon Tetras (Boids + dramatic shark parting!)
+        if self.school:
+            cx_avg = sum(s.x for s in self.school) / len(self.school)
+            cy_avg = sum(s.y for s in self.school) / len(self.school)
+            vx_avg = sum(s.vx for s in self.school) / len(self.school)
+            vy_avg = sum(s.vy for s in self.school) / len(self.school)
+
+            for sf in self.school:
+                ax = (cx_avg - sf.x) * 0.55 + (vx_avg - sf.vx) * 1.2 + cur * 1.8
+                ay = (cy_avg - sf.y) * 0.75 + (vy_avg - sf.vy) * 1.2
+
+                for other in self.school:
+                    if other is sf:
+                        continue
+                    dx = sf.x - other.x
+                    dy = (sf.y - other.y) * 2.2
+                    d2 = dx * dx + dy * dy
+                    if 0.01 < d2 < 9.0:
+                        inv = 1.0 / math.sqrt(d2)
+                        ax += dx * inv * 6.0
+                        ay += (dy / 2.2) * inv * 3.5
+
+                # Part dramatically around all active predators & the sea turtle
+                for px, py, prad in pred_positions:
+                    dx = sf.x - px
+                    dy = (sf.y - py) * 2.0
+                    if dx * dx + dy * dy < (prad + 2.5) ** 2:
+                        ax += math.copysign(36.0, dx if dx != 0 else 1.0)
+                        ay += math.copysign(18.0, dy if dy != 0 else -1.0)
+                if self.turtle is not None:
+                    dx = sf.x - self.turtle.x
+                    dy = (sf.y - self.turtle.y) * 2.0
+                    if dx * dx + dy * dy < 64.0:
+                        ax += math.copysign(14.0, dx if dx != 0 else 1.0)
+                        ay += math.copysign(6.0, dy if dy != 0 else -1.0)
+
+                for idx, fl in enumerate(self.food):
+                    if idx in eaten_indices:
+                        continue
+                    dx = fl.x - sf.x
+                    dy = fl.y - sf.y
+                    d = math.hypot(dx, dy)
+                    if d < 18.0:
+                        ax += (dx / max(0.2, d)) * 12.0
+                        ay += (dy / max(0.2, d)) * 8.0
+                        if d < 1.8:
+                            eaten_indices.add(idx)
+                        break
+
+                sf.vx += ax * dt
+                sf.vy += ay * dt
+
+                spd = math.hypot(sf.vx, sf.vy * 1.8)
+                if spd > 16.5:
+                    scale = 16.5 / spd
+                    sf.vx *= scale
+                    sf.vy *= scale
+                elif spd < 6.0:
+                    sf.vx += math.copysign(3.5 * dt, sf.vx if sf.vx != 0 else sf.facing)
+
+                sf.x += sf.vx * dt
+                sf.y += sf.vy * dt
+
+                if sf.x < 4:
+                    sf.x = 4
+                    sf.vx = abs(sf.vx) + 4.0
+                elif sf.x > w - 5:
+                    sf.x = w - 5
+                    sf.vx = -abs(sf.vx) - 4.0
+                floor = max(4.5, self.seabed_y(int(clamp(sf.x, 0, w - 1))) - 2.5)
+                if sf.y < 3.0:
+                    sf.y = 3.0
+                    sf.vy = abs(sf.vy) + 1.0
+                elif sf.y > floor:
+                    sf.y = floor
+                    sf.vy = -abs(sf.vy) - 1.0
+                if abs(sf.vx) > 0.6:
+                    sf.facing = 1 if sf.vx > 0 else -1
+
+        # 11. Pulsing Jellyfish
+        for j in self.jellies:
+            pulse = math.sin(self.sim_time * 2.4 + j.phase)
+            j.vy += ((-2.4 if pulse > 0.45 else 1.1) - j.vy) * min(1.0, dt * 2.5)
+            j.vx += (cur * 1.8 + math.sin(self.sim_time * 0.5 + j.phase) * 1.4 - j.vx) * min(1.0, dt * 1.2)
+            j.x += j.vx * dt
+            j.y += j.vy * dt
+            if j.x < 5:
+                j.x = 5
+                j.vx = abs(j.vx)
+            elif j.x > w - 6:
+                j.x = w - 6
+                j.vx = -abs(j.vx)
+            floor = max(6.0, self.seabed_y(int(clamp(j.x, 0, w - 1))) - 4.5)
+            if j.y < 3.5:
+                j.y = 3.5
+                j.vy = abs(j.vy) * 0.5
+            elif j.y > floor:
+                j.y = floor
+                j.vy = -2.2
+
+        # 12. Cruising Sea Turtle
+        if self.turtle is not None:
+            t = self.turtle
+            t.x += t.vx * dt
+            t.y += math.sin(self.sim_time * 1.1 + t.phase) * 0.85 * dt
+            if t.x < 8:
+                t.x = 8
+                t.vx = abs(t.vx)
+                t.facing = 1
+            elif t.x > w - 9:
+                t.x = w - 9
+                t.vx = -abs(t.vx)
+                t.facing = -1
+            floor = max(5.0, self.seabed_y(int(clamp(t.x, 0, w - 1))) - 3.5)
+            t.y = clamp(t.y, 3.8, floor)
+
+        # 13. Seabed Crabs
+        for cr in self.crabs:
+            target_fl = -1
+            best_dx = 22.0
+            for idx, fl in enumerate(self.food):
+                if idx in eaten_indices:
+                    continue
+                if fl.y >= self.seabed_y(int(clamp(fl.x, 0, w - 1))) - 2.0:
+                    dx = abs(fl.x - cr.x)
+                    if dx < best_dx:
+                        best_dx = dx
+                        target_fl = idx
+
+            if target_fl >= 0:
+                cr.pause_timer = 0.0
+                dx = self.food[target_fl].x - cr.x
+                if abs(dx) < 1.5:
+                    eaten_indices.add(target_fl)
+                    self.bubbles.append(Bubble(x=cr.x, y=self.seabed_y(int(cr.x)) - 1.2, vy=5.0, size=0, phase=0.0))
+                else:
+                    cr.x += math.copysign(4.5, dx) * dt
+            else:
+                if cr.pause_timer > 0.0:
+                    cr.pause_timer -= dt
+                else:
+                    cr.x += cr.vx * dt
+                    if random.random() < 0.25 * dt:
+                        cr.pause_timer = random.uniform(0.8, 2.5)
+                        if random.random() < 0.5:
+                            cr.vx = -cr.vx
+            if cr.x < 4:
+                cr.x = 4
+                cr.vx = abs(cr.vx)
+            elif cr.x > w - 5:
+                cr.x = w - 5
+                cr.vx = -abs(cr.vx)
+
+        if eaten_indices:
+            self.food = [fl for i, fl in enumerate(self.food) if i not in eaten_indices]
+
+    # --- Frame Rendering ---
+
+    def _spawn_chomp(self, x: float, y: float, prey_color: RGB) -> None:
+        self.eaten_count += 1
+        self.audio.bubble_boost = min(1.0, self.audio.bubble_boost + 0.75)
+        for _ in range(3):
+            self.bubbles.append(
+                Bubble(
+                    x=x + random.uniform(-1.2, 1.2),
+                    y=y + random.uniform(-0.5, 0.5),
+                    vy=random.uniform(5.0, 8.0),
+                    size=random.choice((0, 1)),
+                    phase=random.uniform(0.0, math.tau),
+                )
+            )
+        # Shimmering prey scales + brief crimson strike flash
+        for i in range(9):
+            ang = random.uniform(0.0, math.tau)
+            spd = random.uniform(2.5, 9.0)
+            is_flash = i < 3
+            self.chomps.append(
+                ChompParticle(
+                    x=x + random.uniform(-0.6, 0.6),
+                    y=y + random.uniform(-0.4, 0.4),
+                    vx=math.cos(ang) * spd,
+                    vy=math.sin(ang) * spd * 0.55,
+                    color=(220, 56, 68) if is_flash else lerp_rgb(prey_color, (255, 255, 255), 0.45),
+                    glyph="░" if is_flash else random.choice(("*", "·", "'")),
+                    age=0.0,
+                    max_age=random.uniform(0.65, 1.35),
+                )
+            )
+
+    def _draw_str(
+        self,
+        chars: List[List[str]],
+        fgs: List[List[RGB]],
+        x: int,
+        y: int,
+        text: str,
+        col: RGB,
+        accent_chars: str = "",
+        accent_col: Optional[RGB] = None,
+    ) -> None:
+        w = self.width
+        vh = self.view_height
+        if not (0 <= y < vh):
+            return
+        for i, ch in enumerate(text):
+            if ch == " ":
+                continue
+            px = x + i
+            if 0 <= px < w:
+                chars[y][px] = ch
+                if accent_col is not None and ch in accent_chars:
+                    fgs[y][px] = accent_col
+                else:
+                    fgs[y][px] = col
+
+    def render(self) -> str:
+        w = self.width
+        vh = self.view_height
+        pal = self.palette
+        is_abyss = self.theme_name == "abyss"
+
+        chars = [[" "] * w for _ in range(vh)]
+        fgs: List[List[RGB]] = [[(180, 220, 240)] * w for _ in range(vh)]
+        bgs: List[List[RGB]] = [[pal["water_mid"]] * w for _ in range(vh)]
+
+        # 1. Underwater depth gradient + swaying sunlit god-rays + sub spotlight cone!
+        w_top = pal["water_top"]
+        w_mid = pal["water_mid"]
+        w_bot = pal["water_bot"]
+        ray_col = pal["ray"]
+        ray_strength = 0.14 if is_abyss else 0.30
+
+        sub_x = self.sub.x if self.sub is not None else -999.0
+        sub_y = self.sub.y if self.sub is not None else -999.0
+        sub_dir = self.sub.facing if self.sub is not None else 1
+
+        for y in range(vh):
+            t = y / max(1, vh - 1)
+            base_bg = lerp_rgb(w_top, w_mid, t * 2.0) if t < 0.5 else lerp_rgb(w_mid, w_bot, (t - 0.5) * 2.0)
+            if self.tap_flash > 0.02:
+                base_bg = lerp_rgb(base_bg, (165, 225, 255), self.tap_flash * 0.22)
+            row_bg = bgs[y]
+            fade_y = (1.0 - t) ** 1.25
+            for x in range(w):
+                beam_arg = (x - y * 0.85) * 0.14 + math.sin(self.sim_time * 0.55) * 1.4
+                beam = max(0.0, math.sin(beam_arg)) ** 3
+                beam2 = max(0.0, math.sin(beam_arg * 1.7 - self.sim_time * 0.4)) ** 4
+                caustic = (beam * 0.65 + beam2 * 0.35) * fade_y * ray_strength
+                bg_c = lerp_rgb(base_bg, ray_col, caustic) if caustic > 0.01 else base_bg
+
+                # Volumetric mini-submarine headlight beam!
+                if self.sub is not None:
+                    dx = (x - (sub_x + sub_dir * 4.0)) * sub_dir
+                    if 0.0 < dx < 28.0:
+                        cone_half = 0.9 + dx * 0.24
+                        dy = abs(y - sub_y)
+                        if dy < cone_half:
+                            beam_str = (1.0 - dx / 28.0) * (1.0 - dy / cone_half) * (0.72 if is_abyss else 0.42)
+                            bg_c = lerp_rgb(bg_c, (240, 232, 165), beam_str)
+                row_bg[x] = bg_c
+
+        # 2. Rippling sunlit water surface meniscus
+        surf_col = pal["surface"]
+        for x in range(w):
+            wv = math.sin(x * 0.24 - self.sim_time * (2.8 + self.current * 1.2)) + 0.5 * math.cos(x * 0.13 + self.sim_time * 1.7)
+            bgs[0][x] = lerp_rgb(w_top, (8, 22, 38), 0.55)
+            if wv > 0.45:
+                chars[0][x] = "▁"
+                fgs[0][x] = lerp_rgb(surf_col, (240, 252, 255), 0.4)
+                chars[1][x] = "≈"
+                fgs[1][x] = surf_col
+            elif wv > -0.35:
+                chars[1][x] = "~"
+                fgs[1][x] = lerp_rgb(w_top, surf_col, 0.72)
+            else:
+                chars[1][x] = "·"
+                fgs[1][x] = lerp_rgb(w_top, surf_col, 0.45)
+
+        # 3. Ambient floating plankton specks
+        plank_col = (90, 210, 225) if is_abyss else lerp_rgb(w_mid, (165, 228, 238), 0.55)
+        for p in self.plankton:
+            ix, iy = int(p.x), int(p.y)
+            if 0 <= ix < w and 2 <= iy < vh and chars[iy][ix] == " ":
+                tw = 0.55 + 0.45 * math.sin(self.sim_time * 2.2 + p.phase)
+                chars[iy][ix] = "·" if tw > 0.5 else "."
+                fgs[iy][ix] = lerp_rgb(bgs[iy][ix], plank_col, tw * (0.85 if is_abyss else 0.55))
+
+        # 4. Swaying Kelp Forest (leaning with filter current!)
+        k_hi = pal["kelp_hi"]
+        k_lo = pal["kelp_lo"]
+        for k in self.kelp:
+            base_y = int(math.floor(self.seabed_y(k.x)))
+            for seg in range(1, k.height + 1):
+                ky = base_y - seg
+                if ky < 2 or ky >= vh:
+                    continue
+                u = seg / max(1, k.height)
+                sway = (math.sin(self.sim_time * 1.9 + k.phase - seg * 0.45) * (0.5 + 1.3 * u)) + self.current * 2.2 * u
+                kx = int(clamp(round(k.x + sway), 1, w - 2))
+                col = lerp_rgb(k_lo, k_hi, u * 0.75 + k.shade * 0.25)
+                if sway > 0.45:
+                    g = ")"
+                elif sway < -0.45:
+                    g = "("
+                else:
+                    g = "│" if seg % 2 == 0 else "{"
+                chars[ky][kx] = g
+                fgs[ky][kx] = col
+                if seg % 2 == 0 and u > 0.25:
+                    lx = kx + (1 if (seg % 4 == 0) else -1)
+                    if 0 <= lx < w and chars[ky][lx] == " ":
+                        chars[ky][lx] = "~"
+                        fgs[ky][lx] = lerp_rgb(col, k_hi, 0.4)
+
+        # 5. Underwater Boulders & Vibrant Coral Clusters
+        rock_col = pal["rock"]
+        for r in self.rocks:
+            base_y = self.seabed_y(r.x)
+            for dy in range(int(r.ry) + 1):
+                ry = int(math.floor(base_y)) - dy
+                if not (2 <= ry < vh):
+                    continue
+                span = int(r.rx * math.sqrt(max(0.0, 1.0 - (dy / max(1.0, r.ry + 0.4)) ** 2)))
+                for dx in range(-span, span + 1):
+                    rx = r.x + dx
+                    if 0 <= rx < w:
+                        shade = clamp(1.0 - dy / max(1.0, r.ry), 0.2, 1.0)
+                        chars[ry][rx] = "▓" if dy == int(r.ry) else "█"
+                        fgs[ry][rx] = lerp_rgb(rock_col, (32, 40, 52), shade * 0.5)
+
+        for co in self.corals:
+            base_y = int(math.floor(self.seabed_y(co.x)))
+            ccol = co.color if not is_abyss else lerp_rgb(co.color, (110, 255, 230), 0.25)
+            for dy in range(1, co.height + 1):
+                cy = base_y - dy
+                if not (2 <= cy < vh):
+                    continue
+                if co.style == 0:
+                    spread = dy
+                    for dx in range(-spread, spread + 1):
+                        px = co.x + dx
+                        if 0 <= px < w and (dx + dy) % 2 == 0:
+                            chars[cy][px] = "╲" if dx < 0 else ("╱" if dx > 0 else "│")
+                            fgs[cy][px] = lerp_rgb(ccol, (255, 225, 235), dy / (co.height + 1) * 0.35)
+                elif co.style == 1:
+                    spread = max(1, co.width - dy + 1)
+                    for dx in range(-spread, spread + 1):
+                        px = co.x + dx
+                        if 0 <= px < w:
+                            chars[cy][px] = "▒" if dy == co.height else "▓"
+                            fgs[cy][px] = ccol
+                else:
+                    for dx in (-dy + 1, 0, dy - 1):
+                        px = co.x + dx
+                        if 0 <= px < w:
+                            chars[cy][px] = "Y" if dy == co.height else ("╱" if dx > 0 else ("╲" if dx < 0 else "│"))
+                            fgs[cy][px] = ccol
+
+        # 6. Sunken Treasure Chest, Pearl Clams & Bubbler Air-Stone
+        if self.show_decor:
+            by = int(math.floor(self.seabed_y(self.bubbler_x))) - 1
+            if 2 <= by < vh and 1 <= self.bubbler_x < w - 1:
+                self._draw_str(chars, fgs, self.bubbler_x - 1, by, "▄▓▄", (98, 114, 132))
+
+            cx = self.chest_x
+            cy = int(math.floor(self.seabed_y(cx)))
+            if 4 <= cx < w - 4 and 4 <= cy < vh:
+                wood = (118, 74, 40) if not is_abyss else (76, 52, 38)
+                gold = (255, 212, 78)
+                if self.chest_open > 0.0:
+                    self._draw_str(chars, fgs, cx - 2, cy - 2, "╱═══╲", wood, "═", gold)
+                    self._draw_str(chars, fgs, cx - 2, cy - 1, "▓✦✦✦▓", gold, "▓", wood)
+                else:
+                    self._draw_str(chars, fgs, cx - 2, cy - 2, "╭───╮", wood)
+                    self._draw_str(chars, fgs, cx - 2, cy - 1, "▓═▪═▓", wood, "▪═", gold)
+
+        # Pearl clams
+        shell_c = (162, 146, 184) if not is_abyss else (126, 152, 198)
+        for cl in self.clams:
+            cy = int(math.floor(self.seabed_y(cl.x))) - 1
+            if cl.is_open:
+                self._draw_str(chars, fgs, cl.x - 1, cy, "╰●╯", shell_c, "●", (250, 250, 255))
+            else:
+                self._draw_str(chars, fgs, cl.x - 1, cy, "╭─╮", shell_c)
+
+        # 7. Sculpted Rolling Sandy Seabed with dancing caustic light ripples!
+        s_hi = pal["sand_hi"]
+        s_lo = pal["sand_lo"]
+        for x in range(w):
+            sh = self.sand[x]
+            top = vh - sh
+            row = int(math.floor(top))
+            sub = int(clamp(round((1.0 - (top - row)) * 8), 0, 8))
+            # Dancing sunlit caustic shimmer along the sand crest
+            caust = max(0.0, math.sin(x * 0.25 - self.sim_time * 2.2) * math.cos(x * 0.14 + self.sim_time * 1.5))
+            sand_top_c = lerp_rgb(s_hi, (248, 238, 196), caust * (0.12 if is_abyss else 0.45))
+            if 0 <= row < vh and sub > 0:
+                chars[row][x] = BLOCKS[sub]
+                fgs[row][x] = sand_top_c
+            for y in range(max(0, row + 1), vh):
+                dt_s = clamp((y - top) / max(2.0, sh), 0.0, 1.0)
+                sc = lerp_rgb(s_hi, s_lo, dt_s)
+                if (x * 3 + y * 5) % 9 == 0:
+                    chars[y][x] = "▓"
+                    fgs[y][x] = lerp_rgb(sc, (40, 36, 30), 0.35)
+                    bgs[y][x] = sc
+                else:
+                    chars[y][x] = "█"
+                    fgs[y][x] = sc
+                    bgs[y][x] = sc
+
+        # Starfish resting on the sand crest
+        for sf_st in self.starfish:
+            sy = int(math.floor(self.seabed_y(sf_st.x))) - 1
+            if 2 <= sy < vh and 1 <= sf_st.x < w - 1:
+                chars[sy][sf_st.x] = "★"
+                fgs[sy][sf_st.x] = sf_st.color
+
+        # Manta-ray kicked sand dust puffs
+        for sp in self.sand_puffs:
+            ix, iy = int(sp.x), int(sp.y)
+            if 0 <= ix < w and 2 <= iy < vh and chars[iy][ix] == " ":
+                fade = 1.0 - sp.age / sp.max_age
+                chars[iy][ix] = "░" if fade > 0.45 else "·"
+                fgs[iy][ix] = lerp_rgb(bgs[iy][ix], s_hi, fade * 0.7)
+
+        # 8. Kelp Seahorses
+        for sh in self.seahorses:
+            sx, sy = int(sh.x), int(sh.y)
+            scol = sh.color if not is_abyss else lerp_rgb(sh.color, (255, 240, 140), 0.4)
+            self._draw_str(chars, fgs, sx, sy - 1, "°>", scol)
+            self._draw_str(chars, fgs, sx, sy, "S", scol)
+
+        # 9. Seabed Crabs
+        crab_col = (242, 92, 58) if not is_abyss else (255, 118, 92)
+        for cr in self.crabs:
+            ix = int(cr.x)
+            iy = int(math.floor(self.seabed_y(ix))) - 1
+            walk = int(self.sim_time * 6.0 + cr.phase) % 2
+            sprite = "v(oo)v" if walk == 0 else "V(oo)V"
+            self._draw_str(chars, fgs, ix - 3, iy, sprite, crab_col, "o", (255, 245, 220))
+
+        # 10. Shy Octopus & swirling ink cloud
+        for ik in self.ink:
+            ix, iy = int(ik.x), int(ik.y)
+            if 0 <= ix < w and 2 <= iy < vh:
+                fade = 1.0 - (ik.age / ik.max_age)
+                chars[iy][ix] = "▓" if fade > 0.65 else ("▒" if fade > 0.35 else "░")
+                fgs[iy][ix] = lerp_rgb(bgs[iy][ix], (18, 12, 32), fade * 0.9)
+
+        if self.octopus is not None:
+            oc = self.octopus
+            ox, oy = int(oc.x), int(oc.y)
+            ocol = (255, 108, 188) if is_abyss else oc.color
+            wiggle = int(self.sim_time * 5.0 + oc.phase) % 2
+            self._draw_str(chars, fgs, ox - 2, oy - 1, "╭━━╮", ocol)
+            self._draw_str(chars, fgs, ox - 2, oy, "│oo│", ocol, "o", (255, 248, 220))
+            legs = "╱│╲╱" if wiggle == 0 else "╲╱│╲"
+            self._draw_str(chars, fgs, ox - 2, oy + 1, legs, lerp_rgb(ocol, (168, 62, 112), 0.35))
+
+        # 11. Gliding Manta Ray
+        if self.manta is not None:
+            m = self.manta
+            mx, my = int(m.x), int(m.y)
+            mcol = (94, 152, 206) if not is_abyss else (74, 212, 244)
+            mwing = (158, 212, 242) if not is_abyss else (136, 244, 255)
+            wing_up = math.sin(self.sim_time * 3.2 + m.phase) > 0.0
+            if m.facing > 0:
+                top_m = "  ╱╲   " if wing_up else "       "
+                mid_m = "──▓██► "
+                bot_m = "  ╲╱   " if not wing_up else "       "
+            else:
+                top_m = "   ╱╲  " if wing_up else "       "
+                mid_m = " ◄██▓──"
+                bot_m = "   ╲╱  " if not wing_up else "       "
+            self._draw_str(chars, fgs, mx - 3, my - 1, top_m, mwing)
+            self._draw_str(chars, fgs, mx - 3, my, mid_m, mcol, "►◄", mwing)
+            self._draw_str(chars, fgs, mx - 3, my + 1, bot_m, mwing)
+
+        # 12. Pulsing Jellyfish
+        for j in self.jellies:
+            jx, jy = int(j.x), int(j.y)
+            pulse = math.sin(self.sim_time * 2.4 + j.phase)
+            jcol = j.color if is_abyss else lerp_rgb(j.color, (230, 244, 255), 0.25)
+            bell = "╭─╮" if pulse > 0.2 else "╭──╮"
+            rim = "╰─╯" if pulse > 0.2 else "╰──╯"
+            self._draw_str(chars, fgs, jx - 1, jy - 1, bell, jcol)
+            self._draw_str(chars, fgs, jx - 1, jy, rim, lerp_rgb(jcol, (255, 255, 255), 0.35))
+            tcol = lerp_rgb(jcol, bgs[int(clamp(jy, 0, vh - 1))][int(clamp(jx, 0, w - 1))], 0.35)
+            for ty_off in (1, 2):
+                sw = 1 if math.sin(self.sim_time * 3.2 + j.phase - ty_off) > 0.2 else 0
+                self._draw_str(chars, fgs, jx - 1 + sw, jy + ty_off, "┆ ┆", tcol)
+
+        # 13. Cruising Sea Turtle
+        if self.turtle is not None:
+            t = self.turtle
+            tx, ty = int(t.x), int(t.y)
+            shell = (76, 168, 112) if not is_abyss else (64, 218, 186)
+            fin = (118, 204, 146) if not is_abyss else (102, 242, 214)
+            flap = math.sin(self.sim_time * 2.8 + t.phase) > 0.0
+            if t.facing > 0:
+                top_s = "  ╭━━╮ " if flap else " ╱╭━━╮ "
+                mid_s = " ╱▓▓▓▓╲o"
+                bot_s = "  ╲──╱ " if not flap else "  ╲──╲ "
+            else:
+                top_s = " ╭━━╮  " if flap else " ╭━━╮╲ "
+                mid_s = "o╱▓▓▓▓╲ "
+                bot_s = " ╲──╱  " if not flap else " ╱──╱  "
+            self._draw_str(chars, fgs, tx - 4, ty - 1, top_s, shell, "╱╲", fin)
+            self._draw_str(chars, fgs, tx - 4, ty, mid_s, shell, "o", fin)
+            self._draw_str(chars, fgs, tx - 4, ty + 1, bot_s, fin)
+
+        # 14. Predators: Moray Eel, Reef Shark, Barracuda, Swordfish & Abyssal Anglerfish!
+        if self.moray is not None and self.moray.extension > 0.12:
+            mo = self.moray
+            by = int(math.floor(self.seabed_y(mo.den_x))) - 1
+            length = max(2, int(round(mo.extension * 7.0)))
+            eel_c = (78, 186, 88) if not is_abyss else (72, 236, 134)
+            eel_belly = (162, 224, 96)
+            for i in range(length):
+                ex = mo.den_x + mo.facing * i
+                ey = by - (1 if (i % 2 == 1 and i < length - 1) else 0)
+                if 0 <= ex < w and 2 <= ey < vh:
+                    if i == length - 1:
+                        if mo.snap_timer > 0.0:
+                            chars[ey][ex] = "<" if mo.facing > 0 else ">"
+                            fgs[ey][ex] = (255, 240, 190)
+                        else:
+                            chars[ey][ex] = "°"
+                            fgs[ey][ex] = (255, 232, 92)
+                    else:
+                        chars[ey][ex] = "≈" if (i + int(self.sim_time * 4)) % 2 == 0 else "~"
+                        fgs[ey][ex] = eel_c if i % 2 == 0 else eel_belly
+
+        if self.shark is not None:
+            sh = self.shark
+            sx, sy = int(sh.x), int(sh.y)
+            s_top = (128, 152, 174) if not is_abyss else (92, 148, 182)
+            s_belly = (206, 224, 238)
+            swish = int(self.sim_time * (12.0 if sh.lunge_timer > 0 else 6.0) + sh.phase) % 2
+            if sh.facing > 0:
+                tail = "╲" if swish == 0 else "╱"
+                jaw = "<" if sh.chomp_timer > 0.0 else "╲"
+                self._draw_str(chars, fgs, sx - 6, sy - 1, "     ╱╲    ", s_top)
+                self._draw_str(chars, fgs, sx - 6, sy,     f"{tail}══▓▓▓▓▓°{jaw}", s_top, "°<", (255, 255, 255))
+                self._draw_str(chars, fgs, sx - 6, sy + 1, "   ╲───╱   ", s_belly)
+            else:
+                tail = "╱" if swish == 0 else "╲"
+                jaw = ">" if sh.chomp_timer > 0.0 else "╱"
+                self._draw_str(chars, fgs, sx - 5, sy - 1, "    ╱╲     ", s_top)
+                self._draw_str(chars, fgs, sx - 5, sy,     f"{jaw}°▓▓▓▓▓══{tail}", s_top, "°>", (255, 255, 255))
+                self._draw_str(chars, fgs, sx - 5, sy + 1, "   ╲───╱   ", s_belly)
+
+        if self.barracuda is not None:
+            bc = self.barracuda
+            bx, by = int(bc.x), int(bc.y)
+            b_silv = (188, 212, 228) if not is_abyss else (138, 218, 242)
+            b_flash = (242, 250, 255)
+            wag = int(self.sim_time * (14.0 if bc.state == "lunge" else 4.0) + bc.phase) % 2
+            if bc.facing > 0:
+                t_ch = ">" if wag == 0 else "}"
+                self._draw_str(chars, fgs, bx - 6, by, f"{t_ch}═━▓▓▓▓══°>", b_silv, "°━>", b_flash)
+            else:
+                t_ch = "<" if wag == 0 else "{"
+                self._draw_str(chars, fgs, bx - 5, by, f"<°══▓▓▓▓━═{t_ch}", b_silv, "°━<", b_flash)
+
+        if self.swordfish is not None:
+            sw = self.swordfish
+            sx, sy = int(sw.x), int(sw.y)
+            sw_top = (68, 168, 255) if not is_abyss else (92, 212, 255)
+            sw_bill = (232, 246, 255)
+            wag = int(self.sim_time * 10.0 + sw.phase) % 2
+            if sw.facing > 0:
+                t_ch = "╲" if wag == 0 else "╱"
+                self._draw_str(chars, fgs, sx - 6, sy - 1, "   ╱▓▓╲     ", sw_top)
+                self._draw_str(chars, fgs, sx - 6, sy,     f"{t_ch}═▓▓▓°────", sw_top, "°─", sw_bill)
+            else:
+                t_ch = "╱" if wag == 0 else "╲"
+                self._draw_str(chars, fgs, sx - 5, sy - 1, "     ╱▓▓╲   ", sw_top)
+                self._draw_str(chars, fgs, sx - 5, sy,     f"────°▓▓▓═{t_ch}", sw_top, "°─", sw_bill)
+
+        if self.angler is not None:
+            ag = self.angler
+            ax, ay = int(ag.x), int(ag.y)
+            ag_body = (98, 72, 108) if not is_abyss else (76, 56, 98)
+            ag_tooth = (242, 246, 252)
+            lure_glow = 0.72 + 0.28 * math.sin(self.sim_time * 5.5 + ag.phase)
+            lure_c = lerp_rgb((110, 238, 255), (255, 246, 150), lure_glow)
+            lure_x = ax + ag.facing * 4
+            lure_y = ay - 1
+            for dy in (-1, 0, 1):
+                for dx in (-2, -1, 0, 1, 2):
+                    lx, ly = lure_x + dx, lure_y + dy
+                    if 0 <= lx < w and 2 <= ly < vh:
+                        d = math.hypot(dx * 0.65, dy)
+                        if d < 1.8:
+                            bgs[ly][lx] = lerp_rgb(bgs[ly][lx], lure_c, (1.0 - d / 1.8) * (0.55 if is_abyss else 0.28))
+            jaw = "▼" if ag.snap_timer > 0.0 else "═"
+            if ag.facing > 0:
+                self._draw_str(chars, fgs, ax - 3, ay - 1, "  ╭──╮✦", ag_body, "✦", lure_c)
+                self._draw_str(chars, fgs, ax - 3, ay,     f">▓▓▓°{jaw}", ag_body, f"°{jaw}", ag_tooth)
+                self._draw_str(chars, fgs, ax - 3, ay + 1, " ╰───╯ ", ag_body)
+            else:
+                self._draw_str(chars, fgs, ax - 3, ay - 1, "✦╭──╮  ", ag_body, "✦", lure_c)
+                self._draw_str(chars, fgs, ax - 3, ay,     f"{jaw}°▓▓▓<", ag_body, f"°{jaw}", ag_tooth)
+                self._draw_str(chars, fgs, ax - 3, ay + 1, " ╰───╯ ", ag_body)
+
+        # 15. Mini-Submarine (yellow hull + glowing portholes!)
+        if self.sub is not None:
+            sb = self.sub
+            ux, uy = int(sb.x), int(sb.y)
+            hull = (242, 198, 52)
+            glass = (165, 244, 255)
+            prop = "╪" if int(self.sim_time * 12) % 2 == 0 else "╫"
+            if sb.facing > 0:
+                self._draw_str(chars, fgs, ux - 4, uy - 1, "   ╭─╮   ", hull)
+                self._draw_str(chars, fgs, ux - 4, uy,     f"{prop}╭▓○▓○▓╮*", hull, "○*", glass)
+                self._draw_str(chars, fgs, ux - 4, uy + 1, " ╰═════╯ ", (188, 144, 34))
+            else:
+                self._draw_str(chars, fgs, ux - 4, uy - 1, "   ╭─╮   ", hull)
+                self._draw_str(chars, fgs, ux - 4, uy,     f"*╭▓○▓○▓╮{prop}", hull, "○*", glass)
+                self._draw_str(chars, fgs, ux - 4, uy + 1, " ╰═════╯ ", (188, 144, 34))
+
+        # 16. Schooling Neon Tetras
+        for sf in self.school:
+            sx, sy = int(sf.x), int(sf.y)
+            body_c = (88, 255, 255) if is_abyss else sf.color
+            tail_c = (255, 92, 136) if is_abyss else sf.tail_color
+            if sf.facing > 0:
+                self._draw_str(chars, fgs, sx - 1, sy, "><>", body_c)
+                if 0 <= sx - 1 < w and 0 <= sy < vh:
+                    fgs[sy][sx - 1] = tail_c
+            else:
+                self._draw_str(chars, fgs, sx - 1, sy, "<><", body_c)
+                if 0 <= sx + 1 < w and 0 <= sy < vh:
+                    fgs[sy][sx + 1] = tail_c
+
+        # 17. Tropical Reef Fish (8 distinct species!)
+        for f in self.fish:
+            fx, fy = int(f.x), int(f.y)
+            wag = int(self.sim_time * (9.0 if f.panic > 0 else 5.0) + f.phase) % 2
+            bcol = f.biolum if is_abyss else f.color
+            if f.happy_glow > 0.0:
+                bcol = lerp_rgb(bcol, (255, 248, 180), f.happy_glow * 0.55)
+            acol = (255, 255, 255) if is_abyss else f.accent
+
+            if f.species == 0:  # Clownfish
+                s = ("><((°>" if wag == 0 else ">((°>") if f.facing > 0 else ("<°))><" if wag == 0 else "<°))<")
+                self._draw_str(chars, fgs, fx - len(s) // 2, fy, s, bcol, "((°))", acol)
+            elif f.species == 1:  # Angelfish
+                if f.facing > 0:
+                    self._draw_str(chars, fgs, fx - 1, fy - 1, "╱╲", acol)
+                    self._draw_str(chars, fgs, fx - 2, fy, ">▓▒°>", bcol, "▒°", acol)
+                    self._draw_str(chars, fgs, fx - 1, fy + 1, "╲╱", acol)
+                else:
+                    self._draw_str(chars, fgs, fx - 1, fy - 1, "╱╲", acol)
+                    self._draw_str(chars, fgs, fx - 2, fy, "<°▒▓<", bcol, "▒°", acol)
+                    self._draw_str(chars, fgs, fx - 1, fy + 1, "╲╱", acol)
+            elif f.species == 2:  # Blue / Yellow Tang
+                s = (">))'>" if wag == 0 else "}))'>") if f.facing > 0 else ("<'((<" if wag == 0 else "<'(({")
+                self._draw_str(chars, fgs, fx - len(s) // 2, fy, s, bcol, "'><}{", acol)
+            elif f.species == 3:  # Butterflyfish / Koi
+                if f.facing > 0:
+                    self._draw_str(chars, fgs, fx - 2, fy - 1, " ╭──╮", acol)
+                    self._draw_str(chars, fgs, fx - 3, fy, (">▓▒▓°>" if wag == 0 else "}▓▒▓°>"), bcol, "▒°", acol)
+                    self._draw_str(chars, fgs, fx - 2, fy + 1, " ╰──╯", acol)
+                else:
+                    self._draw_str(chars, fgs, fx - 2, fy - 1, "╭──╮ ", acol)
+                    self._draw_str(chars, fgs, fx - 3, fy, ("<°▓▒▓<" if wag == 0 else "<°▓▒▓{"), bcol, "▒°", acol)
+                    self._draw_str(chars, fgs, fx - 2, fy + 1, "╰──╯ ", acol)
+            elif f.species == 4:  # Pufferfish (inflates into a big spiky ball!)
+                if f.puffed > 0.35:
+                    self._draw_str(chars, fgs, fx - 2, fy - 1, "╲*─*╱", acol)
+                    self._draw_str(chars, fgs, fx - 2, fy,     "*▓°▓*", bcol, "*°", acol)
+                    self._draw_str(chars, fgs, fx - 2, fy + 1, "╱*─*╲", acol)
+                else:
+                    s = ">▓°)" if f.facing > 0 else "(°▓<"
+                    self._draw_str(chars, fgs, fx - 2, fy, s, bcol, "°)(", acol)
+            elif f.species == 5:  # Lionfish (ornate venomous finned reef prowler)
+                if f.facing > 0:
+                    self._draw_str(chars, fgs, fx - 2, fy - 1, "╲│╱╲ ", acol)
+                    self._draw_str(chars, fgs, fx - 2, fy,     "═▓▒▓°>", bcol, "▒°", acol)
+                    self._draw_str(chars, fgs, fx - 2, fy + 1, "╱│╲╱ ", acol)
+                else:
+                    self._draw_str(chars, fgs, fx - 2, fy - 1, " ╱╲│╱", acol)
+                    self._draw_str(chars, fgs, fx - 3, fy,     "<°▓▒▓═", bcol, "▒°", acol)
+                    self._draw_str(chars, fgs, fx - 2, fy + 1, " ╲╱│╲", acol)
+            elif f.species == 6:  # Moorish Idol (tall sweeping banner fin + bold bands)
+                band_dark = (28, 32, 42)
+                if f.facing > 0:
+                    self._draw_str(chars, fgs, fx - 2, fy - 1, "╱╲   ", acol)
+                    self._draw_str(chars, fgs, fx - 2, fy,     ">█▓█°>", bcol, "▓", band_dark)
+                    self._draw_str(chars, fgs, fx - 1, fy + 1, "╲╱", acol)
+                else:
+                    self._draw_str(chars, fgs, fx - 2, fy - 1, "   ╱╲", acol)
+                    self._draw_str(chars, fgs, fx - 2, fy,     "<°█▓█<", bcol, "▓", band_dark)
+                    self._draw_str(chars, fgs, fx - 1, fy + 1, "╲╱", acol)
+            else:  # Bioluminescent Lanternfish (glowing snout lure!)
+                lx = fx + f.facing * 3
+                if 0 <= lx < w and 2 <= fy < vh:
+                    bgs[fy][lx] = lerp_rgb(bgs[fy][lx], acol, 0.45 if is_abyss else 0.22)
+                s = ">▓°─✦" if f.facing > 0 else "✦─°▓<"
+                self._draw_str(chars, fgs, fx - 2, fy, s, bcol, "✦°─", acol)
+
+        # 18. Sinking Fish Food Flakes & Predator Catch Scale Bursts
+        for cp in self.chomps:
+            ix, iy = int(cp.x), int(cp.y)
+            if 0 <= ix < w and 1 <= iy < vh:
+                fade = 1.0 - (cp.age / cp.max_age)
+                chars[iy][ix] = cp.glyph
+                fgs[iy][ix] = lerp_rgb(bgs[iy][ix], cp.color, fade)
+
+        for fl in self.food:
+            ix, iy = int(fl.x), int(fl.y)
+            if 0 <= ix < w and 1 <= iy < vh:
+                chars[iy][ix] = "▪" if fl.age < 2.0 else "·"
+                fgs[iy][ix] = (255, 206, 92)
+
+        # 19. Rising Bubbles
+        bub_col = pal["bubble"]
+        for b in self.bubbles:
+            ix, iy = int(b.x), int(b.y)
+            if 0 <= ix < w and 1 <= iy < vh:
+                chars[iy][ix] = ("·", "∘", "○")[b.size]
+                fgs[iy][ix] = bub_col
+
+        # 20. Assemble ANSI frame in one pass with color run-length compression
+        out: List[str] = ["\033[H"]
+        last_fg: Optional[RGB] = None
+        last_bg: Optional[RGB] = None
+
+        for y in range(vh):
+            row_ch = chars[y]
+            row_fg = fgs[y]
+            row_bg = bgs[y]
+            for x in range(w):
+                fg = row_fg[x]
+                bg = row_bg[x]
+                if fg != last_fg:
+                    out.append(f"\033[38;2;{fg[0]};{fg[1]};{fg[2]}m")
+                    last_fg = fg
+                if bg != last_bg:
+                    out.append(f"\033[48;2;{bg[0]};{bg[1]};{bg[2]}m")
+                    last_bg = bg
+                out.append(row_ch[x])
+            if y < vh - 1 or self.show_hud:
+                out.append("\r\n")
+
+        if self.show_hud:
+            out.append(self._render_hud(w))
+
+        return "".join(out)
+
+    def _render_hud(self, w: int) -> str:
+        pal = self.palette
+        total_fish = len(self.fish) + len(self.school)
+        snd = "ON" if self.audio.enabled else "OFF"
+        cur_arrow = "→" if self.current > 0.12 else ("←" if self.current < -0.12 else "•")
+        state_tag = " [PAUSED]" if self.paused else ""
+        food_tag = f" │ Food:{len(self.food)}" if self.food else ""
+        eaten_tag = f" Eaten:{self.eaten_count}" if self.eaten_count else ""
+        pred_count = sum(1 for p in (self.shark, self.barracuda, self.swordfish, self.moray, self.angler) if p is not None)
+        extras = f" Pred:{self.predator_mode}({pred_count}){eaten_tag}" + (" Sub" if self.sub else "")
+
+        left = (
+            f" FISHTANK ({self.theme_name}){state_tag}"
+            f" │ Fish:{total_fish} Flow:{abs(self.current):.1f}{cur_arrow}"
+            f"{extras}{food_tag} │ Snd:{snd}"
+        )
+        right = "Space:feed k:tap ←→:flow r:pred u:sub b:bub a/x:fish t:theme g:reef s:snd h:hud q:quit "
+
+        if len(left) + len(right) + 1 <= w:
+            line = left + (" " * (w - len(left) - len(right))) + right
+        else:
+            line = left[:w].ljust(w)
+
+        bg = pal["hud_bg"]
+        fg = pal["hud_fg"]
+        return f"\033[48;2;{bg[0]};{bg[1]};{bg[2]}m\033[38;2;{fg[0]};{fg[1]};{fg[2]}m{line}\033[0m"
+
+
+# ---------------------------------------------------------------------------
+# Input & Main Loop
+# ---------------------------------------------------------------------------
+
+def read_key_nonblocking() -> Optional[str]:
+    if not sys.stdin.isatty():
+        return None
+    r, _, _ = select.select([sys.stdin], [], [], 0.0)
+    if not r:
+        return None
+    ch = os.read(sys.stdin.fileno(), 1)
+    if not ch:
+        return None
+    if ch == b"\x1b":
+        r2, _, _ = select.select([sys.stdin], [], [], 0.015)
+        if r2:
+            seq = os.read(sys.stdin.fileno(), 2)
+            if seq == b"[C":
+                return "RIGHT"
+            if seq == b"[D":
+                return "LEFT"
+        return "ESC"
+    return ch.decode("utf-8", errors="ignore")
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        prog="fishtank",
+        description="Real-time 24-bit true-color terminal aquarium simulator.",
+    )
+    p.add_argument("--fish", type=int, default=None, help="Starting number of tropical reef fish.")
+    p.add_argument("--theme", choices=THEME_ORDER, default="reef", help="Lighting mood: reef, twilight, abyss, koi.")
+    p.add_argument("--fps", type=int, default=24, help="Target frames per second (default: 24).")
+    p.add_argument("--predators", choices=PREDATOR_MODES, default="normal", help="Predator level: normal, apex (all 5), peaceful (cycle with 'r').")
+    p.add_argument("--no-shark", action="store_true", help="Alias for --predators peaceful.")
+    p.add_argument("--sub", action="store_true", help="Start with the spotlight mini-submarine active (toggle with 'u').")
+    p.add_argument("--seed", type=int, default=None, help="Random seed for reproducible seabed, coral & kelp.")
+    p.add_argument("--no-hud", action="store_true", help="Start with bottom status bar hidden (toggle with 'h').")
+    p.add_argument("--sound", action="store_true", help="Enable procedural underwater bubble & current audio.")
+    p.add_argument("--frames", type=int, default=0, help="Render a fixed number of frames and exit.")
+    return p.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    fps = int(clamp(args.fps, 5, 60))
+    frame_dt = 1.0 / fps
+
+    ts = shutil.get_terminal_size(fallback=(100, 30))
+    audio = AquariumAudio(enabled=args.sound)
+    sim = AquariumSimulator(
+        width=ts.columns,
+        height=ts.lines,
+        fish_count=args.fish,
+        theme=args.theme,
+        show_hud=not args.no_hud,
+        predators="peaceful" if args.no_shark else args.predators,
+        show_sub=args.sub,
+        seed=args.seed,
+        audio=audio,
+    )
+
+    resized = False
+    running = True
+
+    def on_winch(_signum: int, _frame: object) -> None:
+        nonlocal resized
+        resized = True
+
+    def on_stop(_signum: int, _frame: object) -> None:
+        nonlocal running
+        running = False
+
+    signal.signal(signal.SIGWINCH, on_winch)
+    signal.signal(signal.SIGINT, on_stop)
+    signal.signal(signal.SIGTERM, on_stop)
+
+    stdin_fd = sys.stdin.fileno() if sys.stdin.isatty() else -1
+    old_termios = None
+    is_tty_out = sys.stdout.isatty()
+
+    try:
+        if stdin_fd >= 0:
+            old_termios = termios.tcgetattr(stdin_fd)
+            tty.setcbreak(stdin_fd)
+        if is_tty_out:
+            sys.stdout.write("\033[?1049h\033[?25l\033[2J\033[H")
+            sys.stdout.flush()
+
+        frame_count = 0
+        last_time = time.monotonic()
+
+        while running:
+            if resized:
+                resized = False
+                ts = shutil.get_terminal_size(fallback=(100, 30))
+                sim.resize(ts.columns, ts.lines)
+
+            while True:
+                key = read_key_nonblocking()
+                if key is None:
+                    break
+                if key in ("q", "Q", "\x03"):
+                    running = False
+                    break
+                elif key in (" ", "f"):
+                    sim.drop_food(8)
+                elif key == "F":
+                    sim.drop_food(20)
+                elif key in ("k", "K"):
+                    sim.tap_glass()
+                elif key == "RIGHT":
+                    sim.current = clamp(sim.current + 0.25, -1.5, 1.5)
+                elif key == "LEFT":
+                    sim.current = clamp(sim.current - 0.25, -1.5, 1.5)
+                elif key in ("r", "R"):
+                    sim.cycle_predators()
+                elif key in ("u", "U"):
+                    sim.toggle_sub()
+                elif key in ("b", "B"):
+                    sim.burst_bubbles(count=14)
+                elif key in ("a", "A", "+", "="):
+                    sim.add_fish()
+                elif key in ("x", "X", "-", "_"):
+                    sim.remove_fish()
+                elif key in ("j", "J"):
+                    sim.toggle_jelly()
+                elif key in ("c", "C"):
+                    sim.show_decor = not sim.show_decor
+                elif key in ("t", "T"):
+                    sim.cycle_theme()
+                elif key in ("g", "G"):
+                    sim.regenerate_reef()
+                elif key in ("h", "H"):
+                    sim.show_hud = not sim.show_hud
+                elif key in ("s", "S"):
+                    audio.set_enabled(not audio.enabled)
+                elif key in ("p", "P"):
+                    sim.paused = not sim.paused
+
+            if not running:
+                break
+
+            now = time.monotonic()
+            dt = clamp(now - last_time, 0.005, 0.15)
+            last_time = now
+
+            sim.step(dt)
+            frame = sim.render()
+            sys.stdout.write(frame)
+            sys.stdout.flush()
+
+            frame_count += 1
+            if args.frames > 0 and frame_count >= args.frames:
+                break
+
+            elapsed = time.monotonic() - now
+            sleep_for = frame_dt - elapsed
+            if sleep_for > 0:
+                time.sleep(sleep_for)
+
+    finally:
+        audio.close()
+        if old_termios is not None and stdin_fd >= 0:
+            termios.tcsetattr(stdin_fd, termios.TCSADRAIN, old_termios)
+        if is_tty_out:
+            sys.stdout.write("\033[0m\033[?25h\033[?1049l")
+            sys.stdout.flush()
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
