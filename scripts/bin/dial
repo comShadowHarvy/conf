@@ -1,220 +1,309 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # ===----------------------------------------===
-#      Enhanced Permissions Facilitator v3.0
+#      Enhanced Permissions Facilitator v4.0
 # ===----------------------------------------===
-# Author: ShadowHarvy (Enhanced by AI Assistant)
-# Version: 3.0 (The Enhanced Experience)
+# Author: ShadowHarvy (Enhanced)
+# Version: 4.0
 #
-# Purpose: An enhanced helper script to manage device permissions
-#          with auto-discovery, status checking, and multiple
-#          entertaining personalities.
-#
-# Usage:
-#   dial [options]
-#
-# Options:
-#   -p <persona>   Choose personality: wizard, glados, dm, sassy, sarcastic
-#   -d <device>    Specify device file (e.g., /dev/ttyS0)
-#   -s, --scan     Scan for available devices
-#   -c, --check    Check current group memberships
-#   -l, --list     List available devices
-#   -n, --dry-run  Show what would happen without making changes
-#   -v, --verbose  Enable verbose output
-#   -h, --help     Show this help message
+# Purpose: Manage Linux device permissions with auto-discovery, interactive
+#          device selection, safety checks, history logging, and personalities.
 
-# --- Strict Mode & Safety First ---
 set -euo pipefail
 
-# --- Configuration ---
-DEFAULT_DEVICE="/dev/ttyACM0"
-CONFIG_DIR="$HOME/.config/dial"
-CONFIG_FILE="$CONFIG_DIR/config.ini"
-LOG_DIR="$HOME/.local/share/dial"
-LOG_FILE="$LOG_DIR/history.log"
+readonly PROG_NAME="${0##*/}"
+readonly DEFAULT_DEVICE="/dev/ttyACM0"
+readonly CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/dial"
+readonly LOG_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/dial"
+readonly LOG_FILE="${LOG_DIR}/history.log"
 
-# Device categories for auto-discovery
-declare -A DEVICE_CATEGORIES=(
-    ["serial"]="/dev/ttyACM* /dev/ttyUSB* /dev/ttyS*"
-    ["video"]="/dev/video* /dev/dri/card*"
-    ["audio"]="/dev/snd/* /dev/audio*"
-    ["usb"]="/dev/bus/usb/*/*"
-    ["storage"]="/dev/sd* /dev/nvme*"
-)
-
-# --- Global Variables ---
+# Defaults
 DRY_RUN=false
 VERBOSE=false
 SCAN_MODE=false
 CHECK_MODE=false
 LIST_MODE=false
+HISTORY_MODE=false
+AUTO_YES=false
+NO_CLEAR=false
+FILTER_CATEGORY=""
+PERSONA_CHOICE=""
+DEVICE=""
+TARGET_USER="${USER:-$(id -un)}"
 
-# --- Colors & Styles ---
-if [ -t 1 ]; then
-  C_RESET='\033[0m' C_BOLD='\033[1m' C_RED='\033[0;31m' C_GREEN='\033[0;32m'
-  C_YELLOW='\033[0;33m' C_BLUE='\033[0;34m' C_PURPLE='\033[0;35m' C_CYAN='\033[0;36m'
+# Colors (real ANSI-C escape sequences, TTY-aware, respects NO_COLOR)
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+  C_RESET=$'\033[0m'
+  C_BOLD=$'\033[1m'
+  C_DIM=$'\033[2m'
+  C_RED=$'\033[0;31m'
+  C_GREEN=$'\033[0;32m'
+  C_YELLOW=$'\033[0;33m'
+  C_BLUE=$'\033[0;34m'
+  C_PURPLE=$'\033[0;35m'
+  C_CYAN=$'\033[0;36m'
 else
-  C_RESET='' C_BOLD='' C_RED='' C_GREEN='' C_YELLOW='' C_BLUE='' C_PURPLE='' C_CYAN=''
+  C_RESET="" C_BOLD="" C_DIM="" C_RED="" C_GREEN="" C_YELLOW="" C_BLUE="" C_PURPLE="" C_CYAN=""
 fi
 
-# --- Utility Functions ---
+declare -A TEXT=()
+readonly -a CATEGORY_ORDER=("serial" "video" "audio" "input" "usb" "storage")
 
-# Create necessary directories
+# --- Utility Functions --------------------------------------------------------
+
+has() { command -v "$1" >/dev/null 2>&1; }
+
+safe_clear() {
+  if [[ "$NO_CLEAR" == false && -t 1 && -n "${TERM:-}" && "${TERM}" != "dumb" ]]; then
+    clear 2>/dev/null || true
+  fi
+}
+
 setup_directories() {
-    [ ! -d "$CONFIG_DIR" ] && mkdir -p "$CONFIG_DIR"
-    [ ! -d "$LOG_DIR" ] && mkdir -p "$LOG_DIR"
+  mkdir -p -- "$CONFIG_DIR" "$LOG_DIR"
 }
 
-# Logging function
 log_operation() {
-    local operation="$1"
-    local device="$2"
-    local group="$3"
-    local status="$4"
-    local timestamp
-    timestamp=$(date '+%Y-%m-%d %H:%M:%S')
-    setup_directories
-    echo "[$timestamp] $operation: device=$device, group=$group, status=$status" >> "$LOG_FILE"
+  local operation="$1" device="$2" group="$3" status="$4"
+  local timestamp
+  timestamp="$(date '+%Y-%m-%d %H:%M:%S')"
+  setup_directories
+  printf '[%s] %s: user=%s device=%s group=%s status=%s\n' \
+    "$timestamp" "$operation" "$TARGET_USER" "$device" "$group" "$status" >> "$LOG_FILE"
 }
 
-# Verbose output
 vlog() {
-    [ "$VERBOSE" = true ] && printf "${C_BLUE}[VERBOSE]${C_RESET} %s\n" "$*"
+  if [[ "$VERBOSE" == true ]]; then
+    printf '%s[VERBOSE]%s %s\n' "$C_BLUE" "$C_RESET" "$*" >&2
+  fi
 }
 
-# Check if user is already in a group
 is_user_in_group() {
-    local user="$1"
-    local group="$2"
-    id -nG "$user" | grep -qw "$group"
+  local user="$1" group="$2"
+  id -nG "$user" 2>/dev/null | tr ' ' '\n' | grep -Fxq "$group"
 }
 
-# Get device info
-get_device_info() {
-    local device="$1"
-    if [ -e "$device" ]; then
-        ls -l "$device" | awk '{print $3 ":" $4}'
-    else
-        echo "not_found:not_found"
-    fi
+is_group_in_current_session() {
+  local group="$1"
+  id -nG 2>/dev/null | tr ' ' '\n' | grep -Fxq "$group"
 }
 
-# Scan for devices in categories
-scan_devices() {
-    local category="$1"
-    local patterns
-    
-    if [ -n "$category" ] && [ -n "${DEVICE_CATEGORIES[$category]:-}" ]; then
-        patterns="${DEVICE_CATEGORIES[$category]}"
-    else
-        patterns=""
-        for cat_patterns in "${DEVICE_CATEGORIES[@]}"; do
-            patterns="$patterns $cat_patterns"
-        done
-    fi
-    
-    vlog "Scanning devices with patterns: $patterns"
-    
-    for pattern in $patterns; do
-        # Use find to handle the glob patterns safely
-        find "$(dirname "$pattern")" -maxdepth 1 -name "$(basename "$pattern")" 2>/dev/null | sort
-    done | sort -u
+# Follows symlinks cleanly (-L) and returns "owner:group:perms"
+get_device_stat() {
+  local device="$1"
+  if [[ -e "$device" ]]; then
+    stat -L -c '%U:%G:%A' -- "$device" 2>/dev/null || echo "unknown:unknown:?"
+  else
+    echo "not_found:not_found:-"
+  fi
 }
 
-# Find available devices and suggest alternatives
-find_device_suggestions() {
-    local suggested_device="$1"
-    
-    printf "\n${C_YELLOW}Available devices that might work:${C_RESET}\n"
-    
-    local found_any=false
-    
-    # Check each category
-    for category in "${!DEVICE_CATEGORIES[@]}"; do
-        local devices
-        devices=$(scan_devices "$category")
-        if [ -n "$devices" ]; then
-            printf "\n  ${C_CYAN}%s devices:${C_RESET}\n" "$category"
-            while IFS= read -r device; do
-                if [ -n "$device" ]; then
-                    local info
-                    info=$(get_device_info "$device")
-                    local owner group
-                    owner=$(echo "$info" | cut -d: -f1)
-                    group=$(echo "$info" | cut -d: -f2)
-                    printf "    %s (owner: %s, group: %s)\n" "$device" "$owner" "$group"
-                    found_any=true
-                fi
-            done <<< "$devices"
+# Safe glob/find device discovery per category (handles nested /dev/bus/usb/*/*)
+scan_category() {
+  local category="$1"
+  case "$category" in
+    serial)
+      find /dev -maxdepth 1 \( -name 'ttyACM*' -o -name 'ttyUSB*' -o -name 'ttyS*' -o -name 'rfcomm*' \) 2>/dev/null
+      [[ -d /dev/serial/by-id ]] && find /dev/serial/by-id -maxdepth 1 -mindepth 1 2>/dev/null
+      ;;
+    video)
+      find /dev -maxdepth 1 -name 'video*' 2>/dev/null
+      [[ -d /dev/dri ]] && find /dev/dri -maxdepth 1 \( -name 'card*' -o -name 'renderD*' \) 2>/dev/null
+      ;;
+    audio)
+      [[ -d /dev/snd ]] && find /dev/snd -maxdepth 1 -mindepth 1 -type c 2>/dev/null
+      ;;
+    input)
+      [[ -d /dev/input ]] && find /dev/input -maxdepth 1 \( -name 'event*' -o -name 'js*' \) 2>/dev/null
+      ;;
+    usb)
+      [[ -d /dev/bus/usb ]] && find /dev/bus/usb -mindepth 2 -maxdepth 2 -type c 2>/dev/null
+      ;;
+    storage)
+      find /dev -maxdepth 1 \( -name 'sd[a-z]' -o -name 'nvme[0-9]n[0-9]' -o -name 'mmcblk[0-9]' \) 2>/dev/null
+      ;;
+  esac | sort -u || true
+}
+
+print_device_list() {
+  local filter_cat="${1:-}"
+  local -a cats=()
+  if [[ -n "$filter_cat" ]]; then
+    cats=("$filter_cat")
+  else
+    cats=("${CATEGORY_ORDER[@]}")
+  fi
+
+  local found_any=false cat dev stat_str owner group perms access_mark
+  for cat in "${cats[@]}"; do
+    local -a devs=()
+    while IFS= read -r dev; do
+      [[ -n "$dev" ]] && devs+=("$dev")
+    done < <(scan_category "$cat")
+
+    if (( ${#devs[@]} > 0 )); then
+      found_any=true
+      printf '\n  %s%s devices:%s\n' "$C_BOLD$C_CYAN" "$cat" "$C_RESET"
+      for dev in "${devs[@]}"; do
+        stat_str="$(get_device_stat "$dev")"
+        IFS=':' read -r owner group perms <<< "$stat_str"
+        if [[ -r "$dev" && -w "$dev" ]]; then
+          access_mark="${C_GREEN}rw✓${C_RESET}"
+        elif is_user_in_group "$TARGET_USER" "$group"; then
+          access_mark="${C_YELLOW}in-group${C_RESET}"
+        else
+          access_mark="${C_RED}no-rw${C_RESET}"
         fi
-    done
-    
-    if [ "$found_any" = false ]; then
-        printf "  ${C_YELLOW}No accessible devices found in common categories.${C_RESET}\n"
-        printf "  ${C_YELLOW}Try connecting your device and running with -s to scan.${C_RESET}\n"
+        printf '    %-28s  %-10s  %-14s  [%s]\n' "$dev" "$perms" "${owner}:${group}" "$access_mark"
+      done
     fi
-    
-    printf "\n${C_CYAN}Usage examples:${C_RESET}\n"
-    printf "  dial -d /dev/ttyACM0    # Specific device\n"
-    printf "  dial -s                 # Scan and choose\n"
-    printf "  dial -l                 # List all devices\n"
+  done
+
+  if [[ "$found_any" == false ]]; then
+    printf '\n  %sNo matching devices found.%s\n' "$C_YELLOW" "$C_RESET"
+  fi
 }
 
-# Show current group memberships
-show_current_groups() {
-    local user="$1"
-    printf "\n${C_CYAN}Current groups for user '%s':${C_RESET}\n" "$user"
-    id -nG "$user" | tr ' ' '\n' | sort | while read -r group; do
-        printf "  - %s\n" "$group"
+interactive_select_device() {
+  local filter_cat="${1:-}"
+  local -a cats=()
+  if [[ -n "$filter_cat" ]]; then
+    cats=("$filter_cat")
+  else
+    cats=("${CATEGORY_ORDER[@]}")
+  fi
+
+  local -a devices=() labels=()
+  local cat dev stat_str owner group perms status_txt label
+  for cat in "${cats[@]}"; do
+    while IFS= read -r dev; do
+      [[ -z "$dev" ]] && continue
+      stat_str="$(get_device_stat "$dev")"
+      IFS=':' read -r owner group perms <<< "$stat_str"
+      if [[ -r "$dev" && -w "$dev" ]]; then
+        status_txt="rw OK"
+      elif is_user_in_group "$TARGET_USER" "$group"; then
+        status_txt="in group"
+      else
+        status_txt="needs ${group}"
+      fi
+      devices+=("$dev")
+      printf -v label '[%-7s] %-26s %-14s (%s)' "$cat" "$dev" "${owner}:${group}" "$status_txt"
+      labels+=("$label")
+    done < <(scan_category "$cat")
+  done
+
+  if (( ${#devices[@]} == 0 )); then
+    printf '%sNo devices discovered to select.%s\n' "$C_YELLOW" "$C_RESET" >&2
+    exit 1
+  fi
+
+  if has gum && [[ -t 0 && -t 1 ]]; then
+    local -a gum_items=()
+    local i
+    for i in "${!devices[@]}"; do
+      gum_items+=("${labels[$i]}|${devices[$i]}")
     done
-    printf "\n"
+    local picked="" rc=0
+    picked="$(
+      gum choose \
+        --limit=1 \
+        --height=15 \
+        --label-delimiter="|" \
+        --header="Select a device to configure permissions for (${TARGET_USER}):" \
+        "${gum_items[@]}"
+    )" || rc=$?
+    if (( rc != 0 )) || [[ -z "$picked" ]]; then
+      printf '%sSelection cancelled.%s\n' "$C_YELLOW" "$C_RESET"
+      exit 0
+    fi
+    DEVICE="$picked"
+  else
+    printf '%s=== Interactive Device Scanner ===%s\n\n' "$C_BOLD$C_PURPLE" "$C_RESET"
+    local i
+    for i in "${!devices[@]}"; do
+      printf '  %s%2d)%s %s\n' "$C_GREEN" $(( i + 1 )) "$C_RESET" "${labels[$i]}"
+    done
+    printf '\n'
+    local idx=""
+    read -rp "Select device number [1-${#devices[@]}] (or q to quit): " idx || exit 0
+    if [[ "$idx" == "q" || "$idx" == "Q" || -z "$idx" ]]; then
+      printf '%sSelection cancelled.%s\n' "$C_YELLOW" "$C_RESET"
+      exit 0
+    fi
+    if [[ ! "$idx" =~ ^[1-9][0-9]*$ ]] || (( idx > ${#devices[@]} )); then
+      printf '%sInvalid selection: %s%s\n' "$C_RED" "$idx" "$C_RESET" >&2
+      exit 1
+    fi
+    DEVICE="${devices[$(( idx - 1 ))]}"
+  fi
 }
 
-# --- Global State & Persona Text ---
-declare -A TEXT # This will hold the text for the chosen persona
+show_current_groups() {
+  local user="$1"
+  printf '\n%sCurrent groups for user '\''%s'\'':%s\n' "$C_BOLD$C_CYAN" "$user" "$C_RESET"
+  local g
+  while IFS= read -r g; do
+    [[ -z "$g" ]] && continue
+    if [[ "$user" == "${USER:-}" ]] && ! is_group_in_current_session "$g"; then
+      printf '  - %s %s(pending re-login / newgrp)%s\n' "$g" "$C_YELLOW" "$C_RESET"
+    else
+      printf '  - %s\n' "$g"
+    fi
+  done < <(id -nG "$user" | tr ' ' '\n' | sort)
+  printf '\n'
+}
 
-# --- Functions ---
+show_history() {
+  if [[ ! -f "$LOG_FILE" ]]; then
+    printf '%sNo history log found yet (%s).%s\n' "$C_YELLOW" "$LOG_FILE" "$C_RESET"
+    return 0
+  fi
+  printf '%s=== Recent dial History (%s) ===%s\n' "$C_BOLD$C_PURPLE" "$LOG_FILE" "$C_RESET"
+  tail -n 25 "$LOG_FILE"
+}
 
 print_usage() {
   cat <<EOF
-Usage: $0 [options]
+${C_BOLD}Usage:${C_RESET}
+  ${PROG_NAME} [options] [device]
 
-The Enhanced Permissions Facilitator v3.0
+${C_BOLD}Enhanced Permissions Facilitator v4.0${C_RESET}
+Manage Linux device group permissions with auto-discovery and personality.
 
-Manage device permissions with style and personality.
+${C_BOLD}Options:${C_RESET}
+  -p, --persona NAME    Personality: wizard, glados, dm, sassy, sarcastic (random if omitted)
+  -d, --device PATH     Target device path (default: ${DEFAULT_DEVICE})
+  -u, --user USER       User to grant access to (default: ${TARGET_USER})
+  -s, --scan            Interactively scan & select a device (uses gum if available)
+  -l, --list            List discovered devices with owner/group/access status and exit
+      --category CAT    Limit scan/list to: serial, video, audio, input, usb, storage
+  -c, --check           Show current group memberships and exit
+      --history         Show recent dial operation history and exit
+  -y, --yes             Skip confirmation prompt
+  -n, --dry-run         Show what would happen without modifying groups
+      --no-clear        Don't clear the terminal screen
+  -v, --verbose         Enable verbose debug output
+  -h, --help            Show this help message and exit
 
-Options:
-  -p <persona>   Choose personality: wizard, glados, dm, sassy, sarcastic
-                 If omitted, a random one is chosen.
-  -d <device>    Specify device file (e.g., /dev/ttyACM0)
-                 Defaults to "$DEFAULT_DEVICE"
-  -s, --scan     Interactive device scanning and selection
-  -c, --check    Show current group memberships and exit
-  -l, --list     List all available devices and exit
-  -n, --dry-run  Show what would happen without making changes
-  -v, --verbose  Enable verbose output for debugging
-  -h, --help     Show this help message and exit
-
-Examples:
-  $0                          # Use default device with random personality
-  $0 -p wizard -d /dev/video0 # Specific device with wizard personality
-  $0 -s                       # Scan and choose device interactively
-  $0 -c                       # Check current group memberships
-  $0 -n -d /dev/ttyUSB0       # Dry run to see what would happen
+${C_BOLD}Examples:${C_RESET}
+  ${PROG_NAME} -s                              # Scan & interactively pick a device
+  ${PROG_NAME} -s --category serial            # Pick from serial devices only
+  ${PROG_NAME} -p wizard -d /dev/video0        # Grant access to /dev/video0
+  ${PROG_NAME} -n /dev/ttyUSB0                 # Dry run on /dev/ttyUSB0
+  ${PROG_NAME} -l --category video             # List video devices & permissions
+  ${PROG_NAME} -c                              # Check group memberships
 EOF
 }
 
-# Loads the text strings for the selected personality.
 setup_persona() {
   local choice="${1:-}"
-  local personas=("wizard" "glados" "dm" "sassy" "sarcastic")
+  local -a personas=("wizard" "glados" "dm" "sassy" "sarcastic")
 
-  if [ -z "$choice" ]; then
-    choice=${personas[$((RANDOM % ${#personas[@]}))]}
-    printf "${C_YELLOW}No persona specified. The fates have chosen: ${C_BOLD}%s${C_RESET}\n" "$choice"
-    sleep 1
+  if [[ -z "$choice" ]]; then
+    choice="${personas[$(( RANDOM % ${#personas[@]} ))]}"
+    vlog "Randomly selected persona: ${choice}"
   fi
 
-  # --- Persona Text Definitions ---
   declare -A WIZARD_TEXT=(
     [title]="The Oracle of Device Access"
     [author]="A spell by: ShadowHarvy"
@@ -227,16 +316,14 @@ setup_persona() {
     [user_is]="You are known to the spirits as '%s'."
     [initiating_ritual]="We shall now perform the Ritual of Access for user '%s' to group '%s'."
     [sudo_prompt]="This ritual requires great power. Prepare to invoke 'sudo'."
-    [confirm_prompt]="Shall we proceed with the ritual? (y/n): "
+    [confirm_prompt]="Shall we proceed with the ritual? [y/N]: "
     [cancelled]="The ritual is aborted. The spirits are displeased."
     [success]="Success! User '%s' has joined the '%s' fellowship."
-    [logout_notice]="You must rest and meditate (log out and back in) for the changes to be recognized by the spirits."
+    [logout_notice]="Log out and back in (or run 'newgrp %s') for the spirits to recognize your fellowship."
     [failure]="The ritual failed. The arcane energies are in turmoil."
     [conclusion]="The Oracle has spoken. Go now, and create wonders."
-    [already_member]="The spirits whisper that you are already a member of the '%s' fellowship."
-    [scanning_realm]="Scanning the mystical realm for available artifacts..."
+    [already_member]="The spirits whisper that '%s' is already a member of the '%s' fellowship."
     [dry_run]="The Oracle peers into possible futures without disturbing the present..."
-    [checking_fellowship]="Consulting the ancient scrolls of your current fellowships..."
     [no_change_needed]="The cosmic balance is already perfect. No changes are required."
   )
 
@@ -252,16 +339,14 @@ setup_persona() {
     [user_is]="Your user account is: '%s'."
     [initiating_ritual]="Now, initiating the procedure to grant '%s' access to group '%s'."
     [sudo_prompt]="This requires elevated privileges. Prepare for the 'sudo' prompt. Don't mess it up."
-    [confirm_prompt]="Proceed? (y/N): "
+    [confirm_prompt]="Proceed? [y/N]: "
     [cancelled]="Procedure aborted by user. Cowardice noted in your permanent record."
     [success]="Success. User '%s' has been added to group '%s'. Try not to break anything."
-    [logout_notice]="Important: The system changes require you to log out and log back in, or reboot. Do it now."
+    [logout_notice]="Important: Log out and back in (or run 'newgrp %s') for changes to apply. Do it now."
     [failure]="Operation Failed. Perhaps you mistyped your password? Or maybe the system decided you are... *unworthy*."
     [conclusion]="This concludes the assistance protocol. I'll be watching."
-    [already_member]="Interesting. You're already in group '%s'. Did you forget, or are you just testing me?"
-    [scanning_realm]="Scanning available test chambers... I mean, devices... for experimentation purposes."
+    [already_member]="Interesting. '%s' is already in group '%s'. Did you forget, or are you just testing me?"
     [dry_run]="Running simulation mode. No actual changes will be made. How disappointingly safe."
-    [checking_fellowship]="Retrieving your current test group assignments from the database..."
     [no_change_needed]="No action required. The system is already perfectly configured. Unlike your judgment."
   )
 
@@ -277,12 +362,15 @@ setup_persona() {
     [user_is]="You are known in these lands as '%s'."
     [initiating_ritual]="We shall now petition for '%s' to join the '%s' guild."
     [sudo_prompt]="This requires a royal decree. You must present your 'sudo' credentials."
-    [confirm_prompt]="Are you ready to pledge your allegiance? (y/n): "
+    [confirm_prompt]="Are you ready to pledge your allegiance? [y/N]: "
     [cancelled]="You have withdrawn your petition. The guild master is disappointed."
     [success]="Congratulations! User '%s' is now a member of the '%s' guild."
-    [logout_notice]="You must leave the tavern and return (log out and back in) for your new membership to be recognized."
+    [logout_notice]="Leave the tavern and return (log out/in, or run 'newgrp %s') to claim your guild privileges."
     [failure]="Your petition has failed. The royal court is not convinced of your worthiness."
     [conclusion]="Your guild business is concluded. Go forth on your next adventure!"
+    [already_member]="Roll for memory! '%s' is already a sworn member of the '%s' guild."
+    [dry_run]="Consulting the dungeon map in advance — no dice are rolled yet..."
+    [no_change_needed]="Your character sheet already holds the required guild seal."
   )
 
   declare -A SASSY_TEXT=(
@@ -290,19 +378,22 @@ setup_persona() {
     [author]="By: Someone who has better things to do."
     [welcome]="Okay, let's sort out your permissions. This shouldn't take long. Unless you mess it up."
     [analyzing]="Looking for your little device at '%s'. Hope it's actually there."
-    [device_not_found]="And it's not there. Shocker. Did you even plug it in?"
+    [device_not_found]="And it's not there ('%s'). Shocker. Did you even plug it in?"
     [device_found]="Found '%s'. See? Not that hard."
     [finding_group]="Figuring out which group owns this thing..."
     [group_found]="Okay, the group is '%s'."
     [user_is]="And you are, apparently, '%s'."
     [initiating_ritual]="Right, let's add '%s' to the '%s' group. Finally."
     [sudo_prompt]="You'll need to use 'sudo'. Try to type your password correctly the first time."
-    [confirm_prompt]="Are we doing this or what? (y/n): "
+    [confirm_prompt]="Are we doing this or what? [y/N]: "
     [cancelled]="Fine, be that way. Your loss."
     [success]="There. You're in. User '%s' is now in group '%s'."
-    [logout_notice]="Now, you have to log out and back in for this to work. Yes, really."
+    [logout_notice]="Now log out and back in (or run 'newgrp %s') for this to work. Yes, really."
     [failure]="It failed. I'm not surprised. Check the error, I guess."
     [conclusion]="Done. Now if you'll excuse me, I have actual work to do."
+    [already_member]="Uh, '%s' is already in '%s'. You're welcome for checking."
+    [dry_run]="Just pretending, relax — nothing's actually changing."
+    [no_change_needed]="Nothing to fix here. Move along."
   )
 
   declare -A SARCASTIC_TEXT=(
@@ -310,203 +401,234 @@ setup_persona() {
     [author]="Because reading the manual is for other people."
     [welcome]="Oh, you can't access a device? How completely unexpected. Let's see what's wrong."
     [analyzing]="Searching for the elusive device at '%s'. This is thrilling."
-    [device_not_found]="And it's not found. A brilliant start to our journey."
+    [device_not_found]="And '%s' is not found. A brilliant start to our journey."
     [device_found]="What do you know, '%s' actually exists. Progress."
     [finding_group]="Determining the group you're supposed to be in..."
     [group_found]="The group is '%s'. Write that down, there might be a test later."
     [user_is]="And you, the user, are '%s'."
     [initiating_ritual]="Now for the incredibly complex task of adding '%s' to the '%s' group."
     [sudo_prompt]="You'll need 'sudo' for this. I trust you remember your own password."
-    [confirm_prompt]="Shall we proceed with this monumental task? (y/n): "
+    [confirm_prompt]="Shall we proceed with this monumental task? [y/N]: "
     [cancelled]="Aborting. I'm sure you had your reasons."
     [success]="It worked. User '%s' has been added to group '%s'. A true miracle of technology."
-    [logout_notice]="Of course, for this to actually take effect, you need to log out and back in. Don't forget that part."
+    [logout_notice]="For this to actually take effect, log out and back in (or run 'newgrp %s'). Don't forget that part."
     [failure]="It failed. I'm shocked. Shocked, I tell you. Well, not that shocked."
     [conclusion]="The task is complete. I'm sure everything will work perfectly from now on."
+    [already_member]="Plot twist: '%s' is already in group '%s'."
+    [dry_run]="Dry run engaged. Experiencing all the drama with none of the consequences."
+    [no_change_needed]="Everything was already set up. What a productive use of our time."
   )
 
+  local k
   case "$choice" in
-  wizard) for k in "${!WIZARD_TEXT[@]}"; do TEXT["$k"]="${WIZARD_TEXT[$k]}"; done ;;
-  glados) for k in "${!GLADOS_TEXT[@]}"; do TEXT["$k"]="${GLADOS_TEXT[$k]}"; done ;;
-  dm) for k in "${!DM_TEXT[@]}"; do TEXT["$k"]="${DM_TEXT[$k]}"; done ;;
-  sassy) for k in "${!SASSY_TEXT[@]}"; do TEXT["$k"]="${SASSY_TEXT[$k]}"; done ;;
-  sarcastic) for k in "${!SARCASTIC_TEXT[@]}"; do TEXT["$k"]="${SARCASTIC_TEXT[$k]}"; done ;;
-  *)
-    printf "${C_RED}Error: Unknown persona '%s'.${C_RESET}\n" "$choice"
-    print_usage
-    exit 1
-    ;;
+    wizard)    for k in "${!WIZARD_TEXT[@]}";    do TEXT["$k"]="${WIZARD_TEXT[$k]}"; done ;;
+    glados)    for k in "${!GLADOS_TEXT[@]}";    do TEXT["$k"]="${GLADOS_TEXT[$k]}"; done ;;
+    dm)        for k in "${!DM_TEXT[@]}";        do TEXT["$k"]="${DM_TEXT[$k]}"; done ;;
+    sassy)     for k in "${!SASSY_TEXT[@]}";     do TEXT["$k"]="${SASSY_TEXT[$k]}"; done ;;
+    sarcastic) for k in "${!SARCASTIC_TEXT[@]}"; do TEXT["$k"]="${SARCASTIC_TEXT[$k]}"; done ;;
+    *)
+      printf '%sError: Unknown persona '\''%s'\'' (valid: wizard, glados, dm, sassy, sarcastic).%s\n' \
+        "$C_RED" "$choice" "$C_RESET" >&2
+      exit 2
+      ;;
   esac
 }
 
-# Special modes that don't need personas
-handle_special_modes() {
-    if [ "$CHECK_MODE" = true ]; then
-        printf "${C_PURPLE}=== Current Group Memberships ===${C_RESET}\n"
-        show_current_groups "$USER"
-        exit 0
-    fi
-    
-    if [ "$LIST_MODE" = true ]; then
-        printf "${C_PURPLE}=== Available Devices ===${C_RESET}\n"
-        find_device_suggestions ""
-        exit 0
-    fi
-    
-    if [ "$SCAN_MODE" = true ]; then
-        printf "${C_PURPLE}=== Device Scanner ===${C_RESET}\n"
-        printf "${C_YELLOW}Scanning for available devices...${C_RESET}\n\n"
-        find_device_suggestions ""
-        printf "\n${C_CYAN}Please select a device manually using -d <device>${C_RESET}\n"
-        exit 0
-    fi
-}
-
-# --- Main Execution Logic ---
-main() {
-  local persona_choice=""
-  local device="$DEFAULT_DEVICE"
-
-  # Parse arguments (both short and long options)
-  while [[ $# -gt 0 ]]; do
-    case $1 in
-      -p) persona_choice="$2"; shift 2 ;;
-      -d) device="$2"; shift 2 ;;
-      -s|--scan) SCAN_MODE=true; shift ;;
-      -c|--check) CHECK_MODE=true; shift ;;
-      -l|--list) LIST_MODE=true; shift ;;
-      -n|--dry-run) DRY_RUN=true; shift ;;
-      -v|--verbose) VERBOSE=true; shift ;;
-      -h|--help) print_usage; exit 0 ;;
-      --) shift; break ;;
-      -*) printf "Unknown option: %s\n" "$1" >&2; print_usage; exit 1 ;;
-      *) break ;;
+parse_args() {
+  while (( $# > 0 )); do
+    case "$1" in
+      -p|--persona)
+        [[ $# -ge 2 ]] || { printf '%sError: %s requires a persona name.%s\n' "$C_RED" "$1" "$C_RESET" >&2; exit 2; }
+        PERSONA_CHOICE="$2"
+        shift 2
+        ;;
+      -d|--device)
+        [[ $# -ge 2 ]] || { printf '%sError: %s requires a device path.%s\n' "$C_RED" "$1" "$C_RESET" >&2; exit 2; }
+        DEVICE="$2"
+        shift 2
+        ;;
+      -u|--user)
+        [[ $# -ge 2 ]] || { printf '%sError: %s requires a username.%s\n' "$C_RED" "$1" "$C_RESET" >&2; exit 2; }
+        TARGET_USER="$2"
+        shift 2
+        ;;
+      --category)
+        [[ $# -ge 2 ]] || { printf '%sError: --category requires a category name.%s\n' "$C_RED" "$C_RESET" >&2; exit 2; }
+        case "$2" in
+          serial|video|audio|input|usb|storage) FILTER_CATEGORY="$2" ;;
+          *) printf '%sError: Invalid category '\''%s'\'' (serial, video, audio, input, usb, storage).%s\n' "$C_RED" "$2" "$C_RESET" >&2; exit 2 ;;
+        esac
+        shift 2
+        ;;
+      -s|--scan)     SCAN_MODE=true; shift ;;
+      -c|--check)    CHECK_MODE=true; shift ;;
+      -l|--list)     LIST_MODE=true; shift ;;
+      --history)     HISTORY_MODE=true; shift ;;
+      -y|--yes)      AUTO_YES=true; shift ;;
+      -n|--dry-run)  DRY_RUN=true; shift ;;
+      --no-clear)    NO_CLEAR=true; shift ;;
+      -v|--verbose)  VERBOSE=true; shift ;;
+      -h|--help)     print_usage; exit 0 ;;
+      --)            shift; [[ $# -ge 1 ]] && DEVICE="$1"; break ;;
+      -*)
+        printf '%sUnknown option: %s (try '\''%s --help'\'')%s\n' "$C_RED" "$1" "$PROG_NAME" "$C_RESET" >&2
+        exit 2
+        ;;
+      *)
+        DEVICE="$1"
+        shift
+        ;;
     esac
   done
+}
 
-  # Handle special modes first
-  handle_special_modes
-  
-  setup_persona "$persona_choice"
+main() {
+  parse_args "$@"
 
-  clear
-  cat <<EOF
-====================================================================
-${C_PURPLE}${TEXT[title]}${C_RESET}
-${TEXT[author]}
-====================================================================
-EOF
-
-  if [ "$DRY_RUN" = true ]; then
-    printf "\n${C_YELLOW}[DRY RUN MODE] - No actual changes will be made${C_RESET}\n"
-    if [ -n "${TEXT[dry_run]:-}" ]; then
-      printf "${C_GREEN}%s${C_RESET}\n\n" "${TEXT[dry_run]}"
-    fi
-  else
-    printf "\n${C_GREEN}%s${C_RESET}\n\n" "${TEXT[welcome]}"
-  fi
-  sleep 1
-
-  printf -- "-> "
-  printf "${TEXT[analyzing]}" "$device"
-  printf "\n"
-
-  if [ ! -e "$device" ]; then
-    printf "${C_RED}"
-    printf "${TEXT[device_not_found]}" "$device"
-    printf "${C_RESET}\n" >&2
-    
-    # Offer suggestions when device not found
-    find_device_suggestions "$device"
+  if ! id "$TARGET_USER" >/dev/null 2>&1; then
+    printf '%sError: User '\''%s'\'' does not exist.%s\n' "$C_RED" "$TARGET_USER" "$C_RESET" >&2
     exit 1
   fi
-  
-  vlog "Device found: $device"
-  printf "   ${C_GREEN}"
-  printf "${TEXT[device_found]}" "$device"
-  printf "${C_RESET}\n"
 
-  printf -- "-> "
-  printf "${TEXT[finding_group]}"
-  printf "\n"
-
-  local DEVICE_GROUP
-  DEVICE_GROUP=$(ls -l "$device" | awk '{print $4}')
-  
-  vlog "Device group: $DEVICE_GROUP"
-  printf "   ${C_GREEN}"
-  printf "${TEXT[group_found]}" "$DEVICE_GROUP"
-  printf "${C_RESET}\n"
-
-  printf "   ${C_GREEN}"
-  printf "${TEXT[user_is]}" "$USER"
-  printf "${C_RESET}\n"
-
-  # Check if user is already in the group
-  if is_user_in_group "$USER" "$DEVICE_GROUP"; then
-    printf "\n${C_YELLOW}"
-    if [ -n "${TEXT[already_member]:-}" ]; then
-      printf "${TEXT[already_member]}" "$DEVICE_GROUP"
-    else
-      printf "User '%s' is already a member of group '%s'." "$USER" "$DEVICE_GROUP"
-    fi
-    printf "${C_RESET}\n"
-    
-    if [ -n "${TEXT[no_change_needed]:-}" ]; then
-      printf "\n${C_GREEN}%s${C_RESET}\n" "${TEXT[no_change_needed]}"
-    fi
-    
-    log_operation "check" "$device" "$DEVICE_GROUP" "already_member"
-    printf "\n${C_PURPLE}*** "
-    printf "${TEXT[conclusion]}"
-    printf " ***${C_RESET}\n\n"
+  if [[ "$CHECK_MODE" == true ]]; then
+    printf '%s=== Current Group Memberships ===%s\n' "$C_BOLD$C_PURPLE" "$C_RESET"
+    show_current_groups "$TARGET_USER"
     exit 0
   fi
 
-  sleep 1
+  if [[ "$HISTORY_MODE" == true ]]; then
+    show_history
+    exit 0
+  fi
 
-  printf "\n"
-  if [ "$DRY_RUN" = true ]; then
-    printf "${C_YELLOW}[DRY RUN]${C_RESET} Would add user '%s' to group '%s'\n" "$USER" "$DEVICE_GROUP"
-    log_operation "dry_run" "$device" "$DEVICE_GROUP" "simulated"
+  if [[ "$LIST_MODE" == true ]]; then
+    printf '%s=== Available Devices ===%s\n' "$C_BOLD$C_PURPLE" "$C_RESET"
+    print_device_list "$FILTER_CATEGORY"
+    printf '\n'
+    exit 0
+  fi
+
+  if [[ "$SCAN_MODE" == true ]]; then
+    interactive_select_device "$FILTER_CATEGORY"
+  fi
+
+  if [[ -z "$DEVICE" ]]; then
+    DEVICE="$DEFAULT_DEVICE"
+  fi
+
+  setup_persona "$PERSONA_CHOICE"
+
+  safe_clear
+  cat <<EOF
+====================================================================
+${C_BOLD}${C_PURPLE}${TEXT[title]}${C_RESET}
+${C_DIM}${TEXT[author]}${C_RESET}
+====================================================================
+EOF
+
+  if [[ "$DRY_RUN" == true ]]; then
+    printf '\n%s[DRY RUN MODE] - No actual changes will be made%s\n' "$C_YELLOW" "$C_RESET"
+    printf '%s%s%s\n\n' "$C_GREEN" "${TEXT[dry_run]}" "$C_RESET"
   else
-    printf "${TEXT[initiating_ritual]}" "$USER" "$DEVICE_GROUP"
-    printf "\n"
-    printf "${C_YELLOW}%s${C_RESET}\n" "${TEXT[sudo_prompt]}"
+    printf '\n%s%s%s\n\n' "$C_GREEN" "${TEXT[welcome]}" "$C_RESET"
+  fi
 
-    local CONFIRM
-    read -rp "$(printf "${TEXT[confirm_prompt]}")" CONFIRM
-    if [[ "$CONFIRM" != "y" && "$CONFIRM" != "Y" ]]; then
-      printf "\n${C_YELLOW}%s${C_RESET}\n" "${TEXT[cancelled]}"
-      log_operation "add_to_group" "$device" "$DEVICE_GROUP" "cancelled"
-      exit 0
+  printf -- '-> '
+  # shellcheck disable=SC2059
+  printf "${TEXT[analyzing]}\n" "$DEVICE"
+
+  if [[ ! -e "$DEVICE" ]]; then
+    printf '%s' "$C_RED" >&2
+    # shellcheck disable=SC2059
+    printf "${TEXT[device_not_found]}\n" "$DEVICE" >&2
+    printf '%s' "$C_RESET" >&2
+    printf '\n%sAvailable devices you can target with -d or -s:%s\n' "$C_YELLOW" "$C_RESET"
+    print_device_list "$FILTER_CATEGORY"
+    printf '\n'
+    exit 1
+  fi
+
+  local stat_str dev_owner dev_group dev_perms
+  stat_str="$(get_device_stat "$DEVICE")"
+  IFS=':' read -r dev_owner dev_group dev_perms <<< "$stat_str"
+
+  vlog "Resolved stat (following symlinks): owner=${dev_owner} group=${dev_group} perms=${dev_perms}"
+  printf '   %s' "$C_GREEN"
+  # shellcheck disable=SC2059
+  printf "${TEXT[device_found]}" "$DEVICE"
+  printf ' %s(%s, %s:%s)%s\n' "$C_DIM" "$dev_perms" "$dev_owner" "$dev_group" "$C_RESET"
+
+  printf -- '-> %s\n' "${TEXT[finding_group]}"
+  printf '   %s' "$C_GREEN"
+  # shellcheck disable=SC2059
+  printf "${TEXT[group_found]}\n" "$dev_group"
+  printf '   '
+  # shellcheck disable=SC2059
+  printf "${TEXT[user_is]}%s\n" "$TARGET_USER" "$C_RESET"
+
+  # Safety guard: never add a regular user to the 'root' group!
+  if [[ "$dev_group" == "root" ]]; then
+    printf '\n%s[SAFETY BLOCK]%s Device '\''%s'\'' is owned by group '\''root'\''.\n' "$C_BOLD$C_RED" "$C_RESET" "$DEVICE" >&2
+    printf '%sRefusing to add user '\''%s'\'' to the '\''root'\'' group.%s\n' "$C_YELLOW" "$TARGET_USER" "$C_RESET" >&2
+    printf '%sTip:%s Create a udev rule in /etc/udev/rules.d/ assigning a non-root group (e.g. uucp, plugdev, video) or TAG+="uaccess".\n' "$C_CYAN" "$C_RESET" >&2
+    log_operation "blocked_root_group" "$DEVICE" "$dev_group" "refused"
+    exit 1
+  fi
+
+  if is_user_in_group "$TARGET_USER" "$dev_group"; then
+    printf '\n%s' "$C_YELLOW"
+    # shellcheck disable=SC2059
+    printf "${TEXT[already_member]}%s\n" "$TARGET_USER" "$dev_group" "$C_RESET"
+
+    if [[ "$TARGET_USER" == "${USER:-}" ]] && ! is_group_in_current_session "$dev_group"; then
+      printf '%sNote:%s Group '\''%s'\'' is assigned to your account, but not active in this shell yet — run '\''newgrp %s'\'' or log out/in.\n' \
+        "$C_CYAN" "$C_RESET" "$dev_group" "$dev_group"
+    else
+      printf '%s%s%s\n' "$C_GREEN" "${TEXT[no_change_needed]}" "$C_RESET"
     fi
 
-    printf "\n"
-    vlog "Executing: sudo usermod -a -G $DEVICE_GROUP $USER"
-    sudo usermod -a -G "$DEVICE_GROUP" "$USER"
-    local EXIT_STATUS=$?
+    log_operation "check" "$DEVICE" "$dev_group" "already_member"
+    printf '\n%s*** %s ***%s\n\n' "$C_PURPLE" "${TEXT[conclusion]}" "$C_RESET"
+    exit 0
+  fi
 
-    if [ $EXIT_STATUS -eq 0 ]; then
-      printf "\n${C_GREEN}"
-      printf "${TEXT[success]}" "$USER" "$DEVICE_GROUP"
-      printf "${C_RESET}\n"
-      printf "\n${C_YELLOW}%s${C_RESET}\n" "${TEXT[logout_notice]}"
-      log_operation "add_to_group" "$device" "$DEVICE_GROUP" "success"
+  printf '\n'
+  if [[ "$DRY_RUN" == true ]]; then
+    printf '%s[DRY RUN]%s Would run: sudo usermod -aG %q %q\n' "$C_YELLOW" "$C_RESET" "$dev_group" "$TARGET_USER"
+    log_operation "dry_run" "$DEVICE" "$dev_group" "simulated"
+  else
+    # shellcheck disable=SC2059
+    printf "${TEXT[initiating_ritual]}\n" "$TARGET_USER" "$dev_group"
+    printf '%s%s%s\n' "$C_YELLOW" "${TEXT[sudo_prompt]}" "$C_RESET"
+
+    if [[ "$AUTO_YES" == false ]]; then
+      local confirm=""
+      read -rp "${TEXT[confirm_prompt]}" confirm || true
+      if [[ ! "$confirm" =~ ^[yY]([eE][sS])?$ ]]; then
+        printf '\n%s%s%s\n' "$C_YELLOW" "${TEXT[cancelled]}" "$C_RESET"
+        log_operation "add_to_group" "$DEVICE" "$dev_group" "cancelled"
+        exit 0
+      fi
+    fi
+
+    printf '\n'
+    vlog "Executing: sudo usermod -aG ${dev_group} ${TARGET_USER}"
+    if sudo usermod -aG "$dev_group" "$TARGET_USER"; then
+      printf '\n%s' "$C_GREEN"
+      # shellcheck disable=SC2059
+      printf "${TEXT[success]}%s\n" "$TARGET_USER" "$dev_group" "$C_RESET"
+      printf '\n%s' "$C_YELLOW"
+      # shellcheck disable=SC2059
+      printf "${TEXT[logout_notice]}%s\n" "$dev_group" "$C_RESET"
+      log_operation "add_to_group" "$DEVICE" "$dev_group" "success"
     else
-      printf "\n${C_RED}"
-      printf "${TEXT[failure]}"
-      printf "${C_RESET}\n"
-      log_operation "add_to_group" "$device" "$DEVICE_GROUP" "failed"
+      printf '\n%s%s%s\n' "$C_RED" "${TEXT[failure]}" "$C_RESET" >&2
+      log_operation "add_to_group" "$DEVICE" "$dev_group" "failed"
+      exit 1
     fi
   fi
 
-  printf "\n${C_PURPLE}*** "
-  printf "${TEXT[conclusion]}"
-  printf " ***${C_RESET}\n\n"
+  printf '\n%s*** %s ***%s\n\n' "$C_PURPLE" "${TEXT[conclusion]}" "$C_RESET"
 }
 
-# --- Script Entry Point ---
 main "$@"
-
-exit 0
