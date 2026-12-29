@@ -23,6 +23,7 @@ DRY_RUN=false
 VERBOSE=false
 QUIET=false
 GROUPED=false
+INSTALL_DEPS=false
 
 # Colors (TTY-aware, respects NO_COLOR)
 if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
@@ -71,11 +72,14 @@ ${C_BOLD}Options:${C_RESET}
   -t, --timeout SEC      Timeout per jadx pass in seconds (default: ${JADX_TIMEOUT})
   -j, --jobs N           Thread count for jadx (default: ${JADX_JOBS})
   -n, --dry-run          Preview APKs, target folders, and commands without running
+  -I, --install-deps     Install required tools (java, unzip, apktool, jadx) and exit
+                         (or continue decompiling if APK paths are also supplied)
   -v, --verbose          Show full tool output (instead of hiding behind logs)
   -q, --quiet            Minimal output (errors & warnings only)
   -h, --help             Show this help message
 
 ${C_BOLD}Examples:${C_RESET}
+  ${PROG_NAME} --install-deps               # Install java, unzip, apktool, and jadx
   ${PROG_NAME}                              # Decompile all *.apk in current directory
   ${PROG_NAME} app.apk -o ./out --grouped   # Neat ./out/app/{apktool,jadx,dex}
   ${PROG_NAME} --only jadx --no-deobf *.apk # Fast Java source only
@@ -163,13 +167,120 @@ check_tools() {
   fi
 
   if [[ "$missing_any" == true ]]; then
-    info "Tip: install missing Android decompilers with install-decompilers.sh"
+    info "Tip: run '${PROG_NAME} --install-deps' to install missing tools automatically."
   fi
 
   if [[ "$any_enabled" == false ]]; then
     err "No usable decompilation tools available for the selected steps."
     exit 1
   fi
+}
+
+run_install_cmd() {
+  if [[ "$DRY_RUN" == true ]]; then
+    printf '%b  [DRY-RUN]%b' "$C_CYAN" "$C_RESET"
+    printf ' %q' "$@"
+    printf '\n'
+    return 0
+  fi
+  "$@"
+}
+
+install_deps() {
+  info "Checking required APK decompilation tools (java, unzip, apktool, jadx)..."
+
+  local need_java=false need_unzip=false need_apktool=false need_jadx=false
+  has java    && ok "java: $(command -v java)"       || { warn "java: missing"; need_java=true; }
+  has unzip   && ok "unzip: $(command -v unzip)"     || { warn "unzip: missing"; need_unzip=true; }
+  has apktool && ok "apktool: $(command -v apktool)" || { warn "apktool: missing"; need_apktool=true; }
+  has jadx    && ok "jadx: $(command -v jadx)"       || { warn "jadx: missing"; need_jadx=true; }
+
+  if [[ "$need_java" == false && "$need_unzip" == false && "$need_apktool" == false && "$need_jadx" == false ]]; then
+    ok "All required tools are already installed!"
+    return 0
+  fi
+
+  if has paru || has yay || has pacman; then
+    local -a arch_pkgs=()
+    [[ "$need_java" == true ]]    && arch_pkgs+=(jdk-openjdk)
+    [[ "$need_unzip" == true ]]   && arch_pkgs+=(unzip)
+    [[ "$need_apktool" == true ]] && arch_pkgs+=(android-apktool)
+    [[ "$need_jadx" == true ]]    && arch_pkgs+=(jadx)
+
+    local helper=""
+    for h in paru yay; do
+      if has "$h"; then
+        helper="$h"
+        break
+      fi
+    done
+
+    if [[ -n "$helper" ]]; then
+      if [[ "$EUID" -eq 0 && "$DRY_RUN" == false ]]; then
+        err "Do not run ${helper} as root — re-run as a normal user (sudo will be prompted)."
+        return 1
+      fi
+      info "Installing packages via ${helper}: ${arch_pkgs[*]}"
+      run_install_cmd "$helper" -S --needed "${arch_pkgs[@]}"
+    else
+      info "Installing packages via pacman: ${arch_pkgs[*]}"
+      run_install_cmd sudo pacman -S --needed "${arch_pkgs[@]}"
+    fi
+  elif has apt-get; then
+    local -a apt_pkgs=()
+    [[ "$need_java" == true ]]    && apt_pkgs+=(default-jre-headless)
+    [[ "$need_unzip" == true ]]   && apt_pkgs+=(unzip)
+    [[ "$need_apktool" == true ]] && apt_pkgs+=(apktool)
+    if (( ${#apt_pkgs[@]} > 0 )); then
+      info "Installing packages via apt-get: ${apt_pkgs[*]}"
+      run_install_cmd sudo apt-get update
+      run_install_cmd sudo apt-get install -y "${apt_pkgs[@]}"
+    fi
+    if [[ "$need_jadx" == true ]]; then
+      warn "jadx may not be in default apt repos — download from https://github.com/skylot/jadx/releases if unavailable."
+    fi
+  elif has dnf; then
+    local -a dnf_pkgs=()
+    [[ "$need_java" == true ]]    && dnf_pkgs+=(java-latest-openjdk-headless)
+    [[ "$need_unzip" == true ]]   && dnf_pkgs+=(unzip)
+    [[ "$need_apktool" == true ]] && dnf_pkgs+=(apktool)
+    if (( ${#dnf_pkgs[@]} > 0 )); then
+      info "Installing packages via dnf: ${dnf_pkgs[*]}"
+      run_install_cmd sudo dnf install -y "${dnf_pkgs[@]}"
+    fi
+    if [[ "$need_jadx" == true ]]; then
+      warn "jadx is not in default Fedora repos — download from https://github.com/skylot/jadx/releases."
+    fi
+  elif has brew; then
+    local -a brew_pkgs=()
+    [[ "$need_java" == true ]]    && brew_pkgs+=(openjdk)
+    [[ "$need_apktool" == true ]] && brew_pkgs+=(apktool)
+    [[ "$need_jadx" == true ]]    && brew_pkgs+=(jadx)
+    if (( ${#brew_pkgs[@]} > 0 )); then
+      info "Installing packages via Homebrew: ${brew_pkgs[*]}"
+      run_install_cmd brew install "${brew_pkgs[@]}"
+    fi
+  else
+    err "No supported package manager (paru, yay, pacman, apt-get, dnf, brew) detected."
+    info "Install manually: java (OpenJDK), unzip, apktool, and jadx (https://github.com/skylot/jadx)."
+    return 1
+  fi
+
+  if [[ "$DRY_RUN" == true ]]; then
+    info "Dry run complete — no packages were installed."
+    return 0
+  fi
+
+  local missing_after=0
+  for tool in java unzip apktool jadx; do
+    if has "$tool"; then
+      ok "Verified ${tool}: $(command -v "$tool")"
+    else
+      err "Still missing after install: ${tool}"
+      missing_after=$(( missing_after + 1 ))
+    fi
+  done
+  (( missing_after == 0 ))
 }
 
 # Resolve target output path for a step
@@ -361,6 +472,7 @@ parse_args() {
         shift 2
         ;;
       -n|--dry-run)      DRY_RUN=true; shift ;;
+      -I|--install-deps) INSTALL_DEPS=true; shift ;;
       -v|--verbose)      VERBOSE=true; shift ;;
       -q|--quiet)        QUIET=true; shift ;;
       -h|--help)         usage; exit 0 ;;
@@ -382,6 +494,15 @@ main() {
 
   if [[ "$QUIET" == false ]]; then
     printf '%b=== APK Decompiler ===%b\n' "$C_BOLD$C_GREEN" "$C_RESET"
+  fi
+
+  if [[ "$INSTALL_DEPS" == true ]]; then
+    install_deps
+    # If user ran `--install-deps` with no APK paths, exit cleanly after installing
+    if (( ${#INPUT_PATHS[@]} == 0 )); then
+      exit 0
+    fi
+    printf '\n'
   fi
 
   collect_apks "${INPUT_PATHS[@]}"
