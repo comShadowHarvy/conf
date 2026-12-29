@@ -1,150 +1,619 @@
 #!/usr/bin/env python3
-"""USB device ejector with helpful error messages."""
+"""
+usb-eject — Safe, interactive USB storage unmounter & power-off utility.
 
+Features:
+- Accurate lsblk JSON tree discovery (partitions, LUKS/crypt, LVM)
+- Hard safety refusal for system/OS disks (/, /boot, /home, /usr, /var)
+- Accepts index, disk (sda), partition (sda1), label, or mountpoint
+- Interactive picker (gum or numbered menu) when run with no arguments
+- Flushes write buffers (sync), unmounts deepest-first, locks LUKS, powers off
+- Real busy-mountpoint diagnostics via fuser/lsof + optional --kill recovery
+- Supports --list, --all, --unmount-only, --dry-run, --json
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
 import subprocess
 import sys
-import os
-import re
+import time
+from typing import Any, Dict, List, Optional, Tuple
 
-def get_block_devices():
-    """Get list of removable USB block devices."""
+try:
+    from rich.console import Console
+    from rich.table import Table
+    HAS_RICH = True
+except ImportError:
+    HAS_RICH = False
+
+console = Console() if HAS_RICH else None
+
+CRITICAL_MOUNTS = {"/", "/boot", "/boot/efi", "/efi", "/home", "/usr", "/var", "/etc", "/nix"}
+
+
+# --- Helpers -----------------------------------------------------------------
+
+def _clean(val: Optional[str]) -> str:
+    return str(val).strip() if val is not None else ""
+
+
+def human_size(size_bytes: int) -> str:
+    if size_bytes <= 0:
+        return "0 B"
+    units = ("B", "KiB", "MiB", "GiB", "TiB")
+    val = float(size_bytes)
+    idx = 0
+    while val >= 1024.0 and idx < len(units) - 1:
+        val /= 1024.0
+        idx += 1
+    if idx == 0:
+        return f"{int(val)} B"
+    return f"{val:.2f} {units[idx]}" if val < 10 else f"{val:.1f} {units[idx]}"
+
+
+def read_usb_link(disk_name: str) -> str:
+    block = Path("/sys/block") / disk_name
+    if not block.exists():
+        return "USB"
     try:
-        result = subprocess.run(
-            ["lsblk", "-dno", "NAME,SIZE,TRAN,MODEL", "-e", "7"],
-            capture_output=True, text=True
-        )
-        devices = []
-        for line in result.stdout.strip().split('\n'):
-            parts = line.split(None, 3)
-            if len(parts) >= 2:
-                name = parts[0]
-                size = parts[1]
-                transport = parts[2] if len(parts) > 2 else ""
-                model = parts[3] if len(parts) > 3 else ""
-                if transport in ("usb", "sata", "scsi") or "usb" in model.lower():
-                    devices.append({
-                        "name": name,
-                        "path": f"/dev/{name}",
-                        "size": size,
-                        "model": model.strip()
-                    })
-        return devices
-    except FileNotFoundError:
-        return []
-
-def get_mounted_partitions(device_name):
-    """Get list of mounted partitions for a device."""
-    try:
-        result = subprocess.run(
-            ["mount"],
-            capture_output=True, text=True
-        )
-        parts = []
-        for line in result.stdout.split('\n'):
-            if f"/dev/{device_name}" in line and "type" in line:
-                parts.append(line.split()[0])
-        return parts
-    except Exception:
-        return []
-
-def get_device_users(device_path):
-    """Find processes using the device."""
-    try:
-        result = subprocess.run(
-            ["lsof", device_path],
-            capture_output=True, text=True
-        )
-        lines = result.stdout.strip().split('\n')
-        if len(lines) > 1:
-            return lines[1:]
-        return []
-    except FileNotFoundError:
-        return []
-
-def eject_device(device):
-    """Attempt to eject a device and return result with explanation."""
-    device_path = device["path"]
-    device_name = device["name"]
-
-    mounted_parts = get_mounted_partitions(device_name)
-    if mounted_parts:
-        print(f"Unmounting {len(mounted_parts)} partition(s)...")
-        for part in mounted_parts:
-            result = subprocess.run(
-                ["udisksctl", "unmount", "-b", part],
-                capture_output=True, text=True
-            )
-            if result.returncode != 0:
-                return False, f"Failed to unmount {part}: {result.stderr.strip()}"
-
-    result = subprocess.run(
-        ["udisksctl", "unmount", "-b", device_path],
-        capture_output=True, text=True
-    )
-    if result.returncode != 0 and "not mounted" not in result.stderr.lower():
+        resolved = block.resolve()
+        for parent in (resolved, *resolved.parents):
+            spd_file = parent / "speed"
+            if spd_file.is_file():
+                spd = _clean(spd_file.read_text(errors="ignore"))
+                ver_file = parent / "version"
+                ver = _clean(ver_file.read_text(errors="ignore")) if ver_file.is_file() else ""
+                bits = []
+                if ver:
+                    bits.append(f"USB {ver}")
+                if spd:
+                    try:
+                        mbps = int(float(spd))
+                        bits.append(f"{mbps / 1000:g} Gbps" if mbps >= 1000 else f"{mbps} Mbps")
+                    except ValueError:
+                        bits.append(f"{spd} Mbps")
+                return " · ".join(bits) if bits else "USB"
+    except OSError:
         pass
+    return "USB"
 
-    result = subprocess.run(
-        ["udisksctl", "power-off", "-b", device_path],
-        capture_output=True, text=True
+
+def _extract_mountpoints(node: Dict[str, Any]) -> List[str]:
+    mps: List[str] = []
+    raw = node.get("mountpoints")
+    if isinstance(raw, list):
+        for m in raw:
+            if m:
+                mps.append(str(m))
+    mp = node.get("mountpoint")
+    if mp and str(mp) not in mps:
+        mps.append(str(mp))
+    return mps
+
+
+# --- Device Discovery (lsblk JSON) -------------------------------------------
+
+def get_lsblk_tree() -> List[Dict[str, Any]]:
+    cols = "NAME,KNAME,TYPE,SIZE,TRAN,RM,HOTPLUG,MODEL,VENDOR,LABEL,FSTYPE,MOUNTPOINT,MOUNTPOINTS"
+    cmd = ["lsblk", "-J", "-b", "-o", cols]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        return json.loads(res.stdout).get("blockdevices", [])
+    except FileNotFoundError:
+        print("Error: 'lsblk' not found.", file=sys.stderr)
+        sys.exit(1)
+    except subprocess.CalledProcessError:
+        # Fallback for older lsblk lacking MOUNTPOINTS or HOTPLUG
+        fb = ["lsblk", "-J", "-b", "-o", "NAME,KNAME,TYPE,SIZE,TRAN,RM,MODEL,VENDOR,LABEL,FSTYPE,MOUNTPOINT"]
+        res = subprocess.run(fb, capture_output=True, text=True, check=True)
+        return json.loads(res.stdout).get("blockdevices", [])
+
+
+def _collect_nodes_postorder(
+    node: Dict[str, Any], parent_path: Optional[str] = None
+) -> List[Dict[str, Any]]:
+    """Collect descendant nodes deepest-first (post-order) for safe teardown."""
+    dev_type = _clean(node.get("type"))
+    name = _clean(node.get("name"))
+    kname = _clean(node.get("kname")) or name
+    dev_path = f"/dev/mapper/{name}" if dev_type in ("crypt", "lvm") and os.path.exists(f"/dev/mapper/{name}") else f"/dev/{kname}"
+
+    out: List[Dict[str, Any]] = []
+    for child in node.get("children") or []:
+        out.extend(_collect_nodes_postorder(child, parent_path=dev_path))
+
+    out.append({
+        "name": name,
+        "kname": kname,
+        "dev_path": dev_path,
+        "parent_path": parent_path,
+        "type": dev_type,
+        "size": int(node.get("size") or 0),
+        "fstype": _clean(node.get("fstype")),
+        "label": _clean(node.get("label")),
+        "mountpoints": _extract_mountpoints(node),
+    })
+    return out
+
+
+def discover_ejectable_devices(include_sata: bool = False) -> List[Dict[str, Any]]:
+    """Discover safe-to-eject USB (and optionally hotplug SATA) block disks."""
+    devices: List[Dict[str, Any]] = []
+    for disk in get_lsblk_tree():
+        if disk.get("type") != "disk":
+            continue
+
+        tran = _clean(disk.get("tran")).lower()
+        hotplug = bool(disk.get("hotplug"))
+        rm = bool(disk.get("rm"))
+        name = _clean(disk.get("name"))
+
+        is_usb = tran == "usb"
+        is_allowed_sata = include_sata and tran in ("sata", "scsi") and (hotplug or rm)
+        if not (is_usb or is_allowed_sata):
+            continue
+
+        nodes = _collect_nodes_postorder(disk)
+        all_mounts: List[str] = []
+        labels: List[str] = []
+        part_names: List[str] = []
+        has_critical = False
+        has_swap = False
+        has_crypt = False
+
+        for n in nodes:
+            part_names.append(n["name"])
+            if n["label"] and n["label"] not in labels:
+                labels.append(n["label"])
+            if n["type"] == "crypt":
+                has_crypt = True
+            for mp in n["mountpoints"]:
+                if mp == "[SWAP]":
+                    has_swap = True
+                else:
+                    all_mounts.append(mp)
+                    if mp in CRITICAL_MOUNTS:
+                        has_critical = True
+
+        # Never expose an OS/system disk as ejectable!
+        if has_critical:
+            continue
+
+        vendor = _clean(disk.get("vendor"))
+        model = _clean(disk.get("model"))
+        display_model = f"{vendor} {model}".strip() or "USB Storage Device"
+
+        devices.append({
+            "name": name,
+            "path": f"/dev/{name}",
+            "size": int(disk.get("size") or 0),
+            "size_human": human_size(int(disk.get("size") or 0)),
+            "tran": tran or "usb",
+            "link": read_usb_link(name) if is_usb else tran.upper(),
+            "model": display_model,
+            "labels": labels,
+            "mountpoints": all_mounts,
+            "part_names": part_names,
+            "has_swap": has_swap,
+            "has_crypt": has_crypt,
+            "nodes": nodes,  # deepest-first teardown order
+        })
+
+    return devices
+
+
+# --- Busy Diagnostics --------------------------------------------------------
+
+def find_blocking_processes(mountpoints: List[str], dev_paths: List[str]) -> List[Dict[str, str]]:
+    """Find processes keeping mountpoints or device nodes busy via fuser / lsof."""
+    blockers: Dict[str, Dict[str, str]] = {}
+
+    if shutil.which("lsof"):
+        for mp in mountpoints:
+            try:
+                res = subprocess.run(
+                    ["lsof", "+f", "--", mp],
+                    capture_output=True, text=True, timeout=5,
+                )
+                for line in res.stdout.splitlines()[1:]:
+                    cols = line.split(None, 8)
+                    if len(cols) >= 3:
+                        pid = cols[1]
+                        blockers[pid] = {
+                            "pid": pid,
+                            "cmd": cols[0],
+                            "user": cols[2],
+                            "target": cols[8] if len(cols) > 8 else mp,
+                        }
+            except Exception:
+                pass
+        for dp in dev_paths:
+            try:
+                res = subprocess.run(
+                    ["lsof", dp],
+                    capture_output=True, text=True, timeout=5,
+                )
+                for line in res.stdout.splitlines()[1:]:
+                    cols = line.split(None, 8)
+                    if len(cols) >= 3 and cols[1] not in blockers:
+                        blockers[cols[1]] = {
+                            "pid": cols[1],
+                            "cmd": cols[0],
+                            "user": cols[2],
+                            "target": dp,
+                        }
+            except Exception:
+                pass
+
+    if not blockers and shutil.which("fuser"):
+        for mp in mountpoints:
+            try:
+                # fuser -vm prints human info to stderr and PIDs to stdout
+                res = subprocess.run(
+                    ["fuser", "-vm", mp],
+                    capture_output=True, text=True, timeout=5,
+                )
+                combined = (res.stdout + "\n" + res.stderr).splitlines()
+                for line in combined:
+                    parts = line.split()
+                    # Format: [mountpoint] USER PID ACCESS COMMAND
+                    for idx, tok in enumerate(parts):
+                        if tok.isdigit() and idx >= 1 and idx + 2 < len(parts):
+                            pid = tok
+                            blockers[pid] = {
+                                "pid": pid,
+                                "user": parts[idx - 1],
+                                "cmd": parts[idx + 2],
+                                "target": mp,
+                            }
+                            break
+            except Exception:
+                pass
+
+    return list(blockers.values())
+
+
+def kill_blocking_processes(mountpoints: List[str], blockers: List[Dict[str, str]], assume_yes: bool) -> bool:
+    if not blockers:
+        return False
+    print("\nProcesses holding the device busy:")
+    for b in blockers:
+        print(f"  PID {b['pid']:>6}  {b['user']:<10}  {b['cmd']:<18}  {b['target']}")
+
+    if not assume_yes:
+        if not sys.stdin.isatty():
+            return False
+        ans = input("Terminate these process(es) with SIGTERM and retry unmount? [y/N]: ").strip().lower()
+        if not ans.startswith("y"):
+            return False
+
+    killed_any = False
+    for b in blockers:
+        try:
+            os.kill(int(b["pid"]), 15)  # SIGTERM
+            killed_any = True
+        except (OSError, ValueError):
+            pass
+
+    if not killed_any and shutil.which("fuser"):
+        for mp in mountpoints:
+            subprocess.run(["fuser", "-km", "-TERM", mp], capture_output=True)
+            killed_any = True
+
+    if killed_any:
+        time.sleep(0.8)
+    return killed_any
+
+
+# --- Eject Sequence ----------------------------------------------------------
+
+def _run_cmd(cmd: List[str], dry_run: bool) -> Tuple[int, str, str]:
+    if dry_run:
+        print(f"  [dry-run] {' '.join(cmd)}")
+        return 0, "", ""
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    return res.returncode, res.stdout.strip(), res.stderr.strip()
+
+
+def _unmount_node(dev_path: str, mountpoint: str, dry_run: bool) -> Tuple[bool, str]:
+    if shutil.which("udisksctl"):
+        rc, _, err = _run_cmd(["udisksctl", "unmount", "-b", dev_path], dry_run)
+        if rc == 0 or "not mounted" in err.lower():
+            return True, ""
+        return False, err
+    if shutil.which("umount"):
+        rc, _, err = _run_cmd(["umount", mountpoint], dry_run)
+        if rc == 0:
+            return True, ""
+        return False, err
+    return False, "Neither 'udisksctl' nor 'umount' is installed."
+
+
+def eject_device(
+    device: Dict[str, Any],
+    unmount_only: bool = False,
+    allow_kill: bool = False,
+    assume_yes: bool = False,
+    dry_run: bool = False,
+) -> Tuple[bool, str]:
+    disk_path = device["path"]
+    nodes = device["nodes"]  # deepest-first
+
+    # 1. Flush write buffers
+    mounted_nodes = [
+        (n["dev_path"], mp)
+        for n in nodes
+        for mp in n["mountpoints"]
+        if mp != "[SWAP]"
+    ]
+    if mounted_nodes:
+        print("  Flushing write buffers (sync)...")
+        if not dry_run:
+            # Flush each mounted filesystem specifically when GNU sync -f is available
+            for _, mp in mounted_nodes:
+                subprocess.run(["sync", "-f", mp], capture_output=True)
+            subprocess.run(["sync"], capture_output=True)
+        else:
+            print("  [dry-run] sync")
+
+    # 2. Deactivate swap if present on the USB drive
+    for n in nodes:
+        if "[SWAP]" in n["mountpoints"]:
+            print(f"  Deactivating swap on {n['dev_path']}...")
+            rc, _, err = _run_cmd(["swapoff", n["dev_path"]], dry_run)
+            if rc != 0:
+                return False, f"Failed to disable swap on {n['dev_path']}: {err} (try running with sudo)"
+
+    # 3. Unmount all mounted partitions / crypt / LVM volumes deepest-first
+    for dev_path, mp in mounted_nodes:
+        print(f"  Unmounting {dev_path} ({mp})...")
+        ok, err = _unmount_node(dev_path, mp, dry_run)
+        if not ok:
+            if any(w in err.lower() for w in ("busy", "target is busy", "in use")):
+                blockers = find_blocking_processes([mp], [dev_path, disk_path])
+                if allow_kill and blockers and not dry_run:
+                    if kill_blocking_processes([mp], blockers, assume_yes=assume_yes):
+                        ok, err = _unmount_node(dev_path, mp, dry_run)
+                if not ok:
+                    if blockers:
+                        details = "\n".join(
+                            f"    PID {b['pid']:>6}  {b['user']:<10}  {b['cmd']:<16}  {b['target']}"
+                            for b in blockers
+                        )
+                        hint = "" if allow_kill else "\n  Tip: re-run with --kill to terminate blocking processes."
+                        return False, f"{mp} is busy:\n{details}{hint}"
+                    return False, f"Failed to unmount {dev_path} ({mp}): {err}"
+            else:
+                return False, f"Failed to unmount {dev_path} ({mp}): {err}"
+
+    # 4. Lock any unlocked LUKS/crypt containers
+    for n in nodes:
+        if n["type"] == "crypt" and n.get("parent_path") and shutil.which("udisksctl"):
+            print(f"  Locking encrypted volume {n['parent_path']}...")
+            rc, _, err = _run_cmd(["udisksctl", "lock", "-b", n["parent_path"]], dry_run)
+            if rc != 0 and "not unlocked" not in err.lower():
+                return False, f"Failed to lock {n['parent_path']}: {err}"
+
+    if unmount_only:
+        return True, f"All partitions on {disk_path} unmounted (port left powered on)."
+
+    # 5. Power off the USB disk
+    if not shutil.which("udisksctl"):
+        return False, "Cannot power off device: 'udisksctl' is not installed (unmount succeeded)."
+
+    print(f"  Powering off {disk_path}...")
+    rc, _, err = _run_cmd(["udisksctl", "power-off", "-b", disk_path], dry_run)
+    if rc == 0:
+        return True, f"{disk_path} ({device['model']}) safely ejected — you may unplug it now."
+
+    low = err.lower()
+    if "not authorized" in low:
+        return False, "Permission denied by udisks2. Check polkit permissions or run with sudo."
+    if "busy" in low or "in use" in low:
+        blockers = find_blocking_processes(device["mountpoints"], [n["dev_path"] for n in nodes])
+        if blockers:
+            details = "\n".join(
+                f"    PID {b['pid']:>6}  {b['user']:<10}  {b['cmd']:<16}  {b['target']}"
+                for b in blockers
+            )
+            return False, f"Device is still in use:\n{details}"
+        return False, f"Device is busy: {err}"
+    if "no such device" in low:
+        return False, "Device not found (it may already be unplugged or powered off)."
+    return False, f"Power-off failed: {err}"
+
+
+# --- Display & Selection -----------------------------------------------------
+
+def render_device_list(devices: List[Dict[str, Any]]) -> None:
+    if HAS_RICH and console is not None:
+        table = Table(title="Removable USB Storage Devices", title_style="bold cyan", header_style="bold white")
+        table.add_column("#", justify="right", style="bold yellow")
+        table.add_column("Device", style="bold green")
+        table.add_column("Size", justify="right")
+        table.add_column("Model / Link")
+        table.add_column("Labels", style="magenta")
+        table.add_column("Status / Mounts")
+
+        for i, d in enumerate(devices):
+            status = ", ".join(d["mountpoints"]) if d["mountpoints"] else "[dim]Not mounted[/dim]"
+            if d["has_crypt"]:
+                status += " [yellow](LUKS)[/yellow]"
+            table.add_row(
+                str(i),
+                d["path"],
+                d["size_human"],
+                f"{d['model']} [dim]({d['link']})[/dim]",
+                ", ".join(d["labels"]) or "[dim]-[/dim]",
+                status,
+            )
+        console.print(table)
+    else:
+        print("Removable USB Storage Devices:")
+        for i, d in enumerate(devices):
+            mps = ", ".join(d["mountpoints"]) if d["mountpoints"] else "Not mounted"
+            lbl = f" [{', '.join(d['labels'])}]" if d["labels"] else ""
+            print(f"  [{i}] {d['path']:<10} {d['size_human']:>9}  {d['model']} ({d['link']}){lbl} — {mps}")
+
+
+def resolve_target(target: str, devices: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    # 1. Numeric index
+    if target.isdigit():
+        idx = int(target)
+        if 0 <= idx < len(devices):
+            return devices[idx]
+        return None
+
+    norm = target.rstrip("/")
+    short = norm.removeprefix("/dev/")
+    norm_abs = os.path.abspath(norm) if os.path.exists(norm) else norm
+
+    for d in devices:
+        # Match disk name/path, any partition name/path, label (case-insensitive), or mountpoint
+        if short == d["name"] or norm == d["path"]:
+            return d
+        if short in d["part_names"] or any(norm == n["dev_path"] for n in d["nodes"]):
+            return d
+        if any(lbl.lower() == target.lower() for lbl in d["labels"]):
+            return d
+        if any(os.path.abspath(mp) == norm_abs for mp in d["mountpoints"]):
+            return d
+    return None
+
+
+def pick_interactive(devices: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if not sys.stdin.isatty():
+        return None
+
+    if shutil.which("gum"):
+        choices = []
+        for i, d in enumerate(devices):
+            mps = ", ".join(d["mountpoints"]) if d["mountpoints"] else "Not mounted"
+            lbl = f" [{', '.join(d['labels'])}]" if d["labels"] else ""
+            choices.append(f"[{i}] {d['path']} · {d['size_human']} · {d['model']}{lbl} ({mps})")
+        res = subprocess.run(
+            ["gum", "choose", "--header", "Select USB device to eject (Esc to cancel):"] + choices,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return None
+        chosen = res.stdout.strip()
+        idx_str = chosen.split("]", 1)[0].lstrip("[")
+        return devices[int(idx_str)] if idx_str.isdigit() else None
+
+    render_device_list(devices)
+    try:
+        raw = input("\nSelect device # to eject (or Enter to cancel): ").strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return None
+    if not raw:
+        return None
+    return resolve_target(raw, devices)
+
+
+# --- CLI & Main --------------------------------------------------------------
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        prog="usb-eject",
+        description="Safely flush, unmount, lock LUKS, and power off removable USB storage devices.",
     )
+    p.add_argument(
+        "targets",
+        nargs="*",
+        help="Target device(s) by index (0), disk (sda), partition (sda1), label, or mountpoint.",
+    )
+    p.add_argument("-l", "--list", action="store_true", help="List ejectable USB devices and exit.")
+    p.add_argument("-a", "--all", action="store_true", help="Safely eject all connected USB storage devices.")
+    p.add_argument("-u", "--unmount-only", action="store_true", help="Unmount partitions only (do not power off USB port).")
+    p.add_argument("-k", "--kill", action="store_true", help="If busy, offer to terminate blocking processes and retry.")
+    p.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompts (used with --kill).")
+    p.add_argument("-n", "--dry-run", action="store_true", help="Show eject actions without actually running them.")
+    p.add_argument("--include-sata", action="store_true", help="Also include hotplug/removable SATA/eSATA disks (OS disks remain protected).")
+    p.add_argument("-j", "--json", dest="json_out", action="store_true", help="Output discovered USB devices as JSON.")
+    return p.parse_args()
 
-    if result.returncode == 0:
-        return True, "Ejected successfully"
 
-    stderr = result.stderr.lower()
-    if "not authorized" in stderr:
-        return False, "Permission denied. Run with sudo or check udisks2 permissions."
-    if "busy" in stderr or "device is busy" in stderr:
-        users = get_device_users(device_path)
-        if users:
-            return False, f"Device is in use by processes:\n" + "\n".join(users)
-        mounts = subprocess.run(["mount"], capture_output=True, text=True)
-        mounted_parts = [l for l in mounts.stdout.split('\n') if f"/dev/{device_name}" in l]
-        if mounted_parts:
-            return False, f"Device has mounted partitions:\n" + "\n".join(f"  {m}" for m in mounted_parts) + "\nUnmount them first."
-        return False, "Device is busy but couldn't identify the cause."
-    if "no such device" in stderr:
-        return False, "Device not found. It may have already been removed."
+def main() -> int:
+    args = parse_args()
+    devices = discover_ejectable_devices(include_sata=args.include_sata)
 
-    return False, f"Unknown error: {result.stderr.strip()}"
-
-def main():
-    devices = get_block_devices()
+    if args.json_out:
+        clean = [{k: v for k, v in d.items() if k != "nodes"} for d in devices]
+        print(json.dumps({"devices": clean}, indent=2))
+        return 0
 
     if not devices:
-        print("No removable USB devices found.")
-        sys.exit(0)
+        print("No ejectable USB storage devices found.")
+        return 0
 
-    if len(sys.argv) < 2:
-        print("Usage: usb-eject <device-number|device-name>")
-        print("\nAvailable devices:")
-        for i, dev in enumerate(devices):
-            print(f"  [{i}] {dev['path']} {dev['size']} {dev['model']}")
-        sys.exit(1)
+    if args.list:
+        render_device_list(devices)
+        return 0
 
-    target = sys.argv[1]
-
-    if target.isdigit() and int(target) < len(devices):
-        device = devices[int(target)]
+    selected: List[Dict[str, Any]] = []
+    if args.all:
+        selected = devices
+    elif args.targets:
+        seen_paths: set[str] = set()
+        for t in args.targets:
+            match = resolve_target(t, devices)
+            if not match:
+                print(f"Error: Device '{t}' not found.", file=sys.stderr)
+                render_device_list(devices)
+                return 1
+            if match["path"] not in seen_paths:
+                seen_paths.add(match["path"])
+                selected.append(match)
     else:
-        device = next((d for d in devices if d["name"] == target or d["path"] == target), None)
+        if sys.stdin.isatty():
+            picked = pick_interactive(devices)
+            if not picked:
+                print("Cancelled.")
+                return 0
+            selected = [picked]
+        else:
+            render_device_list(devices)
+            print("\nUsage: usb-eject <index|disk|partition|label|mountpoint>  (or --all)")
+            return 1
 
-    if not device:
-        print(f"Device '{target}' not found.")
-        print("\nAvailable devices:")
-        for i, dev in enumerate(devices):
-            print(f"  [{i}] {dev['path']} {dev['size']} {dev['model']}")
-        sys.exit(1)
+    had_error = False
+    for dev in selected:
+        action = "Unmounting" if args.unmount_only else "Ejecting"
+        prefix = "[DRY RUN] " if args.dry_run else ""
+        print(f"\n{prefix}{action} {dev['path']} ({dev['model']} · {dev['size_human']})...")
+        ok, msg = eject_device(
+            dev,
+            unmount_only=args.unmount_only,
+            allow_kill=args.kill,
+            assume_yes=args.yes,
+            dry_run=args.dry_run,
+        )
+        if ok:
+            if HAS_RICH and console is not None:
+                console.print(f"[bold green][OK][/bold green] {msg}")
+            else:
+                print(f"[OK] {msg}")
+        else:
+            had_error = True
+            if HAS_RICH and console is not None:
+                console.print(f"[bold red][FAIL][/bold red] {msg}")
+            else:
+                print(f"[FAIL] {msg}", file=sys.stderr)
 
-    print(f"Ejecting {device['path']} ({device['model']})...")
-    success, message = eject_device(device)
+    return 1 if had_error else 0
 
-    if success:
-        print(f"[OK] {message}")
-    else:
-        print(f"[FAIL] {message}")
-        sys.exit(1)
 
 if __name__ == "__main__":
-    main()
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        print("\nInterrupted.", file=sys.stderr)
+        raise SystemExit(130)
