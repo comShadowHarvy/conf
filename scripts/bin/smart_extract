@@ -1,93 +1,315 @@
-#!/bin/bash
+#!/usr/bin/env bash
+# ===----------------------------------------===
+#           smart_extract Utility v2.0
+# ===----------------------------------------===
+# SCRIPT: smart_extract — Universal archive extractor (ouch-first + anti-tarbomb fallbacks)
+# AUTHOR: ShadowHarvy
+#
+# Features:
+#   - Supports one OR multiple archives (`smart_extract *.zip *.tar.zst`)
+#   - Prefers `ouch` (clean auto-directory extraction, --here, -d DIR, -r remove, list)
+#   - Smart fallback supporting .tar.zst/.tzst/.zst/.tar.gz/.tgz/.tar.xz/.txz/.tar.bz2/
+#     .tbz2/.tar/.zip/.apk/.jar/.whl/.7z/.rar/.gz/.bz2/.xz/.lz4/.deb + magic-byte detection
+#     via `file --mime-type` when extensions are missing or wrong!
+#   - Anti-tarbomb protection even in fallback mode (extracts into clean subfolder unless --here)
 
-# Smart Extraction Script
-# Usage: ./smart_extract.sh <archive_file>
+set -euo pipefail
 
-if [ "$#" -ne 1 ]; then
-    echo "Usage: $0 <archive_file>"
-    exit 1
-fi
+PROG="${0##*/}"
 
-FILE="$1"
-
-if [ ! -f "$FILE" ]; then
-    echo "Error: File '$FILE' not found."
-    exit 1
-fi
-
-# Check for 'ouch'
-if command -v ouch &> /dev/null; then
-    echo "Using 'ouch' to decompress..."
-    ouch decompress "$FILE"
-    exit $?
-fi
-
-# Fallback Logic
-echo "'ouch' not found. Using fallback tools..."
-
-# Get file extension (lowercase)
-EXT=$(echo "$FILE" | grep -o '\.[^.]\+\(\.[^.]\+\)\?$' | tr '[:upper:]' '[:lower:]')
-# If double extension not found or too long, just take single
-if [[ -z "$EXT" || ${#EXT} -gt 8 ]]; then
-    EXT=$(echo "$FILE" | grep -o '\.[^.]\+$' | tr '[:upper:]' '[:lower:]')
-fi
-
-echo "Detected extension: $EXT"
-
-case "$EXT" in
-    *.tar.gz|*.tgz)
-        tar xzf "$FILE"
-        ;;
-    *.tar.bz2|*.tbz2)
-        tar xjf "$FILE"
-        ;;
-    *.tar.xz|*.txz)
-        tar xJf "$FILE"
-        ;;
-    *.tar)
-        tar xf "$FILE"
-        ;;
-    *.zip)
-        if command -v unzip &> /dev/null; then
-            unzip "$FILE"
-        else
-            7z x "$FILE"
-        fi
-        ;;
-    *.7z)
-        7z x "$FILE"
-        ;;
-    *.rar)
-        if command -v unrar &> /dev/null; then
-            unrar x "$FILE"
-        else
-            7z x "$FILE"
-        fi
-        ;;
-    *.gz)
-        gunzip -k "$FILE"
-        ;;
-    *.bz2)
-        bunzip2 -k "$FILE"
-        ;;
-    *.xz)
-        unxz -k "$FILE"
-        ;;
-    *.z)
-        uncompress "$FILE"
-        ;;
-    *)
-        echo "Error: Unknown or unsupported format '$EXT'"
-        echo "Attempting to guess with 'file' command..."
-        FILE_TYPE=$(file -b "$FILE")
-        echo "File type says: $FILE_TYPE"
-        exit 1
-        ;;
-esac
-
-if [ $? -eq 0 ]; then
-    echo "Extraction successful."
+# --- Real ANSI-C Colors (TTY-aware) ---
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+  C_RED=$'\033[0;31m'; C_GRN=$'\033[0;32m'; C_YEL=$'\033[1;33m'
+  C_CYA=$'\033[0;36m'; C_DIM=$'\033[2m';    C_B=$'\033[1m'; C_0=$'\033[0m'
 else
-    echo "Extraction failed."
-    exit 2
+  C_RED=''; C_GRN=''; C_YEL=''; C_CYA=''; C_DIM=''; C_B=''; C_0=''
 fi
+
+info() { printf '%s==>%s %s\n' "$C_CYA" "$C_0" "$*"; }
+ok()   { printf '%s ✓ %s%s\n' "$C_GRN" "$*" "$C_0"; }
+warn() { printf '%s ! %s%s\n' "$C_YEL" "$*" "$C_0" >&2; }
+die()  { printf '%s ✗ %s%s\n' "$C_RED" "$1" "$C_0" >&2; exit "${2:-1}"; }
+
+usage() {
+  cat <<EOF
+${C_B}${PROG} v2.0${C_0} — Smart universal archive extractor (ouch-first + anti-tarbomb fallbacks).
+
+${C_B}Usage:${C_0}
+  ${PROG} [options] <archive1> [archive2 ...]
+
+${C_B}Options:${C_0}
+  -d, --dir DIR          Extract into target directory DIR
+      --here             Extract directly into current directory (no auto-subfolder)
+  -l, --list             List archive contents without extracting
+  -r, --remove           Delete archive file after successful extraction
+  -y, --yes              Overwrite existing files without prompting
+  -p, --password PASS    Archive password (or set OUCH_PASSWORD env var)
+  -c, --threads N        Concurrent worker threads (ouch)
+  -n, --dry-run          Preview extraction actions without running them
+      --no-ouch          Force native fallback tools instead of ouch
+  -q, --quiet            Minimal output
+  -h, --help             Show this help message
+
+${C_B}Examples:${C_0}
+  ${PROG} archive.tar.zst                # Extract cleanly into ./archive/
+  ${PROG} *.zip *.7z                     # Batch-extract multiple archives
+  ${PROG} -l mystery_backup.tar.xz       # Peek inside without extracting
+  ${PROG} -d /tmp/out -r bundle.zip      # Extract into /tmp/out and delete bundle.zip
+  ${PROG} --here patch.tar.gz            # Extract directly into current directory
+EOF
+}
+
+# Strip known archive extensions to derive a clean folder name
+strip_archive_ext() {
+  local base
+  base="$(basename "$1")"
+  local low="${base,,}"
+  local ext
+  for ext in .tar.zst .tar.gz .tar.xz .tar.bz2 .tar.lz4 .tzst .tgz .txz .tbz2 .7z .zip .rar .tar .zst .gz .bz2 .xz .lz4 .apk .jar .whl .deb; do
+    if [[ "$low" == *"$ext" ]]; then
+      printf '%s' "${base:0:${#base}-${#ext}}"
+      return 0
+    fi
+  done
+  printf '%s' "${base}_extracted"
+}
+
+detect_format_key() {
+  local file="$1"
+  local low="${file,,}"
+  case "$low" in
+    *.tar.zst|*.tzst)   echo "tar.zst" ;;
+    *.tar.gz|*.tgz)     echo "tar.gz" ;;
+    *.tar.bz2|*.tbz2)   echo "tar.bz2" ;;
+    *.tar.xz|*.txz)     echo "tar.xz" ;;
+    *.tar.lz4)          echo "tar.lz4" ;;
+    *.tar)              echo "tar" ;;
+    *.zip|*.apk|*.jar|*.whl|*.epub) echo "zip" ;;
+    *.7z)               echo "7z" ;;
+    *.rar)              echo "rar" ;;
+    *.zst)              echo "zst" ;;
+    *.gz)               echo "gz" ;;
+    *.bz2)              echo "bz2" ;;
+    *.xz)               echo "xz" ;;
+    *.lz4)              echo "lz4" ;;
+    *.deb)              echo "deb" ;;
+    *)
+      # Fallback: magic-byte MIME detection via `file`
+      if command -v file >/dev/null 2>&1; then
+        local mime
+        mime="$(file -b --mime-type "$file" 2>/dev/null || true)"
+        case "$mime" in
+          application/zip)                    echo "zip" ;;
+          application/x-7z-compressed)        echo "7z" ;;
+          application/x-rar|application/vnd.rar) echo "rar" ;;
+          application/x-tar)                  echo "tar" ;;
+          application/zstd)                   echo "zst" ;;
+          application/gzip)                   echo "gz" ;;
+          application/x-bzip2)                echo "bz2" ;;
+          application/x-xz)                   echo "xz" ;;
+          application/vnd.debian.binary-package) echo "deb" ;;
+          *) echo "unknown:$mime" ;;
+        esac
+      else
+        echo "unknown"
+      fi
+      ;;
+  esac
+}
+
+list_archive_native() {
+  local file="$1" fmt="$2"
+  case "$fmt" in
+    tar.zst) tar --use-compress-program="zstd -d -q" -tf "$file" ;;
+    tar.gz)  tar -tzf "$file" ;;
+    tar.bz2) tar -tjf "$file" ;;
+    tar.xz)  tar -tJf "$file" ;;
+    tar.lz4) tar --use-compress-program="lz4 -d" -tf "$file" ;;
+    tar)     tar -tf "$file" ;;
+    zip)     command -v unzip >/dev/null 2>&1 && unzip -l "$file" || 7z l "$file" ;;
+    7z)      7z l "$file" ;;
+    rar)     command -v unrar >/dev/null 2>&1 && unrar l "$file" || 7z l "$file" ;;
+    deb)     ar t "$file" ;;
+    zst|gz|bz2|xz|lz4) printf '%s (single-file compressed stream)\n' "$(strip_archive_ext "$file")" ;;
+    *)       die "Cannot list unsupported format '$fmt' for '$file'." ;;
+  esac
+}
+
+extract_native() {
+  local file="$1" fmt="$2" dest="$3"
+  local abs_file
+  abs_file="$(cd "$(dirname "$file")" && pwd -P)/$(basename "$file")"
+  mkdir -p "$dest"
+
+  case "$fmt" in
+    tar.zst) tar --use-compress-program="zstd -d -q" -xf "$abs_file" -C "$dest" ;;
+    tar.gz)  tar -xzf "$abs_file" -C "$dest" ;;
+    tar.bz2) tar -xjf "$abs_file" -C "$dest" ;;
+    tar.xz)  tar -xJf "$abs_file" -C "$dest" ;;
+    tar.lz4) tar --use-compress-program="lz4 -d" -xf "$abs_file" -C "$dest" ;;
+    tar)     tar -xf "$abs_file" -C "$dest" ;;
+    zip)
+      if command -v unzip >/dev/null 2>&1; then
+        local uflags=()
+        [[ "$ASSUME_YES" -eq 1 ]] && uflags+=(-o)
+        [[ "$QUIET" -eq 1 ]] && uflags+=(-q)
+        unzip "${uflags[@]}" "$abs_file" -d "$dest"
+      else
+        7z x "-o${dest}" "$abs_file"
+      fi
+      ;;
+    7z)
+      local sevenz
+      sevenz="$(command -v 7z 2>/dev/null || command -v 7zz 2>/dev/null || true)"
+      [[ -n "$sevenz" ]] || die "'7z' not installed."
+      local sflags=()
+      [[ "$ASSUME_YES" -eq 1 ]] && sflags+=(-y)
+      [[ -n "${PASS:-}" ]] && sflags+=("-p${PASS}")
+      "$sevenz" x "${sflags[@]}" "-o${dest}" "$abs_file"
+      ;;
+    rar)
+      if command -v unrar >/dev/null 2>&1; then
+        local rflags=()
+        [[ "$ASSUME_YES" -eq 1 ]] && rflags+=(-o+)
+        unrar x "${rflags[@]}" "$abs_file" "${dest}/"
+      else
+        7z x "-o${dest}" "$abs_file"
+      fi
+      ;;
+    zst) zstd -d -q -c "$abs_file" > "${dest}/$(strip_archive_ext "$file")" ;;
+    gz)  gzip -d -c "$abs_file"    > "${dest}/$(strip_archive_ext "$file")" ;;
+    bz2) bzip2 -d -c "$abs_file"   > "${dest}/$(strip_archive_ext "$file")" ;;
+    xz)  xz -d -c "$abs_file"      > "${dest}/$(strip_archive_ext "$file")" ;;
+    lz4) lz4 -d -c "$abs_file"     > "${dest}/$(strip_archive_ext "$file")" ;;
+    deb) (cd "$dest" && ar x "$abs_file") ;;
+    *)
+      die "Unsupported archive format ($fmt) for '$file'."
+      ;;
+  esac
+}
+
+# --- Parse Arguments ---
+OUT_DIR=""
+EXTRACT_HERE=0
+LIST_ONLY=0
+REMOVE_ARCHIVE=0
+ASSUME_YES=0
+PASS="${OUCH_PASSWORD:-}"
+THREADS=""
+DRY_RUN=0
+NO_OUCH=0
+QUIET=0
+ARCHIVES=()
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -d|--dir)
+      [[ $# -ge 2 ]] || die "$1 requires a directory."
+      OUT_DIR="$2"; shift 2 ;;
+    --here)        EXTRACT_HERE=1; shift ;;
+    -l|--list)     LIST_ONLY=1; shift ;;
+    -r|--remove)   REMOVE_ARCHIVE=1; shift ;;
+    -y|--yes)      ASSUME_YES=1; shift ;;
+    -p|--password)
+      [[ $# -ge 2 ]] || die "$1 requires a password."
+      PASS="$2"; shift 2 ;;
+    -c|--threads)
+      [[ $# -ge 2 ]] || die "$1 requires a number."
+      THREADS="$2"; shift 2 ;;
+    -n|--dry-run)  DRY_RUN=1; shift ;;
+    --no-ouch)     NO_OUCH=1; shift ;;
+    -q|--quiet)    QUIET=1; shift ;;
+    -h|--help)     usage; exit 0 ;;
+    --)            shift; ARCHIVES+=("$@"); break ;;
+    -*)            die "Unknown option: $1 (use --help for usage)" ;;
+    *)             ARCHIVES+=("$1"); shift ;;
+  esac
+done
+
+[[ ${#ARCHIVES[@]} -gt 0 ]] || { usage >&2; exit 1; }
+
+USE_OUCH=0
+if [[ "$NO_OUCH" -eq 0 ]] && command -v ouch >/dev/null 2>&1; then
+  USE_OUCH=1
+fi
+
+rc=0
+for file in "${ARCHIVES[@]}"; do
+  if [[ ! -f "$file" ]]; then
+    warn "File not found: $file"
+    rc=1
+    continue
+  fi
+
+  fmt="$(detect_format_key "$file")"
+
+  # Route formats ouch doesn't handle (e.g. .deb, magic-byte-only without extension) to native fallback
+  use_ouch_here="$USE_OUCH"
+  if [[ "$fmt" == "deb" || "$file" != *.* ]]; then
+    use_ouch_here=0
+  fi
+
+  if [[ "$LIST_ONLY" -eq 1 ]]; then
+    [[ "$QUIET" -eq 0 ]] && info "Listing ${C_B}${file}${C_0} (${fmt})"
+    if [[ "$use_ouch_here" -eq 1 ]]; then
+      ocmd=(ouch list)
+      [[ -n "$PASS" ]] && ocmd+=(-p "$PASS")
+      "${ocmd[@]}" "$file" || rc=1
+    else
+      list_archive_native "$file" "$fmt" || rc=1
+    fi
+    continue
+  fi
+
+  if [[ "$use_ouch_here" -eq 1 ]]; then
+    ocmd=(ouch decompress)
+    [[ -n "$OUT_DIR" ]]         && ocmd+=(-d "$OUT_DIR")
+    [[ "$EXTRACT_HERE" -eq 1 ]] && ocmd+=(--here)
+    [[ "$ASSUME_YES" -eq 1 ]]   && ocmd+=(-y)
+    [[ "$REMOVE_ARCHIVE" -eq 1 ]] && ocmd+=(-r)
+    [[ -n "$PASS" ]]            && ocmd+=(-p "$PASS")
+    [[ -n "$THREADS" ]]         && ocmd+=(-c "$THREADS")
+    [[ "$QUIET" -eq 1 ]]        && ocmd+=(-q)
+    ocmd+=("$file")
+
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      printf '[dry-run] (ouch) %s\n' "${ocmd[*]}"
+      continue
+    fi
+    [[ "$QUIET" -eq 0 ]] && info "Extracting ${C_B}${file}${C_0} with ouch..."
+    if "${ocmd[@]}"; then
+      [[ "$QUIET" -eq 0 ]] && ok "Extracted: $file"
+    else
+      warn "ouch failed on '$file'"
+      rc=1
+    fi
+  else
+    # Native fallback with anti-tarbomb clean folder behavior (matching ouch!)
+    if [[ -n "$OUT_DIR" ]]; then
+      dest="$OUT_DIR"
+    elif [[ "$EXTRACT_HERE" -eq 1 ]]; then
+      dest="."
+    else
+      dest="$(strip_archive_ext "$file")"
+    fi
+
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      printf '[dry-run] (native:%s) extract %q -> %q\n' "$fmt" "$file" "$dest"
+      continue
+    fi
+
+    [[ "$QUIET" -eq 0 ]] && info "Extracting ${C_B}${file}${C_0} (${fmt}) -> ${C_GRN}${dest}${C_0}"
+    if extract_native "$file" "$fmt" "$dest"; then
+      [[ "$QUIET" -eq 0 ]] && ok "Extracted to: $dest"
+      if [[ "$REMOVE_ARCHIVE" -eq 1 ]]; then
+        rm -f -- "$file"
+        [[ "$QUIET" -eq 0 ]] && ok "Removed archive: $file"
+      fi
+    else
+      warn "Extraction failed for '$file'"
+      rc=1
+    fi
+  fi
+done
+
+exit "$rc"

@@ -1,109 +1,326 @@
-#!/bin/bash
+#!/usr/bin/env bash
+# ===----------------------------------------===
+#           smart_compress Utility v2.0
+# ===----------------------------------------===
+# SCRIPT: smart_compress — Fast, smart universal archive creator (ouch-first + native fallbacks)
+# AUTHOR: ShadowHarvy
+#
+# Preserves shorthand usage:
+#   smart_compress myfolder              # Best compression (.7z by default)
+#   smart_compress .tar.zst myfolder     # Shorthand extension as 1st arg
+#   smart_compress ./myfolder            # Correctly treats ./myfolder as a path, NOT an extension!
 
-# Smart Compression Script
-# Usage: ./smart_compress.sh [.ext] <files/dirs...>
+set -euo pipefail
 
-if [ "$#" -lt 1 ]; then
-    echo "Usage: $0 [.extension] <files_or_directories...>"
-    echo "Example: $0 .zip myfolder"
-    echo "Example: $0 myfolder (defaults to max compression)"
-    exit 1
+PROG="${0##*/}"
+
+# --- Real ANSI-C Colors (TTY-aware) ---
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+  C_RED=$'\033[0;31m'; C_GRN=$'\033[0;32m'; C_YEL=$'\033[1;33m'
+  C_CYA=$'\033[0;36m'; C_DIM=$'\033[2m';    C_B=$'\033[1m'; C_0=$'\033[0m'
+else
+  C_RED=''; C_GRN=''; C_YEL=''; C_CYA=''; C_DIM=''; C_B=''; C_0=''
 fi
 
-# Check if first argument is an extension
+info() { printf '%s==>%s %s\n' "$C_CYA" "$C_0" "$*"; }
+ok()   { printf '%s ✓ %s%s\n' "$C_GRN" "$*" "$C_0"; }
+warn() { printf '%s ! %s%s\n' "$C_YEL" "$*" "$C_0" >&2; }
+die()  { printf '%s ✗ %s%s\n' "$C_RED" "$1" "$C_0" >&2; exit "${2:-1}"; }
+
+usage() {
+  cat <<EOF
+${C_B}${PROG} v2.0${C_0} — Smart universal compressor (prefers ouch, falls back to native tools).
+
+${C_B}Usage:${C_0}
+  ${PROG} [options] [.ext] <files_or_dirs...>
+
+${C_B}Options:${C_0}
+  -f, --format EXT       Target format (.7z, .tar.zst, .tar.xz, .tar.gz, .tgz,
+                         .tar.bz2, .zip, .tar, .zst, .xz, .gz, .bz2, .rar)
+  -o, --output FILE      Explicit output archive path (format inferred from extension)
+      --slow             Maximum compression (default)
+      --fast             Fastest compression
+  -l, --level N          Explicit compression level (numeric)
+  -g, --gitignore        Ignore files matched by .gitignore (ouch)
+  -H, --no-hidden        Exclude hidden dotfiles/dirs (ouch)
+  -c, --threads N        Worker threads (default: auto)
+  -F, --force, -y        Overwrite output archive if it already exists
+  -r, --remove           Delete source file(s) after successful compression (prompts unless -y)
+  -n, --dry-run          Print the command that would run without compressing
+      --no-ouch          Force native fallback tools instead of ouch
+  -q, --quiet            Minimal output
+  -h, --help             Show this help message
+
+${C_B}Examples:${C_0}
+  ${PROG} myfolder                       # Max compression -> myfolder.7z
+  ${PROG} .tar.zst myfolder              # Shorthand format -> myfolder.tar.zst
+  ${PROG} --fast .tar.zst ./project      # Fast Zstandard archive of ./project
+  ${PROG} -g -o release.tar.xz src/      # Honor .gitignore, custom output path
+  ${PROG} -f zip file1.txt file2.txt     # Multi-file archive
+EOF
+}
+
+is_known_ext() {
+  case "${1,,}" in
+    .7z|.zip|.tar|.tar.zst|.tzst|.tar.gz|.tgz|.tar.xz|.txz|.tar.bz2|.tbz2|.zst|.xz|.gz|.bz2|.rar)
+      return 0 ;;
+    *)
+      return 1 ;;
+  esac
+}
+
+normalize_ext() {
+  local e="${1,,}"
+  [[ "$e" == .* ]] || e=".${e}"
+  printf '%s' "$e"
+}
+
+detect_ext_from_path() {
+  local low="${1,,}"
+  local ext
+  for ext in .tar.zst .tar.gz .tar.xz .tar.bz2 .tzst .tgz .txz .tbz2 .7z .zip .tar .zst .xz .gz .bz2 .rar; do
+    if [[ "$low" == *"$ext" ]]; then
+      printf '%s' "$ext"
+      return 0
+    fi
+  done
+  return 1
+}
+
+human_bytes() {
+  local b="$1"
+  awk -v b="$b" 'BEGIN {
+    split("B KiB MiB GiB TiB", u, " ")
+    i = 1
+    while (b >= 1024 && i < 5) { b /= 1024; i++ }
+    if (i == 1) printf "%d %s", b, u[i]
+    else if (b < 10) printf "%.2f %s", b, u[i]
+    else printf "%.1f %s", b, u[i]
+  }'
+}
+
+total_input_bytes() {
+  local sum=0 p sz
+  for p in "$@"; do
+    sz="$(du -sb -- "$p" 2>/dev/null | awk '{print $1}' || echo 0)"
+    sum=$((sum + sz))
+  done
+  printf '%s' "$sum"
+}
+
+fmt_cmd() {
+  local out="" a
+  for a in "$@"; do out+="$(printf '%q ' "$a")"; done
+  printf '%s' "${out% }"
+}
+
+# --- Parse Arguments ---
 TARGET_EXT=""
+OUTPUT_FILE=""
+SPEED_MODE="slow"   # slow | fast | level
+LEVEL=""
+USE_GITIGNORE=0
+NO_HIDDEN=0
+THREADS=""
+FORCE=0
+ASSUME_YES=0
+REMOVE_SRC=0
+DRY_RUN=0
+NO_OUCH=0
+QUIET=0
 FILES=()
 
-if [[ "$1" == .* ]]; then
-    TARGET_EXT="$1"
-    shift
-fi
-
-FILES=("$@")
-
-if [ ${#FILES[@]} -eq 0 ]; then
-    echo "Error: No files specified to compress."
-    exit 1
-fi
-
-# Determine Base Name from first file
-BASE_NAME=$(basename "${FILES[0]}")
-# Remove extension if it's a file, just to be clean, though usually user compresses folders
-if [ -f "${FILES[0]}" ]; then
-    BASE_NAME="${BASE_NAME%.*}"
-fi
-
-# Default Extension Logic if not specified
-if [ -z "$TARGET_EXT" ]; then
-    if command -v 7z &> /dev/null; then
-        TARGET_EXT=".7z"
-    elif command -v ouch &> /dev/null; then
-         # ouch supports 7z too, giving it priority if ouch is the tool
-         TARGET_EXT=".7z"
-    else
-        # Fallback to tar.xz which usually exists
-        TARGET_EXT=".tar.xz"
-    fi
-    echo "No format specified. Defaulting to '$TARGET_EXT' for best compression."
-fi
-
-OUTPUT_FILE="${BASE_NAME}${TARGET_EXT}"
-
-# Check for 'ouch'
-if command -v ouch &> /dev/null; then
-    echo "Using 'ouch' to compress to '$OUTPUT_FILE'..."
-    ouch compress "${FILES[@]}" "$OUTPUT_FILE"
-    status=$?
-    if [ $status -eq 0 ]; then
-        echo "Compression successful: $OUTPUT_FILE"
-        exit 0
-    else
-        echo "Compression failed with ouch."
-        exit $status
-    fi
-fi
-
-# Fallback Logic
-echo "'ouch' not found. Using fallback tools..."
-
-case "$TARGET_EXT" in
-    .zip)
-        zip -r -9 "$OUTPUT_FILE" "${FILES[@]}"
-        ;;
-    .tar.gz|.tgz)
-        tar czf "$OUTPUT_FILE" "${FILES[@]}"
-        ;;
-    .tar.bz2)
-        tar cjf "$OUTPUT_FILE" "${FILES[@]}"
-        ;;
-    .tar.xz)
-        tar cJf "$OUTPUT_FILE" "${FILES[@]}"
-        ;;
-    .7z)
-        if command -v 7z &> /dev/null; then
-            7z a -mx=9 "$OUTPUT_FILE" "${FILES[@]}"
-        else
-            echo "Error: '7z' command not found."
-            exit 1
-        fi
-        ;;
-    .rar)
-        if command -v rar &> /dev/null; then
-            rar a "$OUTPUT_FILE" "${FILES[@]}"
-        else
-            echo "Error: 'rar' command not found."
-            exit 1
-        fi
-        ;;
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -f|--format)
+      [[ $# -ge 2 ]] || die "$1 requires a format (e.g. .tar.zst or 7z)."
+      TARGET_EXT="$(normalize_ext "$2")"; shift 2 ;;
+    -o|--output)
+      [[ $# -ge 2 ]] || die "$1 requires a path."
+      OUTPUT_FILE="$2"; shift 2 ;;
+    --slow)         SPEED_MODE="slow"; LEVEL=""; shift ;;
+    --fast)         SPEED_MODE="fast"; LEVEL=""; shift ;;
+    -l|--level)
+      [[ $# -ge 2 ]] || die "$1 requires a numeric level."
+      SPEED_MODE="level"; LEVEL="$2"; shift 2 ;;
+    -g|--gitignore) USE_GITIGNORE=1; shift ;;
+    -H|--no-hidden) NO_HIDDEN=1; shift ;;
+    -c|--threads)
+      [[ $# -ge 2 ]] || die "$1 requires a number."
+      THREADS="$2"; shift 2 ;;
+    -F|--force)     FORCE=1; shift ;;
+    -y|--yes)       FORCE=1; ASSUME_YES=1; shift ;;
+    -r|--remove)    REMOVE_SRC=1; shift ;;
+    -n|--dry-run)   DRY_RUN=1; shift ;;
+    --no-ouch)      NO_OUCH=1; shift ;;
+    -q|--quiet)     QUIET=1; shift ;;
+    -h|--help)      usage; exit 0 ;;
+    --)             shift; FILES+=("$@"); break ;;
+    -*)             die "Unknown option: $1 (use --help for usage)" ;;
     *)
-        echo "Error: Unsupported extension '$TARGET_EXT' for manual fallback."
-        exit 1
-        ;;
-esac
+      # Shorthand `.ext` ONLY when it is the first non-option arg, not an existing path, and a known archive extension!
+      if [[ -z "$TARGET_EXT" && ${#FILES[@]} -eq 0 && ! -e "$1" ]] && is_known_ext "$1"; then
+        TARGET_EXT="$(normalize_ext "$1")"
+      else
+        FILES+=("$1")
+      fi
+      shift ;;
+  esac
+done
 
-if [ $? -eq 0 ]; then
-    echo "Compression successful: $OUTPUT_FILE"
+[[ ${#FILES[@]} -gt 0 ]] || { usage >&2; exit 1; }
+
+# Validate all inputs exist
+for f in "${FILES[@]}"; do
+  [[ -e "$f" ]] || die "Input not found: $f"
+done
+
+# Resolve extension & output filename
+if [[ -n "$OUTPUT_FILE" ]]; then
+  if [[ -z "$TARGET_EXT" ]]; then
+    TARGET_EXT="$(detect_ext_from_path "$OUTPUT_FILE" || true)"
+  fi
+fi
+
+if [[ -z "$TARGET_EXT" ]]; then
+  if command -v 7z >/dev/null 2>&1 || command -v ouch >/dev/null 2>&1; then
+    TARGET_EXT=".7z"
+  elif command -v zstd >/dev/null 2>&1; then
+    TARGET_EXT=".tar.zst"
+  else
+    TARGET_EXT=".tar.xz"
+  fi
+  [[ "$QUIET" -eq 0 ]] && info "No format specified — defaulting to ${C_B}${TARGET_EXT}${C_0} (best compression)."
+fi
+
+if [[ -z "$OUTPUT_FILE" ]]; then
+  first_abs="$(cd "$(dirname "${FILES[0]}")" && pwd -P)/$(basename "${FILES[0]}")"
+  # Handle `.` or `..` cleanly
+  if [[ "${FILES[0]}" == "." || "${FILES[0]}" == ".." ]]; then
+    base_name="$(basename "$(cd "${FILES[0]}" && pwd -P)")"
+  else
+    base_name="$(basename "${FILES[0]%/}")"
+    # Strip extension only for regular files that aren't pure dotfiles (like .bashrc)
+    if [[ -f "${FILES[0]}" && "$base_name" == ?*.* ]]; then
+      base_name="${base_name%.*}"
+    fi
+  fi
+  OUTPUT_FILE="${base_name}${TARGET_EXT}"
+fi
+
+if [[ -e "$OUTPUT_FILE" && "$FORCE" -eq 0 && "$DRY_RUN" -eq 0 ]]; then
+  die "Output '$OUTPUT_FILE' already exists (pass -F/--force to overwrite)."
+fi
+
+# Measure original size
+ORIG_BYTES="$(total_input_bytes "${FILES[@]}")"
+START_EPOCH="$(date +%s)"
+
+# Build backend command
+CMD=()
+BACKEND=""
+THREADS_EFF="${THREADS:-$(nproc 2>/dev/null || echo 4)}"
+
+if [[ "$NO_OUCH" -eq 0 ]] && command -v ouch >/dev/null 2>&1 && [[ "$TARGET_EXT" != ".rar" ]]; then
+  BACKEND="ouch"
+  CMD=(ouch compress)
+  case "$SPEED_MODE" in
+    slow)  CMD+=(--slow) ;;
+    fast)  CMD+=(--fast) ;;
+    level) CMD+=(-l "$LEVEL") ;;
+  esac
+  [[ "$USE_GITIGNORE" -eq 1 ]] && CMD+=(-g)
+  [[ "$NO_HIDDEN" -eq 1 ]]     && CMD+=(-H)
+  [[ -n "$THREADS" ]]          && CMD+=(-c "$THREADS")
+  [[ "$FORCE" -eq 1 ]]         && CMD+=(-y)
+  [[ "$QUIET" -eq 1 ]]         && CMD+=(-q)
+  CMD+=("${FILES[@]}" "$OUTPUT_FILE")
 else
-    echo "Compression failed."
-    exit 2
+  BACKEND="native"
+  [[ "$FORCE" -eq 1 && -e "$OUTPUT_FILE" && "$DRY_RUN" -eq 0 ]] && rm -f -- "$OUTPUT_FILE"
+  lvl_num=9
+  [[ "$SPEED_MODE" == "fast" ]] && lvl_num=1
+  [[ "$SPEED_MODE" == "level" ]] && lvl_num="$LEVEL"
+
+  case "$TARGET_EXT" in
+    .zip)
+      command -v zip >/dev/null 2>&1 || die "'zip' not installed."
+      CMD=(zip -r "-${lvl_num}" "$OUTPUT_FILE" "${FILES[@]}")
+      ;;
+    .tar.zst|.tzst)
+      command -v zstd >/dev/null 2>&1 || die "'zstd' not installed."
+      z_flag="-19"
+      [[ "$SPEED_MODE" == "fast" ]] && z_flag="-1"
+      [[ "$SPEED_MODE" == "level" ]] && z_flag="-${LEVEL}"
+      CMD=(tar "--use-compress-program=zstd ${z_flag} -T${THREADS_EFF} -q" -cf "$OUTPUT_FILE" "${FILES[@]}")
+      ;;
+    .tar.gz|.tgz)
+      if command -v pigz >/dev/null 2>&1; then
+        CMD=(tar "--use-compress-program=pigz -${lvl_num} -p${THREADS_EFF}" -cf "$OUTPUT_FILE" "${FILES[@]}")
+      else
+        CMD=(tar "--use-compress-program=gzip -${lvl_num}" -cf "$OUTPUT_FILE" "${FILES[@]}")
+      fi
+      ;;
+    .tar.bz2|.tbz2)
+      CMD=(tar "--use-compress-program=bzip2 -${lvl_num}" -cf "$OUTPUT_FILE" "${FILES[@]}")
+      ;;
+    .tar.xz|.txz)
+      xz_flag="-${lvl_num}"
+      [[ "$SPEED_MODE" == "slow" ]] && xz_flag="-9e"
+      CMD=(tar "--use-compress-program=xz ${xz_flag} -T${THREADS_EFF}" -cf "$OUTPUT_FILE" "${FILES[@]}")
+      ;;
+    .tar)
+      CMD=(tar -cf "$OUTPUT_FILE" "${FILES[@]}")
+      ;;
+    .7z)
+      sevenz="$(command -v 7z 2>/dev/null || command -v 7zz 2>/dev/null || true)"
+      [[ -n "$sevenz" ]] || die "'7z' not installed."
+      CMD=("$sevenz" a "-mx=${lvl_num}" "-mmt=${THREADS_EFF}" "$OUTPUT_FILE" "${FILES[@]}")
+      ;;
+    .rar)
+      command -v rar >/dev/null 2>&1 || die "'rar' not installed."
+      CMD=(rar a -m5 "$OUTPUT_FILE" "${FILES[@]}")
+      ;;
+    *)
+      die "Unsupported format '$TARGET_EXT' for fallback tools (install 'ouch' for broader format support)."
+      ;;
+  esac
+fi
+
+if [[ "$DRY_RUN" -eq 1 ]]; then
+  printf '[dry-run] (%s) %s\n' "$BACKEND" "$(fmt_cmd "${CMD[@]}")"
+  exit 0
+fi
+
+mkdir -p "$(dirname "$OUTPUT_FILE")"
+[[ "$QUIET" -eq 0 ]] && info "Compressing with ${C_B}${BACKEND}${C_0} (${SPEED_MODE}) -> ${C_GRN}${OUTPUT_FILE}${C_0}"
+
+"${CMD[@]}"
+
+END_EPOCH="$(date +%s)"
+ELAPSED=$((END_EPOCH - START_EPOCH))
+COMP_BYTES="$(stat -c %s -- "$OUTPUT_FILE" 2>/dev/null || echo 0)"
+
+if [[ "$QUIET" -eq 0 ]]; then
+  pct="0.0"
+  if [[ "$ORIG_BYTES" -gt 0 ]]; then
+    pct="$(awk -v o="$ORIG_BYTES" -v c="$COMP_BYTES" 'BEGIN { printf "%.1f", (1 - c/o) * 100 }')"
+  fi
+  ok "Created ${C_B}${OUTPUT_FILE}${C_0} — $(human_bytes "$ORIG_BYTES") -> $(human_bytes "$COMP_BYTES") (${pct}% saved, ${ELAPSED}s)"
+fi
+
+if [[ "$REMOVE_SRC" -eq 1 ]]; then
+  do_rm=0
+  if [[ "$ASSUME_YES" -eq 1 ]]; then
+    do_rm=1
+  elif [[ -t 0 ]]; then
+    read -r -p "Delete source(s) (${FILES[*]})? [y/N] " ans
+    [[ "${ans,,}" == y* ]] && do_rm=1
+  else
+    warn "Skipping --remove (non-interactive; pass -y to confirm)."
+  fi
+  if [[ "$do_rm" -eq 1 ]]; then
+    rm -rf -- "${FILES[@]}"
+    [[ "$QUIET" -eq 0 ]] && ok "Removed original source(s)."
+  fi
 fi
