@@ -8,6 +8,7 @@ A real-time, true-color terminal weather & landscape simulation featuring:
   • Sculpted rolling hills, catch basins, wind-swaying pines & a warm hillside cabin
     with drifting chimney smoke (flickering briefly on close strikes)
   • Downhill runoff streams, arcing waterfall droplets, cascade mist & rising pools
+  • Dynamic underground karst rivers & hillside springs carved when basins get high
   • Drifting low valley fog & shallow-water 1D wave physics with smooth sub-cell edges
   • Layered volumetric parallax storm clouds with internal sheet-lightning pulses
   • Dynamic wind & gusts that tilt rain, bend trees, strip leaves & blow mist
@@ -596,6 +597,24 @@ class FloodWave:
     width: float
 
 
+@dataclass
+class UndergroundRiver:
+    """Subterranean karst channel carved when pooled runoff gets too high."""
+    sink_x: int
+    exit_x: int
+    direction: int  # -1 left, +1 right
+    is_spring: bool  # True = emerges on lower hillside; False = drains off-screen
+    path: List[Tuple[int, float]]
+    carve_progress: float = 0.0
+    flow: float = 0.0
+    carved_width: float = 1.0
+    jam_pos: int = -1  # index in path where debris/silt jam forms (-1 = clear)
+    jam_level: float = 0.0  # 0.0 = clear .. 1.0 = tightly plugged
+    jam_pressure: float = 0.0  # 0.0 .. 1.0 hydraulic pressure behind jam
+    jam_cooldown: float = 0.0  # seconds after blowout before a new jam can snag
+    surge: float = 0.0  # 0.0 .. 1.0 pressurized blowout surge pulse
+
+
 # ---------------------------------------------------------------------------
 # Storm Simulator Engine
 # ---------------------------------------------------------------------------
@@ -654,8 +673,10 @@ class StormSimulator:
         self.snow: List[float] = []
         self.flux: List[float] = []
         self.wetness: List[float] = []
+        self.seepage: List[float] = []
         self.wave: List[float] = []
         self.wave_v: List[float] = []
+        self.underground_rivers: List[UndergroundRiver] = []
         self.trees: List[PineTree] = []
         self.cabin: Optional[Cabin] = None
         self.cabin_flicker = 0.0
@@ -798,11 +819,11 @@ class StormSimulator:
                 )
                 self.bg_mountains[x] = lerp(min_mtn, max_mtn, clamp(ridge, 0.0, 1.0))
 
-        # Foreground sculpted hills + perched upper pocket + deep valley
-        self.terrain = [1.2] * w
+        # Foreground sculpted hills + perched upper pocket + deep valley (with bedrock for karst rivers)
+        self.terrain = [2.6] * w
         if not self.flat_ground:
-            max_hill = max(4.5, vh * 0.40)
-            min_valley = max(1.2, vh * 0.05)
+            max_hill = max(5.5, vh * 0.42)
+            min_valley = max(2.6, vh * 0.10)
 
             flip = rng.choice((False, True))
             centers = [
@@ -834,7 +855,7 @@ class StormSimulator:
                 smoothed[x] = 0.2 * self.terrain[x - 1] + 0.6 * self.terrain[x] + 0.2 * self.terrain[x + 1]
             self.terrain = smoothed
         else:
-            self.terrain = [1.5] * w
+            self.terrain = [max(2.6, vh * 0.09)] * w
 
         # Precompute terrain slope
         self.slope = [0.0] * w
@@ -851,8 +872,10 @@ class StormSimulator:
             self.snow = [0.0] * w
         self.flux = [0.0] * w
         self.wetness = [0.15] * w
+        self.seepage = [0.0] * w
         self.wave = [0.0] * w
         self.wave_v = [0.0] * w
+        self.underground_rivers = []
 
         # Find a cozy elevated perch for the hillside cabin
         self.cabin = None
@@ -1125,8 +1148,368 @@ class StormSimulator:
             self.water[x] *= 0.20
             self.snow[x] *= 0.20
             self.flux[x] *= 0.20
+            self.seepage[x] *= 0.20
             self.wave[x] *= 0.25
             self.wave_v[x] *= 0.25
+        for river in self.underground_rivers:
+            river.flow *= 0.20
+            river.jam_pressure *= 0.35
+            river.surge *= 0.20
+
+    def _trace_underground_path(self, sink_x: int, direction: int) -> Optional[UndergroundRiver]:
+        vh = self.view_height
+        w = self.width
+        rock_depth = self.terrain[sink_x]
+        if rock_depth < 1.8:
+            return None
+
+        sink_surf_y = vh - rock_depth
+        max_y = vh - 1.0
+
+        # Look ahead in `direction` to see if a lower hillside slope allows a resurgence spring
+        ahead_xs = range(sink_x + direction, w if direction > 0 else -1, direction)
+        min_t_ahead = min((self.terrain[ax] for ax in ahead_xs), default=rock_depth)
+        drop_avail = rock_depth - min_t_ahead
+
+        if drop_avail > 0.90:
+            # Shallower siphon shaft so the tunnel stays high enough to burst out on the lower hillside
+            shaft_drop = clamp(drop_avail * 0.42, 0.95, min(2.0, rock_depth * 0.35))
+        else:
+            # Deep karst sinkhole shaft down into the bedrock aquifer
+            shaft_drop = clamp(rock_depth * 0.42, 1.2, 2.8)
+        shaft_end_y = min(max_y, sink_surf_y + shaft_drop)
+
+        path: List[Tuple[int, float]] = []
+
+        def add_pt(nx: int, ny: float) -> None:
+            ny = clamp(ny, 0.0, max_y)
+            if path:
+                px, py = path[-1]
+                r_prev = int(round(py))
+                r_new = int(round(ny))
+                if abs(r_new - r_prev) > 1:
+                    step_dir = 1 if r_new > r_prev else -1
+                    for ry in range(r_prev + step_dir, r_new, step_dir):
+                        path.append((nx, float(ry)))
+            path.append((nx, ny))
+
+        # Start right below the pool bed so the swallow hole connects seamlessly with the water
+        g_row = int(math.floor(sink_surf_y))
+        y_start = min(max_y, float(g_row + 1))
+        add_pt(sink_x, y_start)
+        add_pt(sink_x, max(y_start, shaft_end_y))
+
+        rng = random.Random(self.terrain_seed ^ (sink_x * 97 + (17 if direction > 0 else 53)))
+        if drop_avail > 0.90:
+            grad = clamp(drop_avail / 42.0, 0.015, 0.055)
+            amp = rng.uniform(0.18, 0.48)
+        else:
+            grad = rng.uniform(0.035, 0.080)
+            amp = rng.uniform(0.28, 0.78)
+        freq = rng.uniform(0.16, 0.30)
+        phase = rng.uniform(0.0, math.tau)
+
+        y = path[-1][1]
+        is_spring = False
+        exit_x = sink_x
+        step_i = 0
+        x = sink_x + direction
+        while 0 <= x < w:
+            step_i += 1
+            surf_y = vh - self.terrain[x]
+            y_ideal = y + grad + math.sin(step_i * freq + phase) * amp * 0.22
+
+            # Break out of a lower hillside slope as a natural resurgence spring
+            if (
+                step_i >= 4
+                and self.terrain[x] < self.terrain[sink_x] - 0.80
+                and y_ideal <= surf_y + 0.50
+                and (self.terrain[x] + self.water[x]) < (self.terrain[sink_x] + self.water[sink_x]) - 0.45
+            ):
+                exit_y = clamp(surf_y + 0.15, 1.0, max_y)
+                add_pt(x, exit_y)
+                is_spring = True
+                exit_x = x
+                break
+
+            min_rock_y = min(max_y, surf_y + 1.05)
+            ny = min_rock_y if y_ideal < min_rock_y else min(max_y, y_ideal)
+            add_pt(x, ny)
+            y = path[-1][1]
+            exit_x = x
+            x += direction
+
+        if step_i < 4:
+            return None
+        return UndergroundRiver(
+            sink_x=sink_x,
+            exit_x=exit_x,
+            direction=direction,
+            is_spring=is_spring,
+            path=path,
+            carve_progress=0.05,
+            flow=0.40,
+            carved_width=1.0,
+        )
+
+    def _plan_underground_river(self, sink_x: int) -> Optional[UndergroundRiver]:
+        w = self.width
+        cand_l = self._trace_underground_path(sink_x, -1)
+        cand_r = self._trace_underground_path(sink_x, 1)
+        cands = [c for c in (cand_l, cand_r) if c is not None]
+        if not cands:
+            return None
+
+        used_edge_dirs = {r.direction for r in self.underground_rivers if not r.is_spring}
+
+        def score(c: UndergroundRiver) -> float:
+            s = 0.0
+            # Strongly prefer hillside resurgence springs for elevated pockets/tarns
+            if c.is_spring and len(c.path) <= w * 0.55:
+                s += 50.0 - len(c.path) * 0.35
+            else:
+                # For deep bedrock drains, balance unused edge direction & appealing tunnel length
+                if c.direction not in used_edge_dirs:
+                    s += 18.0
+                s += 15.0 - abs(len(c.path) - w * 0.35) * 0.25
+            # Avoid overlapping an existing river's exit too closely
+            for r in self.underground_rivers:
+                if abs(r.exit_x - c.exit_x) < 4 and r.is_spring == c.is_spring:
+                    s -= 25.0
+                if abs(r.sink_x - c.sink_x) < 8 and r.direction == c.direction:
+                    s -= 40.0
+            return s
+
+        cands.sort(key=score, reverse=True)
+        return cands[0]
+
+    def _update_underground_rivers(self, dt: float, fluidity: float) -> None:
+        w = self.width
+        vh = self.view_height
+        water = self.water
+        terrain = self.terrain
+        seepage = self.seepage
+        max_pool_depth = max(2.8, vh * 0.28)
+        t_min = min(terrain)
+        t_max = max(terrain)
+        t_span = max(0.5, t_max - t_min)
+        max_rivers = max(2, min(5, w // 26))
+
+        # 1. Build bedrock seepage where basins rise past their high-water mark
+        edge_margin = max(5, min(9, w // 12))
+        for x in range(w):
+            rel_h = (terrain[x] - t_min) / t_span
+            # Elevated tarns/pockets carve through hills sooner; deep valleys wait until noticeably full
+            if self.flat_ground:
+                thresh = max(0.95, max_pool_depth * 0.20)
+            elif rel_h > 0.25:
+                thresh = max(0.60, max_pool_depth * 0.15)
+            else:
+                thresh = max(1.10, max_pool_depth * 0.30)
+
+            if edge_margin <= x < w - edge_margin and water[x] > thresh and fluidity > 0.10:
+                exc = (water[x] - thresh) / max(0.5, thresh)
+                seepage[x] = min(1.0, seepage[x] + (0.28 + 0.58 * exc) * fluidity * dt)
+            else:
+                seepage[x] = max(0.0, seepage[x] - 0.12 * dt)
+
+        # 2. Detect saturated basin bottoms & spawn new underground drainage rivers
+        if len(self.underground_rivers) < max_rivers and fluidity > 0.15:
+            min_space = max(8, w // 10)
+            x = edge_margin
+            while x < w - edge_margin and len(self.underground_rivers) < max_rivers:
+                if water[x] > 0.20:
+                    # Scan contiguous pooled basin to find its deepest high-pressure point
+                    best_x = x
+                    best_score = -1.0
+                    while x < w - edge_margin and water[x] > 0.15:
+                        sc = water[x] * (0.5 + seepage[x])
+                        if seepage[x] >= 0.99 and sc > best_score:
+                            best_score = sc
+                            best_x = x
+                        x += 1
+                    if best_score > 0.0:
+                        very_high = water[best_x] > max_pool_depth * 0.78
+                        too_close = any(
+                            abs(r.sink_x - best_x) < (5 if (very_high and r.jam_level < 0.25) else min_space)
+                            for r in self.underground_rivers
+                        )
+                        if not too_close:
+                            river = self._plan_underground_river(best_x)
+                            if river is not None:
+                                river.jam_cooldown = random.uniform(6.0, 12.0)
+                                self.underground_rivers.append(river)
+                                for sx in range(max(0, best_x - 3), min(w, best_x + 4)):
+                                    seepage[sx] = 0.0
+                else:
+                    x += 1
+
+        # 3. Advance carving, silt/debris jams, blowouts & subterranean drainage
+        tremor = 0.07 if (self.shake_x != 0) else 0.0
+        for river in self.underground_rivers:
+            sx = river.sink_x
+            sink_w = water[sx]
+            if river.carve_progress < 1.0:
+                if sink_w > 0.10 and fluidity > 0.08:
+                    carve_speed = clamp(12.0 / max(10, len(river.path)), 0.18, 0.55)
+                    carve_speed *= (0.70 + min(1.25, sink_w * 0.42)) * fluidity
+                    river.carve_progress = min(1.0, river.carve_progress + carve_speed * dt)
+                    target_f = clamp(0.35 + sink_w * 0.25, 0.35, 0.85) * fluidity
+                    river.flow += (target_f - river.flow) * min(1.0, dt * 4.0)
+                    water[sx] = max(0.0, water[sx] - min(water[sx], 0.35 * fluidity * dt))
+                else:
+                    river.flow = max(0.0, river.flow - dt * 0.6)
+                continue
+
+            if river.is_spring:
+                drain_floor = 0.16
+                elev_diff = (terrain[sx] + water[sx]) - (terrain[river.exit_x] + water[river.exit_x])
+                head = max(0.0, min(water[sx] - drain_floor, elev_diff - 0.15))
+                burst_head = max(0.75, max_pool_depth * 0.20)
+            else:
+                drain_floor = max(0.42, max_pool_depth * 0.14)
+                head = max(0.0, water[sx] - drain_floor)
+                burst_head = max(1.55, max_pool_depth * 0.40)
+
+            # Decay post-blowout surge & jam cooldown
+            if river.surge > 0.0:
+                river.surge = max(0.0, river.surge - dt * 0.17)
+            if river.jam_cooldown > 0.0:
+                river.jam_cooldown = max(0.0, river.jam_cooldown - dt)
+
+            # Organic debris/silt jamming & pressurized blowouts so basins rise & fall naturally
+            if len(river.path) >= 7 and fluidity > 0.20:
+                if river.jam_level <= 0.0:
+                    # Storm runoff washes mud/twigs into narrow choke points
+                    if river.jam_cooldown <= 0.0 and river.flow > 0.14 and head > 0.12:
+                        jam_chance = (0.045 + 0.075 * self.intensity + 0.03 * abs(self.wind)) * dt
+                        if random.random() < jam_chance:
+                            # Pick an interior tunnel cell past the vertical swallow-hole shaft
+                            tun_start = next(
+                                (i for i, (px, _) in enumerate(river.path) if px != sx),
+                                2,
+                            )
+                            lo = min(len(river.path) - 3, max(2, tun_start + 1))
+                            hi = max(lo, len(river.path) - 3)
+                            river.jam_pos = random.randint(lo, hi)
+                            river.jam_level = 0.20
+                            river.jam_pressure = 0.0
+                else:
+                    # Snag catches more silt until tightly packed
+                    if river.jam_level < 1.0 and river.jam_pressure < 0.85:
+                        pack_rate = (0.16 + 0.22 * self.intensity + 0.15 * river.flow) * fluidity
+                        river.jam_level = min(1.0, river.jam_level + pack_rate * dt)
+
+                    # Build hydrostatic pressure behind the plug as surface water backs up
+                    head_ratio = head / max(0.4, burst_head)
+                    if river.jam_level > 0.40 and head_ratio > 0.42:
+                        p_rate = 0.055 + 0.26 * (max(0.0, head_ratio - 0.42) ** 1.35)
+                        if head_ratio > 1.05:
+                            p_rate += 0.35 * (head_ratio - 1.05)
+                        river.jam_pressure = min(1.0, river.jam_pressure + p_rate * fluidity * dt + tremor * 0.5)
+                    elif head < 0.18:
+                        river.jam_pressure = max(0.0, river.jam_pressure - 0.08 * dt)
+
+                    # Pressurized blowout! Plug bursts open with a rushing surge!
+                    if river.jam_pressure >= 1.0:
+                        river.jam_level = 0.0
+                        river.jam_pos = -1
+                        river.jam_pressure = 0.0
+                        river.surge = 1.0
+                        river.jam_cooldown = random.uniform(9.5, 16.5)
+                        if water[sx] > 0.20:
+                            self.wave_v[sx] -= 0.22
+                            self.splashes.append(Splash(x=float(sx), y=self.surface_y(sx), age=0, max_age=3))
+                        if river.is_spring:
+                            ex = river.exit_x
+                            for _ in range(4):
+                                if len(self.cascade_drops) < 55:
+                                    self.cascade_drops.append(
+                                        CascadeDrop(
+                                            x=float(ex),
+                                            y=vh - terrain[ex] - 0.1,
+                                            vx=river.direction * random.uniform(5.0, 9.5),
+                                            vy=random.uniform(-2.2, -0.2),
+                                            life=0,
+                                        )
+                                    )
+                            for _ in range(3):
+                                if len(self.mist_puffs) < 40:
+                                    self.mist_puffs.append(
+                                        MistPuff(
+                                            x=float(ex) + random.uniform(-0.8, 0.8),
+                                            y=vh - terrain[ex] - 0.5,
+                                            vx=self.wind * 2.0 + river.direction * random.uniform(2.0, 4.5),
+                                            vy=random.uniform(-3.2, -1.4),
+                                            age=0,
+                                            max_age=random.randint(7, 13),
+                                        )
+                                    )
+
+            openness = clamp(1.0 - river.jam_level * 0.94, 0.06, 1.0)
+            surge_mult = 1.0 + 1.35 * river.surge
+            target_flow = clamp((head / max(0.7, max_pool_depth * 0.22)) * openness * surge_mult, 0.0, 1.0) * fluidity
+            river.flow += (target_flow - river.flow) * min(1.0, dt * (5.5 if river.surge > 0.1 else 3.5))
+
+            if river.flow > 0.55 and river.jam_level < 0.2:
+                river.carved_width = min(1.8, river.carved_width + dt * (0.08 + 0.12 * river.surge))
+
+            if head > 0.01 and fluidity > 0.05:
+                drain_rate = (2.6 + head * 3.4) * (0.75 + 0.35 * river.carved_width) * openness * surge_mult * fluidity
+                want = drain_rate * dt
+
+                # Withdraw smoothly across nearby pool columns so the surface doesn't notch
+                ref_lvl = terrain[sx] + water[sx]
+                pool_cols: List[int] = []
+                for dx in range(-2, 3):
+                    cx = sx + dx
+                    if 0 <= cx < w and water[cx] > drain_floor * 0.7:
+                        if abs((terrain[cx] + water[cx]) - ref_lvl) < 0.85:
+                            pool_cols.append(cx)
+
+                drained = 0.0
+                if pool_cols:
+                    total_avail = sum(max(0.0, water[cx] - drain_floor * 0.65) for cx in pool_cols)
+                    take = min(want, total_avail)
+                    if total_avail > 0.0001 and take > 0.0:
+                        for cx in pool_cols:
+                            share = max(0.0, water[cx] - drain_floor * 0.65) / total_avail
+                            amt = min(water[cx], take * share)
+                            water[cx] -= amt
+                            drained += amt
+
+                # Subtle surface whirlpool pull over the active sinkhole (stronger during blowout surge)
+                if water[sx] > 0.20:
+                    self.wave_v[sx] -= (0.028 * river.flow + 0.045 * river.surge)
+
+                # Hillside spring resurfaces into lower valley with cascade droplets & spray mist
+                if river.is_spring and drained > 0.0:
+                    ex = river.exit_x
+                    water[ex] += drained
+                    self.wetness[ex] = 1.0
+                    self.flux[ex] += river.direction * min(0.24, drained * 3.0)
+                    if river.flow > 0.20 and len(self.cascade_drops) < 55:
+                        if random.random() < min(0.75, river.flow * 0.75 + river.surge * 0.35):
+                            self.cascade_drops.append(
+                                CascadeDrop(
+                                    x=float(ex),
+                                    y=vh - terrain[ex] - 0.1,
+                                    vx=river.direction * random.uniform(3.5 + river.surge * 2.5, 7.5 + river.surge * 2.5),
+                                    vy=random.uniform(-1.2 - river.surge * 0.8, 0.4),
+                                    life=0,
+                                )
+                            )
+                    if river.flow > 0.30 and len(self.mist_puffs) < 40 and random.random() < 0.24 * river.flow + 0.25 * river.surge:
+                        self.mist_puffs.append(
+                            MistPuff(
+                                x=float(ex) + random.uniform(-0.5, 0.5),
+                                y=vh - terrain[ex] - 0.4,
+                                vx=self.wind * 2.0 + river.direction * (1.5 + river.surge * 2.0),
+                                vy=random.uniform(-2.4, -1.0),
+                                age=0,
+                                max_age=random.randint(6, 11),
+                            )
+                        )
 
     def step(self, dt: float) -> None:
         if self.paused:
@@ -1531,6 +1914,11 @@ class StormSimulator:
                 next_mist.append(mp)
         self.mist_puffs = next_mist
 
+        # 8b. Karst seepage, underground river carving & subterranean drainage
+        self.water = water
+        self._update_underground_rivers(dt, fluidity)
+        water = self.water
+
         # Slow evaporation, soil drying, and gentle edge outflow (faster drying in desert sandstorm!)
         evap = lerp(0.011, 0.0016, self.intensity) * (4.0 if self.extreme_mode == "sandstorm" else 1.0) * dt
         dry_rate = lerp(0.04, 0.003, self.intensity) * dt
@@ -1538,7 +1926,7 @@ class StormSimulator:
         water[w - 1] = max(0.0, water[w - 1] - water[w - 1] * 0.14 * dt)
         max_pool_depth = max(2.8, vh * 0.28)
         for x in range(w):
-            overflow = max(0.0, water[x] - max_pool_depth * 0.88) * 0.10 * dt
+            overflow = max(0.0, water[x] - max_pool_depth * 0.96) * 0.12 * dt
             water[x] = max(0.0, water[x] - evap - overflow)
             if water[x] < 0.02:
                 wetness[x] = max(0.10, wetness[x] - dry_rate)
@@ -2514,6 +2902,147 @@ class StormSimulator:
                         fgs[y][x] = sc
                         bgs[y][x] = snow_lo
 
+        # 11b. Subterranean Karst Seepage & Underground Drainage Rivers
+        for x in range(w):
+            sp_lvl = self.seepage[x]
+            if sp_lvl > 0.22:
+                g_row = int(math.floor(vh - self.terrain[x]))
+                for dy in (1, 2):
+                    sy = g_row + dy
+                    if 0 <= sy < vh:
+                        tint = clamp((sp_lvl - 0.22) / 0.78, 0.0, 1.0) * (0.55 if dy == 1 else 0.30)
+                        bgs[sy][x] = lerp_rgb(bgs[sy][x], pal["water_deep_hi"], tint)
+                        if sp_lvl > 0.55 and dy == 1:
+                            chars[sy][x] = "░" if ((x + int(self.sim_time * 6)) % 2 == 0) else "·"
+                            fgs[sy][x] = lerp_rgb(pal["water_deep_hi"], pal["water_surf_lo"], tint)
+
+        for river in self.underground_rivers:
+            if not river.path or river.carve_progress <= 0.0:
+                continue
+            carved_n = max(1, int(round(len(river.path) * river.carve_progress)))
+            carved_pts = river.path[:carved_n]
+            is_carving = river.carve_progress < 0.999
+            eff_flow = max(0.42, river.flow) if is_carving else river.flow
+
+            # Pass 1: Subtle darkened wet cave border inside rock around the tunnel
+            for px, py in carved_pts:
+                iy = int(round(py))
+                if not (0 <= px < w and 0 <= iy < vh):
+                    continue
+                g_row = int(math.floor(vh - self.terrain[px]))
+                for dy in (-1, 1):
+                    ry = iy + dy
+                    if g_row < ry < vh:
+                        bgs[ry][px] = lerp_rgb(bgs[ry][px], (6, 9, 16), 0.50)
+                        fgs[ry][px] = lerp_rgb(fgs[ry][px], (16, 22, 34), 0.45)
+
+            # Pass 2: Render carved cavern void, frozen ice vein, debris jam, or flowing current
+            has_jam = (not is_carving) and river.jam_pos >= 0 and river.jam_level > 0.12
+            base_speed = 7.0 + eff_flow * 11.0 + river.surge * 8.0
+            for idx, (px, py) in enumerate(carved_pts):
+                iy = int(round(py))
+                if not (0 <= px < w and 0 <= iy < vh):
+                    continue
+                g_row = int(math.floor(vh - self.terrain[px]))
+                is_exit_cell = river.is_spring and (idx == len(river.path) - 1)
+                if not is_exit_cell and iy < g_row:
+                    continue
+
+                prev_x, prev_y = carved_pts[idx - 1] if idx > 0 else (px, py - 1.0)
+                is_vertical = (idx == 0) or (px == prev_x)
+                dy_seg = py - prev_y
+
+                # Debris / silt jam plug inside the cavern
+                if has_jam and abs(idx - river.jam_pos) <= (1 if river.jam_level > 0.55 else 0):
+                    is_core_jam = (idx == river.jam_pos)
+                    silt_dark: RGB = (62, 46, 32)
+                    silt_hi: RGB = (122, 92, 62)
+                    stress = river.jam_pressure
+                    # High pressure flickers bright cyan seepage cracks right before blowout
+                    if stress > 0.60 and random.random() < (stress - 0.50) * 0.9:
+                        chars[iy][px] = "▒" if is_core_jam else "≈"
+                        fgs[iy][px] = lerp_rgb(pal["water_surf_hi"], (240, 252, 255), stress)
+                        bgs[iy][px] = lerp_rgb(silt_dark, pal["water_deep_hi"], 0.65)
+                    else:
+                        chars[iy][px] = "▓" if (is_core_jam and river.jam_level > 0.45) else "▒"
+                        fgs[iy][px] = lerp_rgb(silt_dark, silt_hi, 0.45 + 0.45 * river.jam_level)
+                        bgs[iy][px] = lerp_rgb((12, 18, 28), silt_dark, river.jam_level * 0.85)
+                    continue
+
+                # Upstream of a jam is backed up & pressurized; downstream slows to a faint trickle
+                if has_jam:
+                    if idx < river.jam_pos:
+                        local_flow = clamp(max(eff_flow, 0.35 + river.jam_pressure * 0.55), 0.0, 1.0)
+                        local_speed = lerp(base_speed, 2.2, river.jam_level * 0.85)
+                    else:
+                        local_flow = eff_flow * clamp(1.0 - river.jam_level * 0.82, 0.08, 1.0)
+                        local_speed = max(2.5, base_speed * 0.45)
+                else:
+                    local_flow = eff_flow
+                    local_speed = base_speed
+
+                if local_flow < 0.05:
+                    # Drained dry carved cavern remaining in the bedrock
+                    bgs[iy][px] = (5, 7, 13)
+                    chars[iy][px] = "·" if (px + iy) % 3 == 0 else " "
+                    fgs[iy][px] = (28, 44, 62)
+                elif frz > 0.65:
+                    # Frozen subterranean ice river
+                    bgs[iy][px] = (14, 34, 58)
+                    chars[iy][px] = "▓" if (px + iy) % 2 == 0 else "▒"
+                    fgs[iy][px] = lerp_rgb((145, 204, 238), (225, 246, 255), 0.35 + 0.35 * ((px + idx) % 2))
+                else:
+                    wave_val = 0.5 + 0.5 * math.sin(idx * 0.65 - self.sim_time * local_speed)
+                    phase = int(self.sim_time * local_speed - idx) % 4
+                    backed_up = has_jam and idx < river.jam_pos
+                    ug_bg = lerp_rgb((6, 18, 38), pal["water_deep_hi"], clamp(0.30 + local_flow * 0.55, 0.0, 1.0))
+                    ug_fg = lerp_rgb(
+                        pal["water_surf_lo"],
+                        pal["water_surf_hi"],
+                        clamp(0.25 + local_flow * 0.52 + wave_val * 0.32, 0.0, 1.0),
+                    )
+                    if river.surge > 0.08:
+                        ug_fg = lerp_rgb(ug_fg, (242, 252, 255), river.surge * 0.68)
+                        ug_bg = lerp_rgb(ug_bg, pal["water_surf_lo"], river.surge * 0.45)
+
+                    if is_carving and idx >= carved_n - 2:
+                        ug_fg = lerp_rgb(ug_fg, (235, 250, 255), 0.72)
+                        glyph = ("▒", "░", "≈", "·")[phase]
+                    elif backed_up and idx == river.jam_pos - 1 and river.jam_pressure > 0.35:
+                        # Foaming pressurized water pushing directly against the debris jam
+                        ug_fg = lerp_rgb(ug_fg, (232, 248, 255), river.jam_pressure * 0.65)
+                        glyph = ("▓", "▒", "≈", "▒")[phase]
+                    elif is_exit_cell:
+                        ug_fg = lerp_rgb(ug_fg, (235, 250, 255), 0.65)
+                        glyph = ("▓", "≈", "▒", "≈")[phase]
+                    elif is_vertical:
+                        glyph = ("│", "┆", "▒", "┃")[phase]
+                    elif dy_seg > 0.25:
+                        glyph = ("╲", "≈", "▒", "~")[phase] if river.direction > 0 else ("╱", "≈", "▒", "~")[phase]
+                    elif river.surge > 0.25:
+                        glyph = ("▓", "≈", "▒", "≈")[phase]
+                    elif local_flow > 0.45:
+                        glyph = ("≈", "~", "▒", "≈")[phase]
+                    else:
+                        glyph = ("~", "∼", "─", "·")[phase]
+
+                    chars[iy][px] = glyph
+                    fgs[iy][px] = ug_fg
+                    bgs[iy][px] = ug_bg
+
+                    # Scoured wider cavern belly during sustained heavy drainage or backed-up pressure
+                    if (
+                        river.carved_width > 1.35
+                        and local_flow > 0.35
+                        and not is_vertical
+                        and not is_exit_cell
+                        and iy + 1 < vh
+                    ):
+                        deep_c = lerp_rgb(pal["water_deep_lo"], pal["water_deep_hi"], 0.50 + local_flow * 0.25)
+                        bgs[iy + 1][px] = deep_c
+                        chars[iy + 1][px] = "≈" if wave_val > 0.62 else " "
+                        fgs[iy + 1][px] = pal["water_surf_lo"]
+
         # 12. Arcing waterfall droplets & rising cascade mist
         for cd in self.cascade_drops:
             ix, iy = int(cd.x), int(cd.y)
@@ -2842,7 +3371,13 @@ class StormSimulator:
             ground_stat = f"Snow {snow_pct:2d}%" + (f" Ice:{water_pct:2d}%" if water_pct > 2 else "")
             season_hint = "w:rain"
         else:
-            ground_stat = f"Basin {water_pct:2d}% (Str:{runoff_cols:2d})"
+            ug_n = len(self.underground_rivers)
+            jam_n = sum(1 for r in self.underground_rivers if r.jam_level > 0.30)
+            if ug_n > 0:
+                ug_tag = f" UG:{ug_n}({jam_n}jam)" if jam_n > 0 else f" UG:{ug_n}"
+            else:
+                ug_tag = ""
+            ground_stat = f"Basin {water_pct:2d}% (Str:{runoff_cols:2d}{ug_tag})"
             season_hint = "w:winter"
 
         left = (
