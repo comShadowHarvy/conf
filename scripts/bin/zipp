@@ -1,673 +1,1031 @@
 #!/usr/bin/env python3
 """
-zipp - Enhanced compression utility with multi-format support
-Backward compatible with original bash version while adding powerful new features.
+zipp v2.0 — Fast multi-format archive creator with atomic writes, live progress,
+integrity verification, smart excludes, and .gitignore support.
+
+Backward compatible with single-argument usage (`zipp myfile.txt` -> `myfile.txt.zip`).
 """
 
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
 import argparse
 import configparser
 import fnmatch
+import json
 import logging
 import os
+from pathlib import Path
 import shlex
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
-from abc import ABC, abstractmethod
-from pathlib import Path
-from typing import List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple
+
+try:
+    from rich.console import Console
+    from rich.panel import Panel
+    from rich.progress import Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
+    from rich.table import Table
+    HAS_RICH = True
+except ImportError:
+    HAS_RICH = False
+
+console = Console() if HAS_RICH else None
 
 
 class CompressionError(Exception):
     """Custom exception for compression-related errors."""
-    pass
 
+
+def format_size(size_bytes: float) -> str:
+    val = float(size_bytes)
+    sign = "-" if val < 0 else ""
+    val = abs(val)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if val < 1024.0:
+            if unit == "B":
+                return f"{sign}{int(val)} B"
+            return f"{sign}{val:.2f} {unit}" if val < 10 else f"{sign}{val:.1f} {unit}"
+        val /= 1024.0
+    return f"{sign}{val:.1f} PiB"
+
+
+# --- Exclude Normalization Helpers -------------------------------------------
+
+def _expand_zip_excludes(excludes: List[str]) -> List[str]:
+    """Translate generic patterns (e.g. .git/**, *.pyc) into Info-ZIP -x patterns."""
+    out: List[str] = []
+    seen: set[str] = set()
+    for raw in excludes:
+        p = raw.strip().rstrip("/")
+        if not p:
+            continue
+        candidates: List[str] = []
+        if p.endswith("/**"):
+            base = p[:-3].rstrip("/")
+            candidates.extend([base, f"{base}/*", f"*/{base}", f"*/{base}/*"])
+        elif "/" not in p:
+            candidates.extend([p, f"*/{p}", f"{p}/*", f"*/{p}/*"])
+        else:
+            candidates.extend([p, f"*/{p}"])
+        for c in candidates:
+            if c not in seen:
+                seen.add(c)
+                out.append(c)
+    return out
+
+
+def _expand_tar_excludes(excludes: List[str]) -> List[str]:
+    """Translate generic patterns into GNU tar --exclude patterns."""
+    out: List[str] = []
+    seen: set[str] = set()
+    for raw in excludes:
+        p = raw.strip().rstrip("/")
+        if not p:
+            continue
+        if p.endswith("/**"):
+            p = p[:-3].rstrip("/")
+        if p and p not in seen:
+            seen.add(p)
+            out.append(p)
+    return out
+
+
+def _expand_7z_excludes(excludes: List[str]) -> List[str]:
+    """Translate generic patterns into 7z -xr! patterns."""
+    out: List[str] = []
+    seen: set[str] = set()
+    for raw in excludes:
+        p = raw.strip().rstrip("/")
+        if not p:
+            continue
+        if p.endswith("/**"):
+            p = p[:-3].rstrip("/")
+        if p and p not in seen:
+            seen.add(p)
+            out.append(p)
+    return out
+
+
+# --- Compressor Backends -----------------------------------------------------
 
 class Compressor(ABC):
     """Abstract base class for compression backends."""
-    
-    def __init__(self, level: int = 9, preserve_timestamps: bool = True, threads: Optional[int] = None):
-        self.level = max(0, min(9, level))  # Clamp to 0-9
+
+    def __init__(
+        self,
+        level: int = 9,
+        preserve_timestamps: bool = True,
+        threads: Optional[int] = None,
+        encrypt: bool = False,
+        ultra: bool = False,
+    ):
+        self.ultra = ultra
+        self.level = 9 if ultra else max(0, min(9, level))
         self.preserve_timestamps = preserve_timestamps
-        self.threads = threads or os.cpu_count()
-    
+        self.threads = max(1, threads or (os.cpu_count() or 1))
+        self.encrypt = encrypt
+
+    @property
+    @abstractmethod
+    def format_id(self) -> str:
+        pass
+
+    @property
+    @abstractmethod
+    def primary_ext(self) -> str:
+        pass
+
     @property
     @abstractmethod
     def extensions(self) -> List[str]:
-        """File extensions this compressor handles."""
         pass
-    
+
     @property
     @abstractmethod
-    def command_name(self) -> str:
-        """Primary command name for this compressor."""
+    def required_commands(self) -> List[str]:
         pass
-    
+
+    @property
+    def supports_encryption(self) -> bool:
+        return False
+
+    @property
+    def backend_label(self) -> str:
+        return " + ".join(self.required_commands)
+
+    @property
+    def ultra_spec(self) -> str:
+        return "max (-9)"
+
     @abstractmethod
     def build_command(self, sources: List[str], output: str, excludes: List[str]) -> List[str]:
-        """Build the compression command."""
         pass
-    
+
     @abstractmethod
-    def validate_command(self, archive: str) -> List[str]:
-        """Build command to validate archive integrity."""
+    def validate_command(self, archive: str) -> Optional[List[str]]:
         pass
-    
+
     def is_available(self) -> bool:
-        """Check if this compressor is available on the system."""
-        return shutil.which(self.command_name) is not None
-    
-    def get_level_flag(self) -> str:
-        """Convert generic level (0-9) to format-specific flag."""
-        return f"-{self.level}"
+        return all(shutil.which(cmd) is not None for cmd in self.required_commands)
 
 
 class ZipCompressor(Compressor):
-    """ZIP format compressor using standard zip command."""
-    
+    @property
+    def format_id(self) -> str:
+        return "zip"
+
+    @property
+    def primary_ext(self) -> str:
+        return ".zip"
+
     @property
     def extensions(self) -> List[str]:
-        return ['.zip']
-    
+        return [".zip"]
+
     @property
-    def command_name(self) -> str:
-        return 'zip'
-    
+    def required_commands(self) -> List[str]:
+        return ["zip"]
+
+    @property
+    def supports_encryption(self) -> bool:
+        return True
+
     def build_command(self, sources: List[str], output: str, excludes: List[str]) -> List[str]:
-        cmd = ['zip', self.get_level_flag()]
-        
-        # Add recursive flag if any source is a directory
+        cmd = ["zip", f"-{self.level}", "-q"]
         if any(os.path.isdir(src) for src in sources):
-            cmd.append('-r')
-        
-        # Preserve timestamps
-        if self.preserve_timestamps:
-            cmd.append('-X')
-        
+            cmd.append("-r")
+        # NOTE: In Info-ZIP, -X STRIPS extra attributes (UID/GID/extended timestamps).
+        if not self.preserve_timestamps:
+            cmd.append("-X")
+        if self.encrypt:
+            cmd.append("-e")
         cmd.append(output)
         cmd.extend(sources)
-        
-        # Add excludes
-        for pattern in excludes:
-            cmd.extend(['-x', pattern])
-        
+        for pattern in _expand_zip_excludes(excludes):
+            cmd.extend(["-x", pattern])
         return cmd
-    
-    def validate_command(self, archive: str) -> List[str]:
-        return ['unzip', '-t', archive]
+
+    def validate_command(self, archive: str) -> Optional[List[str]]:
+        if self.encrypt:
+            return None  # unzip -t would re-prompt for password interactively
+        if shutil.which("unzip"):
+            return ["unzip", "-tqq", archive]
+        return ["zip", "-T", archive]
+
+
+class TarCompressor(Compressor):
+    @property
+    def format_id(self) -> str:
+        return "tar"
+
+    @property
+    def primary_ext(self) -> str:
+        return ".tar"
+
+    @property
+    def extensions(self) -> List[str]:
+        return [".tar"]
+
+    @property
+    def required_commands(self) -> List[str]:
+        return ["tar"]
+
+    @property
+    def ultra_spec(self) -> str:
+        return "-"
+
+    def build_command(self, sources: List[str], output: str, excludes: List[str]) -> List[str]:
+        cmd = ["tar", "-cf", output]
+        for pattern in _expand_tar_excludes(excludes):
+            cmd.extend(["--exclude", pattern])
+        cmd.extend(sources)
+        return cmd
+
+    def validate_command(self, archive: str) -> Optional[List[str]]:
+        return ["tar", "-tf", archive]
+
+
+class TarZstCompressor(Compressor):
+    @property
+    def format_id(self) -> str:
+        return "tar.zst"
+
+    @property
+    def primary_ext(self) -> str:
+        return ".tar.zst"
+
+    @property
+    def extensions(self) -> List[str]:
+        return [".tar.zst", ".tzst"]
+
+    @property
+    def required_commands(self) -> List[str]:
+        return ["tar", "zstd"]
+
+    @property
+    def ultra_spec(self) -> str:
+        return "zstd --ultra -22 --long"
+
+    def _zstd_level(self) -> int:
+        # Map generic 0-9 to practical zstd 1-19 scale
+        mapping = {0: 1, 1: 1, 2: 3, 3: 5, 4: 7, 5: 9, 6: 12, 7: 15, 8: 17, 9: 19}
+        return mapping.get(self.level, 19)
+
+    def build_command(self, sources: List[str], output: str, excludes: List[str]) -> List[str]:
+        if self.ultra:
+            prog = f"zstd --ultra -22 --long -T{self.threads} -q"
+        else:
+            prog = f"zstd -{self._zstd_level()} -T{self.threads} -q"
+        cmd = ["tar", f"--use-compress-program={prog}", "-cf", output]
+        for pattern in _expand_tar_excludes(excludes):
+            cmd.extend(["--exclude", pattern])
+        cmd.extend(sources)
+        return cmd
+
+    def validate_command(self, archive: str) -> Optional[List[str]]:
+        return ["tar", "--use-compress-program=zstd -d -q", "-tf", archive]
 
 
 class TarGzCompressor(Compressor):
-    """TAR.GZ format compressor with pigz fallback to gzip."""
-    
+    @property
+    def format_id(self) -> str:
+        return "tar.gz"
+
+    @property
+    def primary_ext(self) -> str:
+        return ".tar.gz"
+
     @property
     def extensions(self) -> List[str]:
-        return ['.tar.gz', '.tgz']
-    
+        return [".tar.gz", ".tgz"]
+
+    def _gzip_bin(self) -> str:
+        return "pigz" if shutil.which("pigz") else "gzip"
+
     @property
-    def command_name(self) -> str:
-        return 'tar'
-    
-    def _get_gzip_command(self) -> str:
-        """Get the best available gzip command (pigz preferred for parallel compression)."""
-        if shutil.which('pigz'):
-            return 'pigz'
-        return 'gzip'
-    
+    def required_commands(self) -> List[str]:
+        return ["tar", self._gzip_bin()]
+
+    @property
+    def ultra_spec(self) -> str:
+        return "pigz -11 (Zopfli)" if self._gzip_bin() == "pigz" else "gzip -9"
+
     def build_command(self, sources: List[str], output: str, excludes: List[str]) -> List[str]:
-        gzip_cmd = self._get_gzip_command()
-        
-        # Build exclude patterns for tar
-        exclude_args = []
-        for pattern in excludes:
-            exclude_args.extend(['--exclude', pattern])
-        
-        # Use pigz with threads if available, otherwise gzip
-        if gzip_cmd == 'pigz':
-            compress_prog = f"pigz -{self.level} -p{self.threads}"
+        gz = self._gzip_bin()
+        if gz == "pigz":
+            lvl = 11 if self.ultra else self.level
+            prog = f"pigz -{lvl} -p{self.threads}"
         else:
-            compress_prog = f"gzip -{self.level}"
-        
-        cmd = ['tar', f'--use-compress-program={compress_prog}', '-cf', output]
-        cmd.extend(exclude_args)
+            prog = f"gzip -{self.level}"
+        cmd = ["tar", f"--use-compress-program={prog}", "-cf", output]
+        for pattern in _expand_tar_excludes(excludes):
+            cmd.extend(["--exclude", pattern])
         cmd.extend(sources)
-        
         return cmd
-    
-    def validate_command(self, archive: str) -> List[str]:
-        return ['tar', '-tzf', archive]
+
+    def validate_command(self, archive: str) -> Optional[List[str]]:
+        return ["tar", "-tzf", archive]
 
 
 class TarXzCompressor(Compressor):
-    """TAR.XZ format compressor."""
-    
+    @property
+    def format_id(self) -> str:
+        return "tar.xz"
+
+    @property
+    def primary_ext(self) -> str:
+        return ".tar.xz"
+
     @property
     def extensions(self) -> List[str]:
-        return ['.tar.xz', '.txz']
-    
+        return [".tar.xz", ".txz"]
+
     @property
-    def command_name(self) -> str:
-        return 'tar'
-    
+    def required_commands(self) -> List[str]:
+        return ["tar", "xz"]
+
+    @property
+    def ultra_spec(self) -> str:
+        return "xz -9e (extreme LZMA2)"
+
     def build_command(self, sources: List[str], output: str, excludes: List[str]) -> List[str]:
-        # XZ compression level mapping (0-9)
-        compress_prog = f"xz -{self.level} -T{self.threads}"
-        cmd = ['tar', f'--use-compress-program={compress_prog}', '-cf', output]
-        
-        # Add excludes
-        for pattern in excludes:
-            cmd.extend(['--exclude', pattern])
-        
+        flag = "-9e" if self.ultra else f"-{self.level}"
+        prog = f"xz {flag} -T{self.threads}"
+        cmd = ["tar", f"--use-compress-program={prog}", "-cf", output]
+        for pattern in _expand_tar_excludes(excludes):
+            cmd.extend(["--exclude", pattern])
         cmd.extend(sources)
         return cmd
-    
-    def validate_command(self, archive: str) -> List[str]:
-        return ['tar', '-tJf', archive]
+
+    def validate_command(self, archive: str) -> Optional[List[str]]:
+        return ["tar", "-tJf", archive]
+
+
+class TarBz2Compressor(Compressor):
+    @property
+    def format_id(self) -> str:
+        return "tar.bz2"
+
+    @property
+    def primary_ext(self) -> str:
+        return ".tar.bz2"
+
+    @property
+    def extensions(self) -> List[str]:
+        return [".tar.bz2", ".tbz2"]
+
+    def _bz2_bin(self) -> str:
+        return "pbzip2" if shutil.which("pbzip2") else "bzip2"
+
+    @property
+    def required_commands(self) -> List[str]:
+        return ["tar", self._bz2_bin()]
+
+    def build_command(self, sources: List[str], output: str, excludes: List[str]) -> List[str]:
+        bz = self._bz2_bin()
+        lvl = max(1, self.level)
+        prog = f"pbzip2 -{lvl} -p{self.threads}" if bz == "pbzip2" else f"bzip2 -{lvl}"
+        cmd = ["tar", f"--use-compress-program={prog}", "-cf", output]
+        for pattern in _expand_tar_excludes(excludes):
+            cmd.extend(["--exclude", pattern])
+        cmd.extend(sources)
+        return cmd
+
+    def validate_command(self, archive: str) -> Optional[List[str]]:
+        return ["tar", "-tjf", archive]
 
 
 class SevenZCompressor(Compressor):
-    """7-Zip format compressor."""
-    
+    @property
+    def format_id(self) -> str:
+        return "7z"
+
+    @property
+    def primary_ext(self) -> str:
+        return ".7z"
+
     @property
     def extensions(self) -> List[str]:
-        return ['.7z']
-    
+        return [".7z"]
+
+    def _bin(self) -> str:
+        return "7z" if shutil.which("7z") else "7zz"
+
     @property
-    def command_name(self) -> str:
-        return '7z'
-    
-    def get_level_flag(self) -> str:
-        """7z uses -mx=N format."""
-        return f"-mx={self.level}"
-    
+    def required_commands(self) -> List[str]:
+        return [self._bin()]
+
+    @property
+    def supports_encryption(self) -> bool:
+        return True
+
+    @property
+    def ultra_spec(self) -> str:
+        return "LZMA2 -mx=9 -md=64m -mfb=273 -ms=on"
+
     def build_command(self, sources: List[str], output: str, excludes: List[str]) -> List[str]:
-        cmd = ['7z', 'a', self.get_level_flag(), f"-mmt={self.threads}"]
-        
+        cmd = [self._bin(), "a", f"-mx={self.level}", f"-mmt={self.threads}", "-bso0", "-bsp0"]
+        if self.ultra:
+            cmd.extend(["-m0=lzma2", "-md=64m", "-mfb=273", "-ms=on"])
         if self.preserve_timestamps:
-            cmd.append('-mtc=on')
-        
+            cmd.append("-mtc=on")
+        if self.encrypt:
+            cmd.extend(["-p", "-mhe=on"])
         cmd.append(output)
         cmd.extend(sources)
-        
-        # Add excludes using 7z syntax
-        for pattern in excludes:
+        for pattern in _expand_7z_excludes(excludes):
             cmd.append(f"-xr!{pattern}")
-        
         return cmd
-    
-    def validate_command(self, archive: str) -> List[str]:
-        return ['7z', 't', archive]
 
+    def validate_command(self, archive: str) -> Optional[List[str]]:
+        if self.encrypt:
+            return None
+        return [self._bin(), "t", "-bso0", "-bsp0", archive]
+
+
+# --- Configuration -----------------------------------------------------------
 
 class ZippConfig:
-    """Configuration management for zipp."""
-    
     DEFAULT_CONFIG = {
-        'format': 'auto',
-        'level': '9',
-        'preserve_timestamps': 'true',
-        'threads': '0',  # 0 means auto-detect
-        'excludes': '.git/** __pycache__/** *.pyc .DS_Store Thumbs.db'
+        "format": "auto",
+        "level": "9",
+        "ultra": "false",
+        "preserve_timestamps": "true",
+        "threads": "0",
+        "excludes": ".git/** __pycache__/** *.pyc .DS_Store Thumbs.db",
     }
-    
+
     def __init__(self, config_file: Optional[str] = None):
         self.config = configparser.ConfigParser()
-        self.config['DEFAULT'] = self.DEFAULT_CONFIG
-        
-        # Try to load config file
-        config_paths = []
+        self.config["DEFAULT"] = dict(self.DEFAULT_CONFIG)
+        self.loaded_from: Optional[str] = None
+
+        candidates = []
         if config_file:
-            config_paths.append(config_file)
-        
-        # Standard config locations
-        config_paths.extend([
-            os.path.expanduser('~/.config/zipp/config.ini'),
-            os.path.expanduser('~/.zipp.ini'),
-            os.path.join(os.getcwd(), '.zipp.ini')
+            candidates.append(config_file)
+        candidates.extend([
+            os.path.join(os.getcwd(), ".zipp.ini"),
+            os.path.expanduser("~/.config/zipp/config.ini"),
+            os.path.expanduser("~/.zipp.ini"),
         ])
-        
-        for path in config_paths:
-            if os.path.exists(path):
+
+        for path in candidates:
+            if os.path.isfile(path):
                 self.config.read(path)
-                logging.info(f"Loaded config from: {path}")
+                self.loaded_from = path
+                logging.debug("Loaded config from: %s", path)
                 break
-    
-    def get(self, key: str, fallback=None):
-        """Get configuration value."""
-        return self.config.get('DEFAULT', key, fallback=fallback)
-    
+
+    def get(self, key: str, fallback: Any = None) -> Any:
+        return self.config.get("DEFAULT", key, fallback=fallback)
+
     def get_excludes(self) -> List[str]:
-        """Get exclude patterns as a list."""
-        excludes_str = self.get('excludes', '')
-        return [pattern.strip() for pattern in excludes_str.split() if pattern.strip()]
-    
+        raw = self.get("excludes", "")
+        return [p.strip() for p in raw.split() if p.strip()]
+
     @classmethod
-    def create_sample_config(cls, path: str):
-        """Create a sample configuration file."""
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        
-        config = configparser.ConfigParser()
-        config['DEFAULT'] = cls.DEFAULT_CONFIG
-        
-        with open(path, 'w') as f:
+    def create_sample_config(cls, path: str) -> None:
+        parent = os.path.dirname(os.path.abspath(path))
+        os.makedirs(parent, exist_ok=True)
+        cfg = configparser.ConfigParser()
+        cfg["DEFAULT"] = dict(cls.DEFAULT_CONFIG)
+        with open(path, "w", encoding="utf-8") as f:
             f.write("# Zipp Configuration File\n")
-            f.write("# Format: auto, zip, tar.gz, tar.xz, 7z\n")
+            f.write("# Format: auto, zip, tar.zst, tar.gz, tar.xz, tar.bz2, tar, 7z\n")
             f.write("# Level: 0-9 (0=fastest, 9=best compression, default=9)\n")
             f.write("# Excludes: space-separated patterns\n\n")
-            config.write(f)
+            cfg.write(f)
 
 
-class ProgressIndicator:
-    """Handle progress indication during compression."""
-    
-    def __init__(self, enabled: bool = True, use_pv: bool = None):
-        self.enabled = enabled
-        self.use_pv = use_pv if use_pv is not None else shutil.which('pv') is not None
-    
-    def wrap_command(self, cmd: List[str], total_size: Optional[int] = None) -> List[str]:
-        """Wrap command with progress indicator if available and enabled."""
-        if not self.enabled or not self.use_pv:
-            return cmd
-        
-        # Insert pv into the pipeline for tar commands
-        if cmd[0] == 'tar' or (len(cmd) > 1 and cmd[1] == 'tar'):
-            pv_cmd = ['pv']
-            if total_size:
-                pv_cmd.extend(['-s', str(total_size)])
-            # This is a simplified approach - in practice we'd need more complex piping
-            return cmd
-        
-        return cmd
+# --- Main Application --------------------------------------------------------
 
+class ZippApp:
+    CANONICAL_COMPRESSORS = [
+        ZipCompressor,
+        TarZstCompressor,
+        TarGzCompressor,
+        TarXzCompressor,
+        TarBz2Compressor,
+        TarCompressor,
+        SevenZCompressor,
+    ]
 
-class ZippMain:
-    """Main zipp application."""
-    
-    def __init__(self):
-        self.compressors = {
-            'zip': ZipCompressor,
-            'tar.gz': TarGzCompressor, 
-            'tgz': TarGzCompressor,
-            'tar.xz': TarXzCompressor,
-            'txz': TarXzCompressor,
-            '7z': SevenZCompressor
-        }
-        
-        self.setup_logging()
-    
-    def setup_logging(self):
-        """Setup logging configuration."""
-        logging.basicConfig(
-            level=logging.INFO,
-            format='%(levelname)s: %(message)s'
-        )
-    
-    def detect_format(self, output_path: str, format_hint: str = 'auto') -> str:
-        """Detect compression format from output path or hint."""
-        if format_hint != 'auto':
+    FORMAT_MAP = {
+        "zip": ZipCompressor,
+        "tar.zst": TarZstCompressor,
+        "tzst": TarZstCompressor,
+        "zst": TarZstCompressor,
+        "tar.gz": TarGzCompressor,
+        "tgz": TarGzCompressor,
+        "tar.xz": TarXzCompressor,
+        "txz": TarXzCompressor,
+        "tar.bz2": TarBz2Compressor,
+        "tbz2": TarBz2Compressor,
+        "tar": TarCompressor,
+        "7z": SevenZCompressor,
+    }
+
+    def __init__(self) -> None:
+        logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+
+    def detect_format(self, output_path: str, format_hint: str = "auto") -> str:
+        if format_hint != "auto":
             return format_hint
-        
-        # Extract extension(s) from filename
-        path = Path(output_path.lower())
-        
-        # Handle double extensions like .tar.gz
-        if path.suffix == '.gz' and path.stem.endswith('.tar'):
-            return 'tar.gz'
-        elif path.suffix == '.xz' and path.stem.endswith('.tar'):
-            return 'tar.xz'
-        
-        # Single extensions
-        ext = path.suffix
-        if ext == '.zip':
-            return 'zip'
-        elif ext in ['.tgz']:
-            return 'tar.gz'
-        elif ext in ['.txz']:
-            return 'tar.xz'
-        elif ext == '.7z':
-            return '7z'
-        
-        # Default to zip
-        logging.warning(f"Could not detect format from '{output_path}', defaulting to zip")
-        return 'zip'
-    
-    def calculate_total_size(self, sources: List[str], excludes: List[str]) -> int:
-        """Calculate total size of sources, respecting exclude patterns."""
-        total_size = 0
-        
-        for source in sources:
-            if os.path.isfile(source):
-                if not self.is_excluded(source, excludes):
-                    total_size += os.path.getsize(source)
-            elif os.path.isdir(source):
-                for root, dirs, files in os.walk(source):
-                    # Remove excluded directories from dirs list to prevent walking them
-                    dirs[:] = [d for d in dirs if not self.is_excluded(os.path.join(root, d), excludes)]
-                    
-                    for file in files:
-                        filepath = os.path.join(root, file)
-                        if not self.is_excluded(filepath, excludes):
-                            try:
-                                total_size += os.path.getsize(filepath)
-                            except OSError:
-                                pass  # Skip files we can't read
-        
-        return total_size
-    
-    def is_excluded(self, path: str, excludes: List[str]) -> bool:
-        """Check if path matches any exclude pattern."""
-        for pattern in excludes:
-            # Convert ** glob patterns to standard fnmatch patterns
-            if '**' in pattern:
-                # For patterns like ".git/**", match if path starts with ".git/" or is exactly ".git"
-                base_pattern = pattern.replace('/**', '')
-                if path.startswith(base_pattern + '/') or path == base_pattern:
-                    return True
-                # Also check relative patterns
-                norm_path = path.replace(os.path.sep, '/')
-                if '/' + base_pattern + '/' in '/' + norm_path + '/' or norm_path.endswith('/' + base_pattern):
-                    return True
-            elif fnmatch.fnmatch(path, pattern) or fnmatch.fnmatch(os.path.basename(path), pattern):
-                return True
-            # Check if any parent directory matches pattern
-            parts = Path(path).parts
-            for i in range(len(parts)):
-                subpath = '/'.join(parts[:i+1])
-                if fnmatch.fnmatch(subpath, pattern):
-                    return True
-        return False
-    
-    def create_archive(self, sources: List[str], output: str, format_name: str, 
-                      level: int, excludes: List[str], preserve_timestamps: bool,
-                      threads: int, progress: bool) -> Tuple[int, int]:
-        """Create archive and return (original_size, compressed_size)."""
-        
-        # Get the appropriate compressor
-        if format_name not in self.compressors:
-            raise CompressionError(f"Unsupported format: {format_name}")
-        
-        compressor_class = self.compressors[format_name]
-        compressor = compressor_class(level=level, preserve_timestamps=preserve_timestamps, threads=threads)
-        
-        if not compressor.is_available():
-            raise CompressionError(f"Command '{compressor.command_name}' not available for {format_name} format")
-        
-        # Calculate original size
-        logging.info("Calculating original size...")
-        original_size = self.calculate_total_size(sources, excludes)
-        
-        # Build compression command
-        cmd = compressor.build_command(sources, output, excludes)
-        
-        # Add progress indication
-        if progress:
-            progress_indicator = ProgressIndicator(enabled=True)
-            cmd = progress_indicator.wrap_command(cmd, original_size)
-        
-        logging.info(f"Creating {format_name} archive: {output}")
-        logging.debug(f"Command: {' '.join(shlex.quote(arg) for arg in cmd)}")
-        
-        # Execute compression
-        try:
-            result = subprocess.run(cmd, capture_output=True, text=True, check=True)
-            if result.stderr and logging.getLogger().level <= logging.DEBUG:
-                logging.debug(f"Stderr: {result.stderr}")
-        except subprocess.CalledProcessError as e:
-            logging.error(f"Compression failed: {e}")
-            if e.stderr:
-                logging.error(f"Error output: {e.stderr}")
-            raise CompressionError(f"Compression command failed: {e}")
-        
-        # Validate archive
-        logging.info("Validating archive...")
-        validation_cmd = compressor.validate_command(output)
-        try:
-            subprocess.run(validation_cmd, capture_output=True, check=True)
-            logging.info("Archive validation successful")
-        except subprocess.CalledProcessError as e:
-            logging.warning(f"Archive validation failed: {e}")
-        
-        # Get compressed size
-        compressed_size = os.path.getsize(output) if os.path.exists(output) else 0
-        
-        return original_size, compressed_size
-    
-    def format_size(self, size_bytes: int) -> str:
-        """Format size in human-readable format."""
-        for unit in ['B', 'KB', 'MB', 'GB', 'TB']:
-            if size_bytes < 1024:
-                return f"{size_bytes:.1f}{unit}"
-            size_bytes /= 1024
-        return f"{size_bytes:.1f}PB"
-    
-    def print_summary(self, sources: List[str], output: str, original_size: int, compressed_size: int):
-        """Print compression summary."""
-        sources_str = ', '.join(f"'{src}'" for src in sources)
-        
-        if original_size > 0:
-            saved_bytes = original_size - compressed_size
-            saved_percentage = (saved_bytes / original_size) * 100
-        else:
-            saved_bytes = 0
-            saved_percentage = 0
-        
-        print("━" * 50)
-        print(f"Compression Summary for {sources_str}:")
-        print("━" * 50)
-        print(f"Original Size   : {self.format_size(original_size)} ({original_size:,} bytes)")
-        print(f"Compressed Size : {self.format_size(compressed_size)} ({compressed_size:,} bytes)")
-        
-        if saved_bytes < 0:
-            print(f"Size Increased  : {self.format_size(-saved_bytes)} ({-saved_bytes:,} bytes) (Archive is LARGER)")
-        else:
-            print(f"Space Saved     : {self.format_size(saved_bytes)} ({saved_bytes:,} bytes)")
-        
-        print(f"Compression Ratio: {saved_percentage:.2f}%")
-        print("━" * 50)
-    
-    def create_parser(self) -> argparse.ArgumentParser:
-        """Create argument parser with backward compatibility."""
-        parser = argparse.ArgumentParser(
-            description="Enhanced compression utility with multi-format support",
-            epilog="""
-Examples:
-  zipp myfile.txt                    # Create myfile.txt.zip (legacy mode)
-  zipp --format tar.gz docs/         # Create docs.tar.gz
-  zipp -f 7z -l 9 project/ build/    # Create project.7z with max compression
-  zipp --exclude "*.log" --exclude ".git/**" source/
-            """,
-            formatter_class=argparse.RawDescriptionHelpFormatter
-        )
-        
-        # Positional arguments (make optional for utility commands)
-        parser.add_argument('sources', nargs='*', help='Files or directories to compress')
-        
-        # Output file (optional, will be auto-generated if not provided)
-        parser.add_argument('-o', '--output', help='Output archive name (auto-generated if not specified)')
-        
-        # Format selection
-        parser.add_argument('-f', '--format', choices=['auto', 'zip', 'tar.gz', 'tar.xz', '7z'],
-                           default='auto', help='Compression format (default: auto-detect from output name)')
-        
-        # Compression level
-        parser.add_argument('-l', '--level', type=int, choices=range(10), default=None,
-                           help='Compression level 0-9 (0=fastest, 9=best, default: 9 / best)')
-        
-        # Exclude patterns
-        parser.add_argument('-x', '--exclude', action='append', default=[],
-                           help='Exclude files matching pattern (can be used multiple times)')
-        
-        # Threading
-        parser.add_argument('-j', '--threads', type=int, default=0,
-                           help='Number of threads for parallel compression (0=auto)')
-        
-        # Output control
-        parser.add_argument('-q', '--quiet', action='store_true', help='Suppress non-essential output')
-        parser.add_argument('-v', '--verbose', action='store_true', help='Enable verbose output')
-        parser.add_argument('--no-progress', action='store_true', help='Disable progress indicators')
-        
-        # Options
-        parser.add_argument('--no-timestamps', action='store_true', help='Do not preserve timestamps')
-        parser.add_argument('--config', help='Use specific configuration file')
-        
-        # Utility commands
-        parser.add_argument('--create-config', metavar='PATH', help='Create sample configuration file')
-        
-        return parser
-    
+        low = output_path.lower()
+        for ext, fmt in (
+            (".tar.zst", "tar.zst"),
+            (".tzst", "tar.zst"),
+            (".tar.gz", "tar.gz"),
+            (".tgz", "tar.gz"),
+            (".tar.xz", "tar.xz"),
+            (".txz", "tar.xz"),
+            (".tar.bz2", "tar.bz2"),
+            (".tbz2", "tar.bz2"),
+            (".tar", "tar"),
+            (".7z", "7z"),
+            (".zip", "zip"),
+        ):
+            if low.endswith(ext):
+                return fmt
+        return "zip"
+
     def generate_output_name(self, sources: List[str], format_name: str) -> str:
-        """Generate output filename based on sources and format."""
         if len(sources) == 1:
-            source = sources[0].rstrip('/')
-            base_name = os.path.basename(source)
+            base = os.path.basename(os.path.abspath(sources[0]))
         else:
-            base_name = "archive"
-        
-        # Add appropriate extension
-        if format_name == 'zip':
-            return f"{base_name}.zip"
-        elif format_name in ['tar.gz', 'tgz']:
-            return f"{base_name}.tar.gz"
-        elif format_name in ['tar.xz', 'txz']:
-            return f"{base_name}.tar.xz"
-        elif format_name == '7z':
-            return f"{base_name}.7z"
+            base = "archive"
+        cls = self.FORMAT_MAP.get(format_name, ZipCompressor)
+        ext = cls().primary_ext
+        return f"{base}{ext}"
+
+    def load_gitignore_patterns(self, sources: List[str]) -> List[str]:
+        patterns: List[str] = []
+        seen: set[str] = set()
+        for src in sources:
+            gi = Path(src) / ".gitignore" if os.path.isdir(src) else Path(src).parent / ".gitignore"
+            if not gi.is_file():
+                continue
+            try:
+                for raw in gi.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    line = raw.strip()
+                    if not line or line.startswith("#") or line.startswith("!"):
+                        continue
+                    line = line.lstrip("/")
+                    if line.endswith("/"):
+                        line = line.rstrip("/") + "/**"
+                    if line not in seen:
+                        seen.add(line)
+                        patterns.append(line)
+            except OSError:
+                pass
+        return patterns
+
+    def is_excluded(self, path: str, excludes: List[str]) -> bool:
+        norm = path.replace(os.path.sep, "/").lstrip("./")
+        base = os.path.basename(norm)
+        parts = Path(norm).parts
+        for raw in excludes:
+            p = raw.strip().rstrip("/")
+            if not p:
+                continue
+            if p.endswith("/**"):
+                stem = p[:-3].rstrip("/")
+                if norm == stem or norm.startswith(stem + "/") or stem in parts:
+                    return True
+            elif fnmatch.fnmatch(norm, p) or fnmatch.fnmatch(base, p):
+                return True
+            elif any(fnmatch.fnmatch(part, p) for part in parts):
+                return True
+        return False
+
+    def scan_sources(self, sources: List[str], excludes: List[str]) -> Tuple[int, int]:
+        """Return (file_count, total_bytes) respecting exclude patterns via os.scandir."""
+        total_bytes = 0
+        file_count = 0
+
+        def _walk(dir_path: str) -> None:
+            nonlocal total_bytes, file_count
+            try:
+                with os.scandir(dir_path) as it:
+                    for entry in it:
+                        if self.is_excluded(entry.path, excludes):
+                            continue
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                _walk(entry.path)
+                            elif entry.is_file(follow_symlinks=False):
+                                file_count += 1
+                                total_bytes += entry.stat(follow_symlinks=False).st_size
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+
+        for src in sources:
+            if os.path.isfile(src):
+                if not self.is_excluded(src, excludes):
+                    file_count += 1
+                    try:
+                        total_bytes += os.lstat(src).st_size
+                    except OSError:
+                        pass
+            elif os.path.isdir(src):
+                _walk(src)
+        return file_count, total_bytes
+
+    def _run_with_live_progress(
+        self,
+        cmd: List[str],
+        tmp_output: str,
+        label: str,
+        interactive_stdin: bool,
+        show_progress: bool,
+    ) -> None:
+        if interactive_stdin:
+            # Encryption password prompts require direct terminal stdin/stdout
+            res = subprocess.run(cmd)
+            if res.returncode != 0:
+                raise CompressionError(f"Compression command failed (exit {res.returncode})")
+            return
+
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+        if show_progress and HAS_RICH and console is not None and sys.stdout.isatty():
+            with Progress(
+                SpinnerColumn(),
+                TextColumn("[cyan]{task.description}[/cyan]"),
+                TimeElapsedColumn(),
+                console=console,
+                transient=True,
+            ) as prog:
+                tid = prog.add_task(label, total=None)
+                while proc.poll() is None:
+                    cur_sz = os.path.getsize(tmp_output) if os.path.exists(tmp_output) else 0
+                    prog.update(tid, description=f"{label} · {format_size(cur_sz)} written")
+                    time.sleep(0.1)
+            _, stderr = proc.communicate()
         else:
-            return f"{base_name}.zip"  # fallback
-    
-    def run(self, args=None):
-        """Main entry point."""
-        parser = self.create_parser()
-        
-        # Handle legacy single-argument usage for backward compatibility
-        if args is None:
-            args = sys.argv[1:]
-        
-        # If only one argument provided and it's not a flag, assume legacy mode
-        if len(args) == 1 and not args[0].startswith('-'):
-            # Legacy mode: zipp <file>
-            parsed_args = argparse.Namespace(
-                sources=[args[0]],
-                output=None,
-                format='zip',
-                level=9,  # Use max compression like original
-                exclude=[],
-                threads=0,
-                quiet=False,
-                verbose=False,
-                no_progress=False,
-                no_timestamps=False,
-                config=None,
-                create_config=None
+            _, stderr = proc.communicate()
+
+        if proc.returncode != 0:
+            err_detail = (stderr or "").strip()
+            raise CompressionError(f"Compression failed (exit {proc.returncode}): {err_detail or 'unknown error'}")
+
+    def create_archive(
+        self,
+        sources: List[str],
+        output: str,
+        format_name: str,
+        level: int,
+        excludes: List[str],
+        preserve_timestamps: bool,
+        threads: int,
+        encrypt: bool,
+        ultra: bool,
+        verify: bool,
+        show_progress: bool,
+        dry_run: bool,
+    ) -> Dict[str, Any]:
+        cls = self.FORMAT_MAP.get(format_name)
+        if cls is None:
+            raise CompressionError(f"Unsupported format: {format_name}")
+
+        compressor = cls(
+            level=level,
+            preserve_timestamps=preserve_timestamps,
+            threads=threads,
+            encrypt=encrypt,
+            ultra=ultra,
+        )
+        if not compressor.is_available():
+            raise CompressionError(
+                f"Required tool(s) missing for {compressor.format_id}: {', '.join(compressor.required_commands)}"
             )
+        if encrypt and not compressor.supports_encryption:
+            raise CompressionError(f"Format '{compressor.format_id}' does not support built-in encryption (use zip or 7z).")
+
+        file_count, original_size = self.scan_sources(sources, excludes)
+
+        out_abs = os.path.abspath(output)
+        out_dir = os.path.dirname(out_abs) or "."
+        os.makedirs(out_dir, exist_ok=True)
+
+        # Atomic temp archive in destination directory with the exact expected extension
+        tmp_output = os.path.join(out_dir, f".zipp-tmp-{os.getpid()}{compressor.primary_ext}")
+        cmd = compressor.build_command(sources, tmp_output if not dry_run else output, excludes)
+
+        if dry_run:
+            return {
+                "dry_run": True,
+                "format": compressor.format_id,
+                "backend": compressor.backend_label,
+                "output": output,
+                "sources": sources,
+                "file_count": file_count,
+                "original_size": original_size,
+                "excludes": excludes,
+                "command": " ".join(shlex.quote(c) for c in cmd),
+            }
+
+        mode_tag = "ultra" if ultra else f"lvl {compressor.level}"
+        logging.debug("Command: %s", " ".join(shlex.quote(c) for c in cmd))
+        t0 = time.monotonic()
+        try:
+            self._run_with_live_progress(
+                cmd=cmd,
+                tmp_output=tmp_output,
+                label=f"Compressing ({compressor.format_id}, {mode_tag}, {compressor.threads}T)",
+                interactive_stdin=encrypt,
+                show_progress=show_progress,
+            )
+
+            verified = False
+            if verify:
+                val_cmd = compressor.validate_command(tmp_output)
+                if val_cmd:
+                    val_res = subprocess.run(val_cmd, capture_output=True, text=True)
+                    if val_res.returncode != 0:
+                        raise CompressionError(
+                            f"Archive integrity check failed: {(val_res.stderr or val_res.stdout).strip()}"
+                        )
+                    verified = True
+
+            os.replace(tmp_output, out_abs)
+        except BaseException:
+            if os.path.exists(tmp_output):
+                try:
+                    os.unlink(tmp_output)
+                except OSError:
+                    pass
+            raise
+
+        elapsed = max(0.001, time.monotonic() - t0)
+        compressed_size = os.path.getsize(out_abs)
+        saved_bytes = original_size - compressed_size
+        ratio_pct = (saved_bytes / original_size * 100.0) if original_size > 0 else 0.0
+        speed_mb_s = (original_size / (1024 * 1024)) / elapsed if original_size > 0 else 0.0
+
+        return {
+            "dry_run": False,
+            "format": compressor.format_id,
+            "backend": compressor.backend_label,
+            "level": compressor.level,
+            "ultra": ultra,
+            "threads": compressor.threads,
+            "output": output,
+            "sources": sources,
+            "file_count": file_count,
+            "original_size": original_size,
+            "compressed_size": compressed_size,
+            "saved_bytes": saved_bytes,
+            "ratio_pct": round(ratio_pct, 2),
+            "elapsed_sec": round(elapsed, 2),
+            "speed_mib_s": round(speed_mb_s, 1),
+            "verified": verified,
+        }
+
+    def print_formats_table(self) -> None:
+        if HAS_RICH and console is not None:
+            t = Table(title="Supported Archive Formats", title_style="bold cyan")
+            t.add_column("Format", style="bold yellow")
+            t.add_column("Extensions")
+            t.add_column("Backend")
+            t.add_column("--ultra Mode", style="dim")
+            t.add_column("Encrypt", justify="center")
+            t.add_column("Status")
+            for cls in self.CANONICAL_COMPRESSORS:
+                c = cls()
+                avail = c.is_available()
+                t.add_row(
+                    c.format_id,
+                    ", ".join(c.extensions),
+                    c.backend_label,
+                    c.ultra_spec,
+                    "Yes" if c.supports_encryption else "-",
+                    "[green]Available[/green]" if avail else "[red]Missing[/red]",
+                )
+            console.print(t)
         else:
-            parsed_args = parser.parse_args(args)
-        
-        # Handle utility commands
-        if parsed_args.create_config:
-            ZippConfig.create_sample_config(parsed_args.create_config)
-            print(f"Sample configuration created at: {parsed_args.create_config}")
+            print("Supported Archive Formats:")
+            for cls in self.CANONICAL_COMPRESSORS:
+                c = cls()
+                st = "Available" if c.is_available() else "Missing"
+                print(f"  {c.format_id:<8} {', '.join(c.extensions):<16} [{c.backend_label:<12}]  {st}")
+
+    def print_summary(self, info: Dict[str, Any]) -> None:
+        if info.get("dry_run"):
+            print(f"[DRY RUN] Format  : {info['format']} ({info['backend']})")
+            print(f"[DRY RUN] Output  : {info['output']}")
+            print(f"[DRY RUN] Inputs  : {info['file_count']:,} files ({format_size(info['original_size'])})")
+            print(f"[DRY RUN] Excludes: {', '.join(info['excludes']) or '(none)'}")
+            print(f"[DRY RUN] Command : {info['command']}")
+            return
+
+        saved = info["saved_bytes"]
+        ratio = info["ratio_pct"]
+        ver_str = "Verified ✓" if info["verified"] else "Skipped"
+
+        if HAS_RICH and console is not None:
+            grid = Table.grid(padding=(0, 2))
+            grid.add_column(style="bold cyan", justify="right")
+            grid.add_column()
+            lvl_desc = "ULTRA" if info.get("ultra") else f"lvl {info['level']}"
+            grid.add_row("Output", f"[bold white]{info['output']}[/bold white] [dim]({info['format']} · {info['backend']} · {lvl_desc})[/dim]")
+            grid.add_row("Sources", f"{', '.join(info['sources'])} [dim]({info['file_count']:,} files)[/dim]")
+            grid.add_row("Original", f"{format_size(info['original_size'])} [dim]({info['original_size']:,} B)[/dim]")
+            grid.add_row("Compressed", f"[bold green]{format_size(info['compressed_size'])}[/bold green] [dim]({info['compressed_size']:,} B)[/dim]")
+            if saved >= 0:
+                grid.add_row("Saved", f"[green]{format_size(saved)} ({ratio:.1f}%)[/green]")
+            else:
+                grid.add_row("Delta", f"[yellow]+{format_size(-saved)} (archive is larger)[/yellow]")
+            grid.add_row("Speed", f"{info['elapsed_sec']}s [dim]({info['speed_mib_s']} MiB/s)[/dim] · Integrity: [green]{ver_str}[/green]")
+            console.print(Panel(grid, title="[bold green]zipp Complete[/bold green]", border_style="green", padding=(0, 1)))
+        else:
+            print("=" * 56)
+            print(f"Archive    : {info['output']} ({info['format']} / {info['backend']})")
+            print(f"Files      : {info['file_count']:,} | Original: {format_size(info['original_size'])}")
+            print(f"Compressed : {format_size(info['compressed_size'])} | Saved: {format_size(saved)} ({ratio:.1f}%)")
+            print(f"Time       : {info['elapsed_sec']}s ({info['speed_mib_s']} MiB/s) | Integrity: {ver_str}")
+            print("=" * 56)
+
+    def create_parser(self) -> argparse.ArgumentParser:
+        p = argparse.ArgumentParser(
+            prog="zipp",
+            description="Multi-format compression utility with atomic writes, live progress & verification.",
+            epilog="""Examples:
+  zipp myfile.txt                       # Create myfile.txt.zip (legacy shorthand)
+  zipp -f tar.zst project/              # Fast multi-threaded Zstandard tarball
+  zipp -o backup.tar.gz --gitignore .   # Auto-detects tar.gz & honors .gitignore
+  zipp -f 7z -e secrets/                # Password-encrypted 7z (encrypted headers)
+  zipp --formats                        # Show available formats & backends""",
+            formatter_class=argparse.RawDescriptionHelpFormatter,
+        )
+        p.add_argument("sources", nargs="*", help="Files or directories to compress")
+        p.add_argument("-o", "--output", help="Output archive path (auto-generated if omitted)")
+        p.add_argument(
+            "-f", "--format",
+            choices=["auto", "zip", "tar.zst", "tzst", "tar.gz", "tgz", "tar.xz", "txz", "tar.bz2", "tbz2", "tar", "7z"],
+            default="auto",
+            help="Archive format (default: auto-detect from -o or zip)",
+        )
+        p.add_argument("-l", "--level", type=int, choices=range(10), default=None, help="Compression level 0-9 (default: 9)")
+        p.add_argument(
+            "-u", "--ultra", "--max",
+            dest="ultra",
+            action="store_true",
+            help="Maximum extreme compression (7z LZMA2 64M solid, xz -9e, zstd --ultra -22 --long, pigz -11). Defaults to 7z if no format/output given.",
+        )
+        p.add_argument("-x", "--exclude", action="append", default=[], help="Exclude pattern (repeatable)")
+        p.add_argument("--gitignore", action="store_true", help="Also exclude patterns from source .gitignore file(s)")
+        p.add_argument("--no-default-excludes", action="store_true", help="Do not apply default excludes (.git, __pycache__, etc.)")
+        p.add_argument("-j", "--threads", type=int, default=0, help="Worker threads for parallel backends (0=auto)")
+        p.add_argument("-e", "--encrypt", action="store_true", help="Password-protect archive (zip or 7z)")
+        p.add_argument("-F", "--force", action="store_true", help="Overwrite existing output archive")
+        p.add_argument("--no-verify", action="store_true", help="Skip post-compression integrity test")
+        p.add_argument("--delete-source", action="store_true", help="Delete source files after verified archive creation")
+        p.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompt for --delete-source")
+        p.add_argument("-n", "--dry-run", action="store_true", help="Preview files, excludes, and command without compressing")
+        p.add_argument("--no-timestamps", action="store_true", help="Do not preserve extra timestamps/attributes")
+        p.add_argument("--no-progress", action="store_true", help="Disable live progress spinner")
+        p.add_argument("-q", "--quiet", action="store_true", help="Suppress summary and info logs")
+        p.add_argument("-v", "--verbose", action="store_true", help="Enable debug logging")
+        p.add_argument("--json", dest="json_out", action="store_true", help="Output result summary as JSON")
+        p.add_argument("--config", help="Path to custom zipp config INI")
+        p.add_argument("--create-config", metavar="PATH", help="Write a sample config file and exit")
+        p.add_argument("--formats", action="store_true", help="List supported formats and backend availability")
+        return p
+
+    def _delete_sources(self, sources: List[str], assume_yes: bool) -> None:
+        if not assume_yes:
+            if not sys.stdin.isatty():
+                logging.warning("Skipping --delete-source (non-interactive; pass -y to confirm).")
+                return
+            ans = input(f"Delete source(s) {sources}? [y/N]: ").strip().lower()
+            if not ans.startswith("y"):
+                return
+        for src in sources:
+            if os.path.isdir(src) and not os.path.islink(src):
+                shutil.rmtree(src)
+            elif os.path.exists(src) or os.path.islink(src):
+                os.unlink(src)
+
+    def run(self, argv: Optional[List[str]] = None) -> int:
+        parser = self.create_parser()
+        args = parser.parse_args(argv)
+
+        if args.formats:
+            self.print_formats_table()
             return 0
-        
-        # Validate sources are provided for compression
-        if not parsed_args.sources:
-            parser.error("At least one source file or directory is required")
-        
-        # Setup logging level
-        if parsed_args.quiet:
+
+        if args.create_config:
+            ZippConfig.create_sample_config(args.create_config)
+            print(f"Sample configuration created at: {args.create_config}")
+            return 0
+
+        if not args.sources:
+            parser.error("At least one source file or directory is required.")
+
+        if args.quiet or args.json_out:
             logging.getLogger().setLevel(logging.ERROR)
-        elif parsed_args.verbose:
+        elif args.verbose:
             logging.getLogger().setLevel(logging.DEBUG)
-        
-        # Load configuration
-        config = ZippConfig(parsed_args.config)
-        
-        # Merge config with command line arguments
-        format_name = parsed_args.format
-        if format_name == 'auto' and config.get('format') != 'auto':
-            format_name = config.get('format')
-        
-        if parsed_args.level is not None:
-            level = parsed_args.level
+
+        cfg = ZippConfig(args.config)
+
+        ultra = args.ultra or (cfg.get("ultra", "false").lower() == "true")
+
+        # Format resolution: CLI -f > extension from -o > config > best-ultra (7z/tar.xz/tar.zst) > zip
+        format_name = args.format
+        if format_name == "auto" and args.output:
+            format_name = self.detect_format(args.output, "auto")
+        if format_name == "auto" and cfg.get("format", "auto") != "auto":
+            format_name = cfg.get("format")
+        if format_name == "auto" and ultra:
+            for candidate in ("7z", "tar.xz", "tar.zst"):
+                if self.FORMAT_MAP[candidate]().is_available():
+                    format_name = candidate
+                    break
+        if format_name == "auto":
+            format_name = "zip"
+
+        if args.level is not None:
+            level = args.level
         else:
             try:
-                level = int(config.get('level', '9'))
-                level = max(0, min(9, level))
+                level = max(0, min(9, int(cfg.get("level", "9"))))
             except (ValueError, TypeError):
                 level = 9
-        excludes = parsed_args.exclude.copy()
-        excludes.extend(config.get_excludes())
-        
-        threads = parsed_args.threads or int(config.get('threads', '0')) or os.cpu_count()
-        preserve_timestamps = not parsed_args.no_timestamps and config.get('preserve_timestamps', 'true').lower() == 'true'
-        
-        # Validate sources
-        for source in parsed_args.sources:
-            if not os.path.exists(source):
-                logging.error(f"Source not found: {source}")
-                return 1
-        
-        # Determine output filename
-        if parsed_args.output:
-            output = parsed_args.output
-        else:
-            output = self.generate_output_name(parsed_args.sources, format_name)
-        
-        # Final format detection
-        format_name = self.detect_format(output, format_name)
-        
-        # Check for potential overwrite
-        if os.path.exists(output):
-            # Safety check similar to original script
-            if len(parsed_args.sources) == 1 and parsed_args.sources[0] == output:
-                # Generate safe name
-                base, ext = os.path.splitext(output)
-                output = f"{base}_archive{ext}"
-                logging.warning(f"Output would overwrite source, using: {output}")
-        
+
+        excludes: List[str] = list(args.exclude)
+        if not args.no_default_excludes:
+            excludes.extend(cfg.get_excludes())
+        if args.gitignore:
+            excludes.extend(self.load_gitignore_patterns(args.sources))
+
         try:
-            # Create archive
-            original_size, compressed_size = self.create_archive(
-                sources=parsed_args.sources,
+            cfg_threads = int(cfg.get("threads", "0"))
+        except (ValueError, TypeError):
+            cfg_threads = 0
+        threads = args.threads or cfg_threads or (os.cpu_count() or 1)
+        preserve_timestamps = (not args.no_timestamps) and (cfg.get("preserve_timestamps", "true").lower() == "true")
+
+        for src in args.sources:
+            if not os.path.exists(src):
+                logging.error("Source not found: %s", src)
+                return 1
+
+        output = args.output or self.generate_output_name(args.sources, format_name)
+        if args.output and args.format == "auto":
+            format_name = self.detect_format(output, "auto")
+
+        # Prevent clobbering source or pre-existing archive without --force
+        out_real = os.path.abspath(output)
+        if any(os.path.abspath(s) == out_real for s in args.sources):
+            logging.error("Output '%s' cannot overwrite one of its own inputs.", output)
+            return 1
+
+        if os.path.exists(output) and not args.force and not args.dry_run:
+            logging.error("Output archive already exists: %s (pass -F/--force to overwrite)", output)
+            return 1
+
+        try:
+            info = self.create_archive(
+                sources=args.sources,
                 output=output,
                 format_name=format_name,
                 level=level,
                 excludes=excludes,
                 preserve_timestamps=preserve_timestamps,
                 threads=threads,
-                progress=not parsed_args.no_progress and not parsed_args.quiet
+                encrypt=args.encrypt,
+                ultra=ultra,
+                verify=not args.no_verify,
+                show_progress=(not args.no_progress and not args.quiet and not args.json_out),
+                dry_run=args.dry_run,
             )
-            
-            # Print summary
-            if not parsed_args.quiet:
-                self.print_summary(parsed_args.sources, output, original_size, compressed_size)
-            
+
+            if args.delete_source and not args.dry_run:
+                self._delete_sources(args.sources, assume_yes=args.yes)
+
+            if args.json_out:
+                print(json.dumps(info, indent=2))
+            elif not args.quiet:
+                self.print_summary(info)
             return 0
-            
         except CompressionError as e:
-            logging.error(str(e))
+            logging.error("%s", e)
             return 1
         except KeyboardInterrupt:
-            logging.error("Operation cancelled by user")
-            if os.path.exists(output):
-                os.unlink(output)
-                logging.info(f"Removed incomplete archive: {output}")
-            return 1
-        except Exception as e:
-            logging.error(f"Unexpected error: {e}")
-            if parsed_args.verbose:
-                import traceback
-                traceback.print_exc()
-            return 1
+            logging.error("Operation cancelled by user (incomplete temp archive cleaned up).")
+            return 130
 
 
-def main():
-    """Entry point for command line usage."""
-    app = ZippMain()
-    return app.run()
+def main() -> int:
+    return ZippApp().run()
 
 
-if __name__ == '__main__':
-    sys.exit(main())
+if __name__ == "__main__":
+    raise SystemExit(main())
