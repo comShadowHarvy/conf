@@ -1,356 +1,681 @@
 #!/usr/bin/env bash
-#=====================================================================
-#  extract-all.sh  –  Extract any supported archive type into a new folder
-#=====================================================================
-#
-#  Usage:
-#      ./extract-all.sh <archive1> [<archive2> ...]
-#
-#  The script creates a sub‑directory called
-#     <basename>_extracted
-#  next to the archive file and extracts the content there.
-#
-#  Supported formats (with a short list of tools needed):
-#      * .zip          → unzip
-#      * .tar          → tar
-#      * .tar.gz/.tgz  → tar -xzf
-#      * .tar.bz2/.tbz2→ tar -xjf
-#      * .tar.xz/.txz  → tar -xJf
-#      * .tar.zst/.tzst→ tar --use-compress-program=unzstd
-#      * .7z           → 7z
-#      * .rar          → unrar
-#      * .arj          → arj
-#      * .gz, .bz2, .xz, .zst, .lz, .lzo, .lzma
-#                    → respective decompression utilities
-#      * .deb          → dpkg-deb
-#      * .rpm          → rpm2cpio | cpio
-#      * .iso          → mount (requires root) – just a notice
-#
-#  The script is deliberately tolerant: if one archive fails it will
-#  report the error and continue with the next file.
-#
-#  Author:  OpenAI ChatGPT
-#  Date:    2025‑09‑02
-#=====================================================================
+# ==============================================================================
+# extract - Smart Universal Archive Extractor
+# ==============================================================================
+# Detects archive formats via magic bytes (file --mime-type) + compound
+# extensions, prevents tarbombs & double-nested folders, supports listing,
+# dry-run, custom output dirs, and post-extract cleanup.
+# ==============================================================================
 
 set -euo pipefail
 
-# --------------------------------------------------------------
-#  Helper: print error to stderr
-# --------------------------------------------------------------
-err() { printf '%s\\n' "$*" >&2; }
+readonly PROG_NAME="${0##*/}"
 
-# --------------------------------------------------------------
-#  Helper: check if a command exists
-# --------------------------------------------------------------
+# Defaults
+OUTPUT_DIR=""
+EXTRACT_HERE=false
+FORCE=false
+DELETE_AFTER=false
+LIST_ONLY=false
+KEEP_WRAPPER=false
+DRY_RUN=false
+QUIET=false
+VERBOSE=false
+
+# Colors (TTY-aware, respects NO_COLOR)
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+  C_RESET=$'\033[0m'
+  C_BOLD=$'\033[1m'
+  C_DIM=$'\033[2m'
+  C_RED=$'\033[31m'
+  C_GREEN=$'\033[32m'
+  C_YELLOW=$'\033[33m'
+  C_BLUE=$'\033[34m'
+  C_CYAN=$'\033[36m'
+else
+  C_RESET="" C_BOLD="" C_DIM="" C_RED="" C_GREEN="" C_YELLOW="" C_BLUE="" C_CYAN=""
+fi
+
+info() { [[ "$QUIET" == true ]] && return 0; printf '%b[INFO]%b %s\n'  "$C_BLUE"   "$C_RESET" "$*"; }
+ok()   { [[ "$QUIET" == true ]] && return 0; printf '%b[OK]%b %s\n'    "$C_GREEN"  "$C_RESET" "$*"; }
+warn() { printf '%b[WARN]%b %s\n'  "$C_YELLOW" "$C_RESET" "$*" >&2; }
+err()  { printf '%b[ERROR]%b %s\n' "$C_RED"    "$C_RESET" "$*" >&2; }
+
 has() { command -v "$1" >/dev/null 2>&1; }
 
-# --------------------------------------------------------------
-#  Detect format based on 'file' output or extension
-# --------------------------------------------------------------
-detect_format() {
-  local file="$1"
-  local type
-  type=$(file -b "$file")
-
-  # Normalise a few common patterns
-  case "$type" in
-  *"ZIP archive data"*)
-    echo "zip"
-    return
-    ;;
-  *"7z archive data"*)
-    echo "7z"
-    return
-    ;;
-  *"RAR archive data"*)
-    echo "rar"
-    return
-    ;;
-  *"ISO image data"*)
-    echo "iso"
-    return
-    ;;
-  *"tar archive data"*)
-    echo "tar"
-    return
-    ;;
-  *"gzip compressed data"*)
-    echo "gz"
-    return
-    ;;
-  *"bzip2 compressed data"*)
-    echo "bz2"
-    return
-    ;;
-  *"xz compressed data"*)
-    echo "xz"
-    return
-    ;;
-  *"zstd compressed data"*)
-    echo "zst"
-    return
-    ;;
-  *"lzip compressed data"*)
-    echo "lz"
-    return
-    ;;
-  *"lzop compressed data"*)
-    echo "lzo"
-    return
-    ;;
-  *"LZMA compressed data"*)
-    echo "lzma"
-    return
-    ;;
-  *"Debian package archive data"*)
-    echo "deb"
-    return
-    ;;
-  *"RPM package data"*)
-    echo "rpm"
-    return
-    ;;
-  esac
-
-  # Fallback: extension heuristics
-  local ext
-  ext="${file##*.}"
-  case "$ext" in
-  zip)
-    echo "zip"
-    return
-    ;;
-  7z)
-    echo "7z"
-    return
-    ;;
-  rar)
-    echo "rar"
-    return
-    ;;
-  iso)
-    echo "iso"
-    return
-    ;;
-  tar)
-    echo "tar"
-    return
-    ;;
-  gz)
-    echo "gz"
-    return
-    ;;
-  bz2)
-    echo "bz2"
-    return
-    ;;
-  xz)
-    echo "xz"
-    return
-    ;;
-  zst)
-    echo "zst"
-    return
-    ;;
-  lz)
-    echo "lz"
-    return
-    ;;
-  lzo)
-    echo "lzo"
-    return
-    ;;
-  lzma)
-    echo "lzma"
-    return
-    ;;
-  deb)
-    echo "deb"
-    return
-    ;;
-  rpm)
-    echo "rpm"
-    return
-    ;;
-  esac
-
-  # If nothing matched, default to 'unknown'
-  echo "unknown"
-}
-
-# --------------------------------------------------------------
-#  Extract a single archive
-# --------------------------------------------------------------
-extract_archive() {
-  local src="$1"
-  local fmt="$2"
-  local dest="${src%.*}_extracted"
-
-  if [[ -d "$dest" ]]; then
-    err "Destination directory '$dest' already exists – skipping."
-    return
-  fi
-
-  mkdir -p "$dest"
-
-  echo "=== Extracting: $src  (${fmt})  →  $dest ==="
-
-  case "$fmt" in
-  zip)
-    if has unzip; then
-      unzip -q "$src" -d "$dest"
-    else
-      err "unzip not installed – cannot extract $src."
-    fi
-    ;;
-  7z)
-    if has 7z; then
-      7z x -o"$dest" -y "$src" >/dev/null
-    else
-      err "7z (p7zip) not installed – cannot extract $src."
-    fi
-    ;;
-  rar)
-    if has unrar; then
-      unrar x -y -o+ "$src" "$dest/"
-    else
-      err "unrar not installed – cannot extract $src."
-    fi
-    ;;
-  iso)
-    err "ISO extraction requires mounting; this script only prints a notice."
-    ;;
-  tar)
-    if has tar; then
-      tar -xf "$src" -C "$dest"
-    else
-      err "tar not installed – cannot extract $src."
-    fi
-    ;;
-  gz)
-    if has tar; then
-      tar -xzf "$src" -C "$dest"
-    elif has gzip; then
-      gzip -d -c "$src" >"$dest/${src##*/}.gz"
-    else
-      err "Neither tar nor gzip available – cannot extract $src."
-    fi
-    ;;
-  bz2)
-    if has tar; then
-      tar -xjf "$src" -C "$dest"
-    elif has bunzip2; then
-      bunzip2 -c "$src" >"$dest/${src##*/}.bz2"
-    else
-      err "Neither tar nor bunzip2 available – cannot extract $src."
-    fi
-    ;;
-  xz)
-    if has tar; then
-      tar -xJf "$src" -C "$dest"
-    elif has xz; then
-      xz -d -c "$src" >"$dest/${src##*/}.xz"
-    else
-      err "Neither tar nor xz available – cannot extract $src."
-    fi
-    ;;
-  zst)
-    if has tar; then
-      tar --use-compress-program=unzstd -xvf "$src" -C "$dest"
-    elif has unzstd; then
-      unzstd -c "$src" >"$dest/${src##*/}.zst"
-    else
-      err "Neither tar nor unzstd available – cannot extract $src."
-    fi
-    ;;
-  lz)
-    if has lzip; then
-      lzip -d -c "$src" >"$dest/${src##*/}.lz"
-    else
-      err "lzip not installed – cannot extract $src."
-    fi
-    ;;
-  lzo)
-    if has lzop; then
-      lzop -d -c "$src" >"$dest/${src##*/}.lzo"
-    else
-      err "lzop not installed – cannot extract $src."
-    fi
-    ;;
-  lzma)
-    if has lzma; then
-      lzma -d -c "$src" >"$dest/${src##*/}.lzma"
-    else
-      err "lzma not installed – cannot extract $src."
-    fi
-    ;;
-  deb)
-    if has dpkg-deb; then
-      dpkg-deb -x "$src" "$dest"
-    else
-      err "dpkg-deb not available – cannot extract $src."
-    fi
-    ;;
-  rpm)
-    if has rpm2cpio && has cpio; then
-      rpm2cpio "$src" | cpio -idmv -D "$dest"
-    else
-      err "rpm2cpio or cpio not available – cannot extract $src."
-    fi
-    ;;
-  unknown)
-    err "Could not identify the format of $src – skipping."
-    ;;
-  *)
-    err "Unsupported format ($fmt) for $src – skipping."
-    ;;
-  esac
-
-  echo "=== Done extracting $src ==="
-}
-
-# --------------------------------------------------------------
-#  Main loop – iterate over all arguments
-# --------------------------------------------------------------
-main() {
-  if [[ $# -eq 0 ]]; then
-    err "No files supplied."
-    exit 1
-  fi
-
-  for file in "$@"; do
-    if [[ ! -f $file ]]; then
-      err "File not found: $file"
-      continue
-    fi
-
-    fmt=$(detect_format "$file")
-
-    if [[ $fmt == "unknown" ]]; then
-      err "❌  Unsupported or undetectable format for '$file'."
-      continue
-    fi
-
-    # If a required tool is missing, warn once per format
-    case "$fmt" in
-    zip) [[ ! $(has unzip) ]] && err "unzip missing (required for ZIP)" ;;
-    7z) [[ ! $(has 7z) ]] && err "7z (p7zip) missing (required for 7z)" ;;
-    rar) [[ ! $(has unrar) ]] && err "unrar missing (required for RAR)" ;;
-    7z | rar) [[ ! $(has 7z) || ! $(has unrar) ]] && err "One or more 7z/rar tools missing." ;;
-    tar) [[ ! $(has tar) ]] && err "tar missing (required for tar, gzip, bzip2, xz)" ;;
-    gz | bz2 | xz | zst | lz | lzo | lzma) [[ ! $(has tar) ]] && err "tar missing – some compressed files cannot be extracted" ;;
-    deb) [[ ! $(has dpkg-deb) ]] && err "dpkg-deb missing (required for .deb)" ;;
-    rpm) [[ ! $(has rpm2cpio) || ! $(has cpio) ]] && err "rpm2cpio/ cpio missing (required for .rpm)" ;;
-    *) : ;;
-    esac
-
-    extract_archive "$file" "$fmt" || err "Extraction of '$file' failed – continuing with next file."
-    echo
+# Track temp staging dirs for clean teardown on exit/interrupt
+declare -a TEMP_DIRS=()
+cleanup() {
+  local d
+  for d in "${TEMP_DIRS[@]:-}"; do
+    [[ -n "$d" && -d "$d" ]] && rm -rf -- "$d" 2>/dev/null || true
   done
 }
+trap cleanup EXIT INT TERM
 
-# --------------------------------------------------------------
-#  Kick off
-# --------------------------------------------------------------
+usage() {
+  cat <<EOF
+${C_BOLD}Usage:${C_RESET}
+  ${PROG_NAME} [options] <archive1> [archive2 ...]
+
+${C_BOLD}Description:${C_RESET}
+  Extracts virtually any archive or compressed file cleanly.
+  By default, extracts next to each archive into a smart folder named after the
+  archive — preventing both tarbombs (loose files) and double-nested folders
+  (foo/foo/).
+
+${C_BOLD}Supported Formats:${C_RESET}
+  Tarballs    : .tar, .tar.gz/.tgz, .tar.bz2/.tbz2, .tar.xz/.txz,
+                .tar.zst/.tzst, .tar.lz/.tlz, .tar.lz4, .tar.lzma, .tar.lzo
+  Archives    : .zip/.jar/.apk/.whl, .7z, .rar, .iso, .cab, .deb, .rpm, .cpio, .ar
+  Single files: .gz, .bz2, .xz, .zst, .lz4, .lz, .lzo, .lzma, .Z
+
+${C_BOLD}Options:${C_RESET}
+  -o, --output DIR     Extract into DIR (created if needed)
+  -C, --here           Extract into the current working directory instead of next to the archive
+  -f, --force          Overwrite / merge if the destination already exists
+  -d, --delete         Remove the source archive after successful extraction
+  -l, --list           List archive contents without extracting
+  -k, --keep-wrapper   Always keep the outer folder even if archive has a single top-level directory
+  -n, --dry-run        Show detected format, tool, and target path without modifying files
+  -v, --verbose        Show extracted file paths during extraction
+  -q, --quiet          Suppress non-error status messages
+  -h, --help           Show this help message
+
+${C_BOLD}Examples:${C_RESET}
+  ${PROG_NAME} archive.tar.zst
+  ${PROG_NAME} -C *.zip                     # Extract all zips into current directory
+  ${PROG_NAME} -l package.tar.gz            # Peek inside without extracting
+  ${PROG_NAME} -d -o ~/unpack stuff.7z      # Extract to ~/unpack and delete source
+EOF
+}
+
+# Strip known compound or single archive extensions to produce a clean base name
+strip_archive_ext() {
+  local name="$1"
+  local lower="${name,,}"
+
+  case "$lower" in
+    *.tar.gz|*.tar.bz|*.tar.xz|*.tar.lz)    printf '%s' "${name%.*.*}" ;;
+    *.tar.bz2|*.tar.zst|*.tar.lz4|*.tar.lzo) printf '%s' "${name%.*.*}" ;;
+    *.tar.lzma)                              printf '%s' "${name%.*.*}" ;;
+    *.tgz|*.tbz|*.tbz2|*.txz|*.tzst|*.tlz)  printf '%s' "${name%.*}" ;;
+    *.zip|*.jar|*.apk|*.whl|*.7z|*.rar|*.tar|*.iso|*.cab|*.deb|*.rpm|*.cpio|*.ar)
+      printf '%s' "${name%.*}"
+      ;;
+    *.gz|*.bz2|*.xz|*.zst|*.lz4|*.lz|*.lzo|*.lzma|*.z)
+      printf '%s' "${name%.*}"
+      ;;
+    *)
+      printf '%s' "${name%.*}"
+      ;;
+  esac
+}
+
+# Detect format accurately using compound extensions + magic bytes (file)
+# Distinguishes tarballs (tar.gz, tar.zst, ...) from single compressed files (gz, zst, ...)!
+detect_format() {
+  local path="$1"
+  local base="${path##*/}"
+  local lower="${base,,}"
+
+  # 1. Compound tarball extensions first (file -b only sees outer compression!)
+  case "$lower" in
+    *.tar.gz|*.tgz)        echo "tar.gz";   return ;;
+    *.tar.bz2|*.tbz2|*.tbz|*.tar.bz) echo "tar.bz2"; return ;;
+    *.tar.xz|*.txz)        echo "tar.xz";   return ;;
+    *.tar.zst|*.tzst)      echo "tar.zst";  return ;;
+    *.tar.lz4)             echo "tar.lz4";  return ;;
+    *.tar.lz|*.tlz)        echo "tar.lz";   return ;;
+    *.tar.lzo|*.tzo)       echo "tar.lzo";  return ;;
+    *.tar.lzma)            echo "tar.lzma"; return ;;
+  esac
+
+  # 2. Magic-byte MIME detection via 'file' (handles misnamed/extensionless files)
+  if has file; then
+    local mime desc
+    mime="$(file -b --mime-type -L -- "$path" 2>/dev/null || true)"
+    desc="$(file -b -L -- "$path" 2>/dev/null || true)"
+
+    case "$mime" in
+      application/zip|application/java-archive|application/vnd.android.package-archive)
+        echo "zip"; return ;;
+      application/x-7z-compressed)
+        echo "7z"; return ;;
+      application/x-rar|application/vnd.rar)
+        echo "rar"; return ;;
+      application/x-tar)
+        echo "tar"; return ;;
+      application/x-iso9660-image)
+        echo "iso"; return ;;
+      application/vnd.ms-cab-compressed)
+        echo "cab"; return ;;
+      application/vnd.debian.binary-package)
+        echo "deb"; return ;;
+      application/x-rpm)
+        echo "rpm"; return ;;
+      application/x-cpio)
+        echo "cpio"; return ;;
+      application/x-archive)
+        # Could be .deb or .ar
+        [[ "$lower" == *.deb ]] && { echo "deb"; return; }
+        echo "ar"; return ;;
+      application/gzip|application/x-gzip)
+        # Peek inside with gzip+file to see if it's an extensionless tarball!
+        if has gzip && gzip -dc -- "$path" 2>/dev/null | head -c 512 | file -b --mime-type - 2>/dev/null | grep -q 'x-tar'; then
+          echo "tar.gz"
+        else
+          echo "gz"
+        fi
+        return ;;
+      application/x-bzip2)
+        if has bzip2 && bzip2 -dc -- "$path" 2>/dev/null | head -c 512 | file -b --mime-type - 2>/dev/null | grep -q 'x-tar'; then
+          echo "tar.bz2"
+        else
+          echo "bz2"
+        fi
+        return ;;
+      application/x-xz)
+        if has xz && xz -dc -- "$path" 2>/dev/null | head -c 512 | file -b --mime-type - 2>/dev/null | grep -q 'x-tar'; then
+          echo "tar.xz"
+        else
+          echo "xz"
+        fi
+        return ;;
+      application/zstd|application/x-zstd)
+        if has zstd && zstd -dcq -- "$path" 2>/dev/null | head -c 512 | file -b --mime-type - 2>/dev/null | grep -q 'x-tar'; then
+          echo "tar.zst"
+        else
+          echo "zst"
+        fi
+        return ;;
+      application/x-lz4)
+        echo "lz4"; return ;;
+      application/x-lzip)
+        echo "lz"; return ;;
+      application/x-lzop)
+        echo "lzo"; return ;;
+      application/x-lzma)
+        echo "lzma"; return ;;
+      application/x-compress)
+        echo "compress"; return ;;
+    esac
+
+    case "$desc" in
+      *"POSIX tar archive"*|*"tar archive"*) echo "tar"; return ;;
+      *"Zip archive data"*)                  echo "zip"; return ;;
+      *"7-zip archive data"*)                echo "7z";  return ;;
+      *"RAR archive data"*)                  echo "rar"; return ;;
+      *"ISO 9660"*)                          echo "iso"; return ;;
+      *"Debian binary package"*)             echo "deb"; return ;;
+      *"RPM "*)                              echo "rpm"; return ;;
+    esac
+  fi
+
+  # 3. Single-extension fallback (case-insensitive)
+  case "$lower" in
+    *.zip|*.jar|*.apk|*.whl) echo "zip" ;;
+    *.7z)                    echo "7z" ;;
+    *.rar)                   echo "rar" ;;
+    *.tar)                   echo "tar" ;;
+    *.iso)                   echo "iso" ;;
+    *.cab)                   echo "cab" ;;
+    *.deb)                   echo "deb" ;;
+    *.rpm)                   echo "rpm" ;;
+    *.cpio)                  echo "cpio" ;;
+    *.ar|*.a)                echo "ar" ;;
+    *.gz)                    echo "gz" ;;
+    *.bz2)                   echo "bz2" ;;
+    *.xz)                    echo "xz" ;;
+    *.zst)                   echo "zst" ;;
+    *.lz4)                   echo "lz4" ;;
+    *.lz)                    echo "lz" ;;
+    *.lzo)                   echo "lzo" ;;
+    *.lzma)                  echo "lzma" ;;
+    *.z)                     echo "compress" ;;
+    *)                       echo "unknown" ;;
+  esac
+}
+
+# List contents without extracting
+list_archive() {
+  local src="$1" fmt="$2"
+  info "Listing '${src}' (${fmt}):"
+  case "$fmt" in
+    tar)      tar -tf "$src" ;;
+    tar.gz)   tar -tzf "$src" ;;
+    tar.bz2)  tar -tjf "$src" ;;
+    tar.xz)   tar -tJf "$src" ;;
+    tar.zst)  tar -I 'zstd -d' -tf "$src" ;;
+    tar.lz4)  tar -I 'lz4 -d' -tf "$src" ;;
+    tar.lz)   tar --lzip -tf "$src" ;;
+    tar.lzo)  tar --lzop -tf "$src" ;;
+    tar.lzma) tar --lzma -tf "$src" ;;
+    zip)
+      if has unzip; then unzip -l "$src"
+      elif has bsdtar; then bsdtar -tf "$src"
+      elif has 7z; then 7z l "$src"
+      else err "No tool found to list zip (install unzip, bsdtar, or 7z)."; return 1; fi
+      ;;
+    7z)
+      if has 7z; then 7z l "$src"
+      elif has 7zz; then 7zz l "$src"
+      elif has bsdtar; then bsdtar -tf "$src"
+      else err "No tool found to list 7z (install p7zip/7zip or bsdtar)."; return 1; fi
+      ;;
+    rar)
+      if has unrar; then unrar l "$src"
+      elif has bsdtar; then bsdtar -tf "$src"
+      elif has 7z; then 7z l "$src"
+      else err "No tool found to list rar (install unrar, bsdtar, or 7z)."; return 1; fi
+      ;;
+    iso)
+      if has bsdtar; then bsdtar -tf "$src"
+      elif has 7z; then 7z l "$src"
+      else err "Install bsdtar or 7z to list ISO images."; return 1; fi
+      ;;
+    deb)
+      if has dpkg-deb; then dpkg-deb -c "$src"
+      elif has bsdtar; then bsdtar -tf "$src"
+      else err "Install dpkg-deb or bsdtar to list .deb packages."; return 1; fi
+      ;;
+    rpm)
+      if has rpm2cpio && has cpio; then rpm2cpio "$src" | cpio -t
+      elif has bsdtar; then bsdtar -tf "$src"
+      else err "Install rpm2cpio+cpio or bsdtar to list .rpm packages."; return 1; fi
+      ;;
+    cab)
+      if has cabextract; then cabextract -l "$src"
+      elif has 7z; then 7z l "$src"
+      else err "Install cabextract or 7z to list .cab archives."; return 1; fi
+      ;;
+    cpio)     cpio -it < "$src" ;;
+    ar)       ar -t "$src" ;;
+    gz|bz2|xz|zst|lz4|lz|lzo|lzma|compress)
+      printf '  %s (single compressed stream)\n' "$(strip_archive_ext "${src##*/}")"
+      ;;
+    *)
+      err "Listing not supported for format '${fmt}'."
+      return 1
+      ;;
+  esac
+}
+
+# Run the actual format-specific extraction into a staging directory
+do_extract_into() {
+  local src="$1" fmt="$2" stage="$3"
+  local base="${src##*/}"
+  local out_name
+  out_name="$(strip_archive_ext "$base")"
+  [[ -z "$out_name" || "$out_name" == "$base" ]] && out_name="${base}.out"
+
+  local tar_v=""
+  [[ "$VERBOSE" == true ]] && tar_v="v"
+
+  case "$fmt" in
+    tar)
+      has tar || { err "tar is not installed."; return 1; }
+      tar -x${tar_v}f "$src" -C "$stage"
+      ;;
+    tar.gz)
+      has tar || { err "tar is not installed."; return 1; }
+      tar -xz${tar_v}f "$src" -C "$stage"
+      ;;
+    tar.bz2)
+      has tar || { err "tar is not installed."; return 1; }
+      tar -xj${tar_v}f "$src" -C "$stage"
+      ;;
+    tar.xz)
+      has tar || { err "tar is not installed."; return 1; }
+      tar -xJ${tar_v}f "$src" -C "$stage"
+      ;;
+    tar.zst)
+      if has tar && has zstd; then
+        tar -I 'zstd -d' -x${tar_v}f "$src" -C "$stage"
+      elif has bsdtar; then
+        bsdtar -x${tar_v}f "$src" -C "$stage"
+      else
+        err "tar + zstd (or bsdtar) required for .tar.zst."; return 1
+      fi
+      ;;
+    tar.lz4)
+      if has tar && has lz4; then
+        tar -I 'lz4 -d' -x${tar_v}f "$src" -C "$stage"
+      elif has bsdtar; then
+        bsdtar -x${tar_v}f "$src" -C "$stage"
+      else
+        err "tar + lz4 (or bsdtar) required for .tar.lz4."; return 1
+      fi
+      ;;
+    tar.lz)
+      has tar && has lzip || { err "tar + lzip required for .tar.lz."; return 1; }
+      tar --lzip -x${tar_v}f "$src" -C "$stage"
+      ;;
+    tar.lzo)
+      has tar && has lzop || { err "tar + lzop required for .tar.lzo."; return 1; }
+      tar --lzop -x${tar_v}f "$src" -C "$stage"
+      ;;
+    tar.lzma)
+      has tar || { err "tar is required for .tar.lzma."; return 1; }
+      tar --lzma -x${tar_v}f "$src" -C "$stage"
+      ;;
+    zip)
+      if has unzip; then
+        if [[ "$VERBOSE" == true ]]; then
+          unzip -o "$src" -d "$stage"
+        else
+          unzip -q -o "$src" -d "$stage"
+        fi
+      elif has bsdtar; then
+        bsdtar -x${tar_v}f "$src" -C "$stage"
+      elif has 7z; then
+        7z x -o"$stage" -y "$src" >/dev/null
+      else
+        err "Install unzip, bsdtar, or 7z to extract ZIP files."; return 1
+      fi
+      ;;
+    7z)
+      if has 7z; then
+        if [[ "$VERBOSE" == true ]]; then 7z x -o"$stage" -y "$src"
+        else 7z x -o"$stage" -y "$src" >/dev/null; fi
+      elif has 7zz; then
+        if [[ "$VERBOSE" == true ]]; then 7zz x -o"$stage" -y "$src"
+        else 7zz x -o"$stage" -y "$src" >/dev/null; fi
+      elif has bsdtar; then
+        bsdtar -x${tar_v}f "$src" -C "$stage"
+      else
+        err "Install 7z/7zz or bsdtar to extract .7z archives."; return 1
+      fi
+      ;;
+    rar)
+      if has unrar; then
+        if [[ "$VERBOSE" == true ]]; then unrar x -y -o+ "$src" "$stage/"
+        else unrar x -idq -y -o+ "$src" "$stage/"; fi
+      elif has bsdtar; then
+        bsdtar -x${tar_v}f "$src" -C "$stage"
+      elif has 7z; then
+        7z x -o"$stage" -y "$src" >/dev/null
+      else
+        err "Install unrar, bsdtar, or 7z to extract .rar archives."; return 1
+      fi
+      ;;
+    iso)
+      if has bsdtar; then
+        bsdtar -x${tar_v}f "$src" -C "$stage"
+      elif has 7z; then
+        7z x -o"$stage" -y "$src" >/dev/null
+      else
+        err "Install bsdtar or 7z to extract ISO images without mounting."; return 1
+      fi
+      ;;
+    cab)
+      if has cabextract; then
+        if [[ "$VERBOSE" == true ]]; then cabextract -d "$stage" "$src"
+        else cabextract -q -d "$stage" "$src"; fi
+      elif has 7z; then
+        7z x -o"$stage" -y "$src" >/dev/null
+      else
+        err "Install cabextract or 7z to extract .cab archives."; return 1
+      fi
+      ;;
+    deb)
+      if has dpkg-deb; then
+        dpkg-deb -x "$src" "$stage"
+      elif has bsdtar; then
+        bsdtar -x${tar_v}f "$src" -C "$stage"
+      else
+        err "Install dpkg-deb or bsdtar to extract .deb packages."; return 1
+      fi
+      ;;
+    rpm)
+      if has rpm2cpio && has cpio; then
+        local cpio_v=""
+        [[ "$VERBOSE" == true ]] && cpio_v="v"
+        rpm2cpio "$src" | (cd "$stage" && cpio -idm${cpio_v} --quiet)
+      elif has bsdtar; then
+        bsdtar -x${tar_v}f "$src" -C "$stage"
+      else
+        err "Install rpm2cpio+cpio or bsdtar to extract .rpm packages."; return 1
+      fi
+      ;;
+    cpio)
+      has cpio || { err "cpio is not installed."; return 1; }
+      local cpio_v=""
+      [[ "$VERBOSE" == true ]] && cpio_v="v"
+      (cd "$stage" && cpio -idm${cpio_v} --quiet) < "$src"
+      ;;
+    ar)
+      has ar || { err "ar (binutils) is not installed."; return 1; }
+      local abs_src
+      abs_src="$(realpath -- "$src")"
+      (cd "$stage" && ar x "$abs_src")
+      ;;
+    gz)
+      has gzip || { err "gzip is not installed."; return 1; }
+      gzip -dc -- "$src" > "${stage}/${out_name}"
+      ;;
+    bz2)
+      has bzip2 || { err "bzip2 is not installed."; return 1; }
+      bzip2 -dc -- "$src" > "${stage}/${out_name}"
+      ;;
+    xz)
+      has xz || { err "xz is not installed."; return 1; }
+      xz -dc -- "$src" > "${stage}/${out_name}"
+      ;;
+    zst)
+      has zstd || { err "zstd is not installed."; return 1; }
+      zstd -dcq -- "$src" > "${stage}/${out_name}"
+      ;;
+    lz4)
+      has lz4 || { err "lz4 is not installed."; return 1; }
+      lz4 -dcq -- "$src" > "${stage}/${out_name}"
+      ;;
+    lz)
+      has lzip || { err "lzip is not installed."; return 1; }
+      lzip -dc -- "$src" > "${stage}/${out_name}"
+      ;;
+    lzo)
+      has lzop || { err "lzop is not installed."; return 1; }
+      lzop -dc -- "$src" > "${stage}/${out_name}"
+      ;;
+    lzma)
+      if has xz; then
+        xz --format=lzma -dc -- "$src" > "${stage}/${out_name}"
+      elif has lzma; then
+        lzma -dc -- "$src" > "${stage}/${out_name}"
+      else
+        err "xz or lzma is required for .lzma files."; return 1
+      fi
+      ;;
+    compress)
+      if has gzip; then
+        gzip -dc -- "$src" > "${stage}/${out_name}"
+      elif has uncompress; then
+        uncompress -c -- "$src" > "${stage}/${out_name}"
+      else
+        err "gzip or uncompress is required for .Z files."; return 1
+      fi
+      ;;
+    *)
+      err "Unsupported format '${fmt}' for '${src}'."
+      return 1
+      ;;
+  esac
+}
+
+extract_one() {
+  local src="$1"
+  if [[ ! -e "$src" ]]; then
+    err "File not found: ${src}"
+    return 1
+  fi
+  if [[ ! -f "$src" ]]; then
+    err "Not a regular file: ${src}"
+    return 1
+  fi
+
+  local fmt
+  fmt="$(detect_format "$src")"
+  if [[ "$fmt" == "unknown" ]]; then
+    err "Could not detect archive format for '${src}'."
+    return 1
+  fi
+
+  if [[ "$LIST_ONLY" == true ]]; then
+    list_archive "$src" "$fmt"
+    return $?
+  fi
+
+  # Determine target parent directory & clean base folder name
+  local src_dir src_base clean_name parent_dir
+  src_dir="$(dirname -- "$src")"
+  src_base="${src##*/}"
+  clean_name="$(strip_archive_ext "$src_base")"
+  [[ -z "$clean_name" || "$clean_name" == "$src_base" ]] && clean_name="${src_base}_extracted"
+
+  if [[ -n "$OUTPUT_DIR" ]]; then
+    parent_dir="$OUTPUT_DIR"
+  elif [[ "$EXTRACT_HERE" == true ]]; then
+    parent_dir="."
+  else
+    parent_dir="$src_dir"
+  fi
+
+  local default_dest="${parent_dir}/${clean_name}"
+
+  if [[ "$DRY_RUN" == true ]]; then
+    printf '%b[DRY-RUN]%b %s (%s) -> %s\n' "$C_CYAN" "$C_RESET" "$src" "$fmt" "$default_dest"
+    if [[ "$DELETE_AFTER" == true ]]; then
+      printf '%b[DRY-RUN]%b Would delete source archive: %s\n' "$C_CYAN" "$C_RESET" "$src"
+    fi
+    return 0
+  fi
+
+  mkdir -p -- "$parent_dir"
+
+  # Stage inside parent_dir so the final move is atomic on the same filesystem
+  local stage
+  stage="$(mktemp -d "${parent_dir}/.extract_tmp.XXXXXX")"
+  TEMP_DIRS+=("$stage")
+
+  info "Extracting '${src}' (${fmt})..."
+  if ! do_extract_into "$src" "$fmt" "$stage"; then
+    rm -rf -- "$stage"
+    return 1
+  fi
+
+  # Inspect top-level extracted entries (including dotfiles, excluding . and ..)
+  local -a entries=()
+  local entry
+  while IFS= read -r -d '' entry; do
+    entries+=("$entry")
+  done < <(find "$stage" -mindepth 1 -maxdepth 1 -print0)
+
+  if (( ${#entries[@]} == 0 )); then
+    warn "Archive '${src}' extracted with no files."
+    rm -rf -- "$stage"
+    return 0
+  fi
+
+  local final_dest=""
+  # Smart single-entry unwrapping:
+  # - Single compressed file (e.g. notes.txt.gz -> notes.txt) or single top-level dir (foo.tar.gz -> foo/)
+  #   moves directly into parent_dir without ugly foo/foo/ nesting (unless --keep-wrapper is set)!
+  if [[ "$KEEP_WRAPPER" == false && ${#entries[@]} -eq 1 ]]; then
+    local only_item="${entries[0]}"
+    local only_name="${only_item##*/}"
+    final_dest="${parent_dir}/${only_name}"
+    if [[ -e "$final_dest" ]]; then
+      if [[ "$FORCE" == true ]]; then
+        rm -rf -- "$final_dest"
+      else
+        err "Destination '${final_dest}' already exists (use -f/--force to overwrite)."
+        rm -rf -- "$stage"
+        return 1
+      fi
+    fi
+    mv -- "$only_item" "$final_dest"
+    rm -rf -- "$stage"
+  else
+    final_dest="$default_dest"
+    if [[ -e "$final_dest" ]]; then
+      if [[ "$FORCE" == true ]]; then
+        rm -rf -- "$final_dest"
+      else
+        err "Destination '${final_dest}' already exists (use -f/--force to overwrite)."
+        rm -rf -- "$stage"
+        return 1
+      fi
+    fi
+    mv -- "$stage" "$final_dest"
+  fi
+
+  ok "${src} (${fmt}) -> ${final_dest}"
+
+  if [[ "$DELETE_AFTER" == true ]]; then
+    rm -f -- "$src"
+    info "Deleted source archive '${src}'."
+  fi
+  return 0
+}
+
+parse_args() {
+  FILES=()
+  while (( $# > 0 )); do
+    case "$1" in
+      -o|--output)
+        [[ $# -ge 2 ]] || { err "Option '$1' requires a directory."; exit 2; }
+        OUTPUT_DIR="$2"
+        shift 2
+        ;;
+      -C|--here)         EXTRACT_HERE=true; shift ;;
+      -f|--force)        FORCE=true; shift ;;
+      -d|--delete)       DELETE_AFTER=true; shift ;;
+      -l|--list)         LIST_ONLY=true; shift ;;
+      -k|--keep-wrapper) KEEP_WRAPPER=true; shift ;;
+      -n|--dry-run)      DRY_RUN=true; shift ;;
+      -v|--verbose)      VERBOSE=true; shift ;;
+      -q|--quiet)        QUIET=true; shift ;;
+      -h|--help)         usage; exit 0 ;;
+      --)                shift; FILES+=("$@"); break ;;
+      -*)
+        err "Unknown option: $1 (try '${PROG_NAME} --help')"
+        exit 2
+        ;;
+      *)
+        FILES+=("$1")
+        shift
+        ;;
+    esac
+  done
+
+  if (( ${#FILES[@]} == 0 )); then
+    err "No archive files supplied. Try '${PROG_NAME} --help'."
+    exit 1
+  fi
+}
+
+main() {
+  parse_args "$@"
+
+  local total=${#FILES[@]} ok_count=0 fail_count=0 file
+  for file in "${FILES[@]}"; do
+    if extract_one "$file"; then
+      ok_count=$(( ok_count + 1 ))
+    else
+      fail_count=$(( fail_count + 1 ))
+    fi
+  done
+
+  if (( total > 1 )); then
+    if (( fail_count == 0 )); then
+      ok "Completed ${ok_count}/${total} archives."
+    else
+      warn "Completed ${ok_count}/${total} archives (${fail_count} failed)."
+    fi
+  fi
+
+  (( fail_count == 0 ))
+}
+
 main "$@"
