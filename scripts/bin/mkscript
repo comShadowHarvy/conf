@@ -1,292 +1,936 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # ===----------------------------------------===
-#            mkscript Utility v2.1
+#            mkscript Utility v3.0
 # ===----------------------------------------===
 # Author: ShadowHarvy (The Script Whisperer)
-# Version: 2.1 (Even More Personalities)
+# Version: 3.0 (Templates, Bin Mode, Syntax Check & Fixed Personalities)
 #
-# Purpose: Creates a script, makes it executable, and opens
-#          it in your editor of choice, all with a flair for
-#          the dramatic provided by selectable personalities.
-#
-# Usage:
-#   mkscript [options] <script_name>
-#
-# Options:
-#   -p <persona>  Choose a personality: wizard, glados, dm, sassy, sarcastic.
-#   -s <shebang>  Specify a shebang (e.g., "#!/bin/bash").
-#   -e <editor>   Specify an editor (e.g., "vim").
-#   -h            Show this help message.
+# Purpose: Creates an executable script from smart language templates,
+#          checks for PATH collisions, opens it in your editor at the
+#          ready-to-edit line, and syntax-checks it when you finish —
+#          all with selectable personalities.
 
-# --- Strict Mode & Safety First ---
 set -euo pipefail
 
-# --- Configuration ---
-DEFAULT_EDITOR="nvim"
-DEFAULT_SHEBANG="#!/bin/sh"
-SKIP_THEATRICS=0
+# --- Configuration & Environment Overrides ---
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+AUTHOR="${MKSCRIPT_AUTHOR:-ShadowHarvy}"
+BIN_DIR="${MKSCRIPT_BIN_DIR:-$SCRIPT_DIR}"
+DEFAULT_EDITOR="${VISUAL:-${EDITOR:-nvim}}"
+SKIP_THEATRICS="${MKSCRIPT_QUICK:-0}"
 
-# --- Colors & Styles ---
-if [ -t 1 ]; then
-  C_RESET='\033[0m' C_BOLD='\033[1m' C_RED='\033[0;31m' C_GREEN='\033[0;32m'
-  C_YELLOW='\033[0;33m' C_BLUE='\033[0;34m' C_PURPLE='\033[0;35m' C_CYAN='\033[0;36m'
+# --- Real ANSI-C Colors (TTY-aware) ---
+if [[ -t 1 ]]; then
+  C_RESET=$'\033[0m'
+  C_BOLD=$'\033[1m'
+  C_DIM=$'\033[2m'
+  C_RED=$'\033[0;31m'
+  C_GREEN=$'\033[0;32m'
+  C_YELLOW=$'\033[0;33m'
+  C_BLUE=$'\033[0;34m'
+  C_PURPLE=$'\033[0;35m'
+  C_CYAN=$'\033[0;36m'
 else
-  C_RESET='' C_BOLD='' C_RED='' C_GREEN='' C_YELLOW='' C_BLUE='' C_PURPLE='' C_CYAN=''
+  C_RESET='' C_BOLD='' C_DIM='' C_RED='' C_GREEN='' C_YELLOW='' C_BLUE='' C_PURPLE='' C_CYAN=''
 fi
 
-# --- Global State & Persona Text ---
-declare -A TEXT # This will hold the text for the chosen persona
+# --- Global State ---
+declare -A TEXT=()
+ACTIVE_PERSONA=""
 
-# --- Functions ---
+# --- Helpers ---
 
 print_usage() {
   cat <<EOF
-Usage: $0 [options] <script_name>
+${C_BOLD}mkscript v3.0${C_RESET} — Create, scaffold, chmod +x, edit & syntax-check scripts.
 
-The mkscript Utility v2.1
+${C_BOLD}Usage:${C_RESET}
+  mkscript [options] <script_name>
+  mkscript -i                         Interactive wizard (uses gum if available)
 
-Creates a new script, makes it executable, and opens it in an editor.
+${C_BOLD}Options:${C_RESET}
+  -t, --template <type>   Template: auto (default), bash, sh, py, uv, fish, zsh,
+                          js, ts, rb, pl, minimal
+  -s, --shebang <line>    Override shebang (e.g. "#!/usr/bin/env bash" or "bash")
+  -d, --desc <text>       Description to embed in the script header
+  -b, --bin               Create inside your scripts bin dir:
+                          ${BIN_DIR}
+  -m, --minimal           Shebang only (no boilerplate template)
+  -p, --persona <name>    Personality: wizard, glados, dm, sassy, sarcastic
+                          (random if omitted, or set MKSCRIPT_PERSONA)
+  -e, --editor <cmd>      Editor command (default: \$VISUAL / \$EDITOR / nvim)
+  -q, --quick, --fast     Skip the loading theatrics and screen clear
+  -n, --no-edit           Create and chmod +x without opening an editor
+  -f, --force             Overwrite target file if it already exists
+  -i, --interactive       Launch interactive script creator
+      --list-templates    List available templates and exit
+  -h, --help              Show this help message and exit
 
-Options:
-  -p <persona>  Choose a personality. Available: wizard, glados, dm, sassy, sarcastic.
-                If omitted, a random one is chosen.
-  -s <shebang>  Specify a shebang. Defaults to "$DEFAULT_SHEBANG".
-                (e.g., -s "#!/bin/bash")
-  -e <editor>   Specify an editor. Defaults to "$DEFAULT_EDITOR".
-  -h            Show this help message and exit.
+${C_BOLD}Environment:${C_RESET}
+  MKSCRIPT_PERSONA        Default persona (wizard|glados|dm|sassy|sarcastic)
+  MKSCRIPT_BIN_DIR        Target directory for -b/--bin
+  MKSCRIPT_AUTHOR         Author name for script headers (default: ShadowHarvy)
+  MKSCRIPT_QUICK=1        Always skip theatrics
+
+${C_BOLD}Examples:${C_RESET}
+  mkscript backup.sh                  Auto-detects bash template & opens editor
+  mkscript -b -t uv weather-cli       Creates uv Python script in scripts/bin
+  mkscript -q -p glados -m quick.sh   Fast minimal POSIX/bash script, GLaDOS mode
+  mkscript -n -t py tools/parse.py    Scaffold without opening editor (creates tools/)
 EOF
 }
 
-# Loads the text strings for the selected personality.
+list_templates() {
+  cat <<EOF
+Available templates:
+  auto     Detect from extension (.sh/.bash/.py/.fish/.zsh/.js/.ts/.rb/.pl), fallback bash
+  bash     #!/usr/bin/env bash   (strict mode, usage(), arg loop, main())
+  sh       #!/bin/sh             (POSIX strict mode, usage(), main())
+  py       #!/usr/bin/env python3 (argparse + main())
+  uv       #!/usr/bin/env -S uv run --script (PEP 723 metadata + argparse)
+  fish     #!/usr/bin/env fish   (argparse + help)
+  zsh      #!/usr/bin/env zsh    (strict zsh options + main())
+  js       #!/usr/bin/env node   (ESM/Node CLI skeleton)
+  ts       #!/usr/bin/env -S bun run (TypeScript CLI skeleton)
+  rb       #!/usr/bin/env ruby   (frozen_string_literal + OptionParser)
+  pl       #!/usr/bin/env perl   (use strict; use warnings; Getopt::Long)
+  minimal  Shebang line only (equivalent to -m/--minimal)
+EOF
+}
+
+# Safe token substitution so persona strings never break on % or arg order.
+fmt_msg() {
+  local key="$1"
+  local file_val="${2:-}"
+  local editor_val="${3:-}"
+  local msg="${TEXT[$key]:-}"
+  msg="${msg//\{file\}/$file_val}"
+  msg="${msg//\{editor\}/$editor_val}"
+  printf '%s' "$msg"
+}
+
+die() {
+  printf '%sError: %s%s\n' "$C_RED" "$*" "$C_RESET" >&2
+  exit 1
+}
+
+warn() {
+  printf '%sWarning: %s%s\n' "$C_YELLOW" "$*" "$C_RESET" >&2
+}
+
+# --- Persona Definitions ---
 setup_persona() {
-  local choice="${1:-}"
+  local choice="${1:-${MKSCRIPT_PERSONA:-}}"
   local personas=("wizard" "glados" "dm" "sassy" "sarcastic")
 
-  if [ -z "$choice" ]; then
-    choice=${personas[$((RANDOM % ${#personas[@]}))]}
-    printf "${C_YELLOW}No persona specified. The fates have chosen: ${C_BOLD}%s${C_RESET}\n" "$choice"
-    sleep 1
+  if [[ -z "$choice" ]]; then
+    choice="${personas[$((RANDOM % ${#personas[@]}))]}"
+    if [[ "$SKIP_THEATRICS" -eq 0 ]]; then
+      printf '%sNo persona specified. The fates have chosen: %s%s%s\n' "$C_YELLOW" "$C_BOLD" "$choice" "$C_RESET"
+      sleep 0.5
+    fi
   fi
 
-  # --- Persona Text Definitions ---
-  declare -A WIZARD_TEXT=(
+  choice="${choice,,}"
+  ACTIVE_PERSONA="$choice"
+
+  local -A WIZARD_TEXT=(
     [title]="The Grand Script Conjurer"
-    [author]="Scrolls scribed by: ShadowHarvy"
+    [author]="Scrolls scribed by: ${AUTHOR}"
     [intro_start]="Initiating script conjuration sequence..."
     [intro_online]="The runes glow... The ritual is ready!"
-    [intro_shebang]="Brewing shebang potion..."
-    [intro_perms]="Consulting the permissions oracle..."
-    [intro_filename]="Polishing the artifact's true name..."
-    [intro_editor]="Waking the editing familiar..."
+    [intro_shebang]="Brewing shebang potion"
+    [intro_perms]="Consulting the permissions oracle"
+    [intro_filename]="Polishing the artifact's true name"
+    [intro_editor]="Waking the editing familiar"
     [no_filename]="You must provide a name for the new scroll!"
-    [already_exists]="A scroll named '%s' already exists in this realm. Choose another name."
-    [creating]="Alright, alright. Conjuring '%s'..."
-    [shebang_written]="The initial incantation has been inscribed."
+    [already_exists]="A scroll named '{file}' already exists in this realm. Use -f to overwrite."
+    [creating]="Alright, alright. Conjuring '{file}'..."
+    [shebang_written]="The initial incantation and runes have been inscribed."
     [chmod_perms]="Bestowing the holy +x permission..."
-    [editor_summon]="Summoning the %s familiar to attend to '%s'..."
-    [conclusion]="Mission Accomplished! '%s' is ready for your genius."
+    [editor_summon]="Summoning the {editor} familiar to attend to '{file}'..."
+    [conclusion]="Mission Accomplished! '{file}' is ready for your genius."
   )
 
-  declare -A GLADOS_TEXT=(
+  local -A GLADOS_TEXT=(
     [title]="Aperture Science Quick-Start Test Chamber Fabricator"
     [author]="'We do what we must, because we can.'"
     [intro_start]="Initiating test chamber fabrication..."
     [intro_online]="Fabrication unit... ONLINE."
-    [intro_shebang]="Calibrating core directive..."
-    [intro_perms]="Assigning operational parameters..."
-    [intro_filename]="Assigning test chamber designation..."
-    [intro_editor]="Activating the editing sub-routine..."
+    [intro_shebang]="Calibrating core directive"
+    [intro_perms]="Assigning operational parameters"
+    [intro_filename]="Assigning test chamber designation"
+    [intro_editor]="Activating the editing sub-routine"
     [no_filename]="A test chamber designation is required for this test."
-    [already_exists]="Error: Test chamber '%s' already exists. Unscheduled disassembly is not recommended."
-    [creating]="Now fabricating test chamber '%s'. Try not to break this one."
-    [shebang_written]="Core directive has been installed."
-    [chmod_perms]="Operational parameters have been set."
-    [editor_summon]="Now interfacing with the %s editing module for chamber '%s'..."
-    [conclusion]="Fabrication complete. Your mandatory participation in this test may now begin."
+    [already_exists]="Test chamber '{file}' already exists. Unscheduled disassembly requires -f."
+    [creating]="Now fabricating test chamber '{file}'. Try not to break this one."
+    [shebang_written]="Core directive and testing scaffolding have been installed."
+    [chmod_perms]="Operational parameters (+x) have been set."
+    [editor_summon]="Interfacing with the {editor} editing module for chamber '{file}'..."
+    [conclusion]="Fabrication of '{file}' complete. Your mandatory participation may now begin."
   )
 
-  declare -A DM_TEXT=(
+  local -A DM_TEXT=(
     [title]="The Adventurer's Blank Character Sheet"
     [author]="Quest issued by: The Dungeon Master"
     [intro_start]="A new adventurer is born..."
     [intro_online]="The character sheet is ready to be filled!"
-    [intro_shebang]="Choosing a starting class and alignment..."
-    [intro_perms]="Granting proficiency bonuses..."
-    [intro_filename]="Naming your new hero..."
-    [intro_editor]="Handing you the Quill of Editing..."
+    [intro_shebang]="Choosing a starting class and alignment"
+    [intro_perms]="Granting proficiency bonuses"
+    [intro_filename]="Naming your new hero"
+    [intro_editor]="Handing you the Quill of Editing"
     [no_filename]="Your adventurer needs a name to be remembered by!"
-    [already_exists]="An adventurer named '%s' is already in the party. Try a different name."
-    [creating]="Creating a new character sheet for '%s'..."
-    [shebang_written]="Class and alignment have been noted."
-    [chmod_perms]="Proficiencies have been granted."
-    [editor_summon]="You take up the %s Quill to write the tale of '%s'..."
-    [conclusion]="Your new adventurer, '%s', is ready. May their quests be legendary."
+    [already_exists]="An adventurer named '{file}' is already in the party. Use -f to reroll."
+    [creating]="Creating a new character sheet for '{file}'..."
+    [shebang_written]="Class, alignment, and starting gear have been noted."
+    [chmod_perms]="Proficiencies (+x) have been granted."
+    [editor_summon]="You take up the {editor} Quill to write the tale of '{file}'..."
+    [conclusion]="Your new adventurer, '{file}', is ready. May their quests be legendary."
   )
 
-  declare -A SASSY_TEXT=(
+  local -A SASSY_TEXT=(
     [title]="The 'I'm Too Busy For This' Script Maker"
     [author]="By: Someone with better things to do."
     [intro_start]="Ugh, fine. Let's make a script. Let's get this over with."
     [intro_online]="There. It's ready. Are we done?"
-    [intro_shebang]="Adding the shebang thingy..."
-    [intro_perms]="Making it executable, whatever..."
-    [intro_filename]="Giving it a name, because apparently it needs one..."
-    [intro_editor]="Waking up the editor. It was probably sleeping..."
+    [intro_shebang]="Adding the shebang thingy"
+    [intro_perms]="Making it executable, whatever"
+    [intro_filename]="Giving it a name, because apparently it needs one"
+    [intro_editor]="Waking up the editor. It was probably sleeping"
     [no_filename]="Hello? You forgot the filename. Not a great start."
-    [already_exists]="That name's taken, honey. Think of something original for once."
-    [creating]="Creating '%s'. Don't mess it up."
-    [shebang_written]="Shebang's in. Next."
+    [already_exists]="'{file}' is already taken, honey. Pick something original or pass -f."
+    [creating]="Creating '{file}'. Don't mess it up."
+    [shebang_written]="Shebang and starter code are in. Next."
     [chmod_perms]="It's executable now. You're welcome."
-    [editor_summon]="Opening '%s' in %s. Now the real work starts, and it's all on you."
-    [conclusion]="Okay, '%s' is ready. Don't call me, I'll call you. (I won't call you)."
+    [editor_summon]="Opening '{file}' in {editor}. Now the real work starts, and it's all on you."
+    [conclusion]="Okay, '{file}' is ready. Don't call me, I'll call you. (I won't call you)."
   )
 
-  declare -A SARCASTIC_TEXT=(
+  local -A SARCASTIC_TEXT=(
     [title]="The Procrastinator's Script Pro-Creator"
     [author]="Because typing three whole commands is just too much."
     [intro_start]="Initiating the incredibly complex process of... creating a file."
-    [intro_online]="Wow. We did it. A file has been created. Truly groundbreaking."
-    [intro_shebang]="Carefully placing the shebang at the top. A crucial step."
-    [intro_perms]="Bestowing the great and powerful +x permission. All hail the +x."
-    [intro_filename]="Thinking long and hard about the filename..."
-    [intro_editor]="Summoning the editor from its slumber..."
+    [intro_online]="Wow. We did it. A file is about to exist. Truly groundbreaking."
+    [intro_shebang]="Carefully placing the shebang at the top. A crucial step"
+    [intro_perms]="Bestowing the great and powerful +x permission"
+    [intro_filename]="Thinking long and hard about the filename"
+    [intro_editor]="Summoning the editor from its slumber"
     [no_filename]="You had one job. One. And that was to provide a filename."
-    [already_exists]="Oh, look, '%s' already exists. What a shocking development."
-    [creating]="Now creating '%s'. I'll try to contain my excitement."
+    [already_exists]="Oh, look, '{file}' already exists. What a shocking development. (Try -f.)"
+    [creating]="Now creating '{file}'. I'll try to contain my excitement."
     [shebang_written]="The shebang is there. I checked. Twice."
     [chmod_perms]="It's executable. I'm sure it will be a masterpiece."
-    [editor_summon]="Now opening '%s' in %s. Try to make it look like you're busy."
-    [conclusion]="There you go. '%s' is all ready. A triumph of modern automation."
+    [editor_summon]="Now opening '{file}' in {editor}. Try to make it look like you're busy."
+    [conclusion]="There you go. '{file}' is all ready. A triumph of modern automation."
   )
 
+  TEXT=()
+  local k
   case "$choice" in
-  wizard) for k in "${!WIZARD_TEXT[@]}"; do TEXT["$k"]="${WIZARD_TEXT[$k]}"; done ;;
-  glados) for k in "${!GLADOS_TEXT[@]}"; do TEXT["$k"]="${GLADOS_TEXT[$k]}"; done ;;
-  dm) for k in "${!DM_TEXT[@]}"; do TEXT["$k"]="${DM_TEXT[$k]}"; done ;;
-  sassy) for k in "${!SASSY_TEXT[@]}"; do TEXT["$k"]="${SASSY_TEXT[$k]}"; done ;;
-  sarcastic) for k in "${!SARCASTIC_TEXT[@]}"; do TEXT["$k"]="${SARCASTIC_TEXT[$k]}"; done ;;
-  *)
-    printf "${C_RED}Error: Unknown persona '%s'.${C_RESET}\n" "$choice"
-    print_usage
-    exit 1
-    ;;
+    wizard)    for k in "${!WIZARD_TEXT[@]}"; do TEXT["$k"]="${WIZARD_TEXT[$k]}"; done ;;
+    glados)    for k in "${!GLADOS_TEXT[@]}"; do TEXT["$k"]="${GLADOS_TEXT[$k]}"; done ;;
+    dm)        for k in "${!DM_TEXT[@]}"; do TEXT["$k"]="${DM_TEXT[$k]}"; done ;;
+    sassy)     for k in "${!SASSY_TEXT[@]}"; do TEXT["$k"]="${SASSY_TEXT[$k]}"; done ;;
+    sarcastic) for k in "${!SARCASTIC_TEXT[@]}"; do TEXT["$k"]="${SARCASTIC_TEXT[$k]}"; done ;;
+    *)
+      printf '%sError: Unknown persona "%s".%s\n' "$C_RED" "$choice" "$C_RESET" >&2
+      printf 'Available personas: wizard, glados, dm, sassy, sarcastic\n' >&2
+      exit 1
+      ;;
   esac
 }
 
 initial_loader() {
-  if [ "$SKIP_THEATRICS" -eq 1 ]; then return; fi
-  local interval=0.1
+  [[ "$SKIP_THEATRICS" -eq 1 ]] && return 0
+  local interval=0.05
+  local steps=(
+    "intro_shebang:Done."
+    "intro_perms:Granted!"
+    "intro_filename:Shiny!"
+    "intro_editor:It lives!"
+  )
 
-  printf "\n"
-  printf "${TEXT[intro_start]}\n"
-  sleep 0.5
+  printf '\n%s\n' "${TEXT[intro_start]}"
+  sleep 0.25
 
-  printf "  -> %s" "${TEXT[intro_shebang]}"
-  for i in {1..5}; do
-    printf "."
-    sleep $interval
+  local item key done_word i
+  for item in "${steps[@]}"; do
+    key="${item%%:*}"
+    done_word="${item#*:}"
+    printf '  -> %s' "${TEXT[$key]}"
+    for ((i = 0; i < 4; i++)); do
+      printf '.'
+      sleep "$interval"
+    done
+    printf ' %s\n' "$done_word"
   done
-  printf " Done.\n"
 
-  printf "  -> %s" "${TEXT[intro_perms]}"
-  for i in {1..5}; do
-    printf "."
-    sleep $interval
-  done
-  printf " Granted!\n"
-
-  printf "  -> %s" "${TEXT[intro_filename]}"
-  for i in {1..5}; do
-    printf "."
-    sleep $interval
-  done
-  printf " Shiny!\n"
-
-  printf "  -> %s" "${TEXT[intro_editor]}"
-  for i in {1..5}; do
-    printf "."
-    sleep $interval
-  done
-  printf " It lives!\n"
-
-  sleep 0.5
-  printf "${C_GREEN}%s${C_RESET}\n" "${TEXT[intro_online]}"
-  sleep 1
+  sleep 0.2
+  printf '%s%s%s\n' "$C_GREEN" "${TEXT[intro_online]}" "$C_RESET"
+  sleep 0.35
 }
 
-# --- Main Execution Logic ---
-main() {
-  local persona_choice=""
-  local shebang="$DEFAULT_SHEBANG"
-  local editor="$DEFAULT_EDITOR"
+# --- Language & Template Resolution ---
 
-  while getopts ":p:s:e:h" opt; do
-    case $opt in
-    p) persona_choice="$OPTARG" ;;
-    s) shebang="$OPTARG" ;;
-    e) editor="$OPTARG" ;;
-    h)
-      print_usage
-      exit 0
-      ;;
-    \?)
-      printf "Invalid option: -$OPTARG\n" >&2
-      print_usage
-      exit 1
-      ;;
+detect_template() {
+  local filename="$1"
+  local base
+  base="$(basename "$filename")"
+  case "${base,,}" in
+    *.bash)       echo "bash" ;;
+    *.sh)         echo "bash" ;;
+    *.py)         echo "py" ;;
+    *.fish)       echo "fish" ;;
+    *.zsh)        echo "zsh" ;;
+    *.js|*.mjs)   echo "js" ;;
+    *.ts)         echo "ts" ;;
+    *.rb)         echo "rb" ;;
+    *.pl)         echo "pl" ;;
+    *)            echo "bash" ;;
+  esac
+}
+
+normalize_shebang() {
+  local sb="$1"
+  case "$sb" in
+    "#!"*) printf '%s' "$sb" ;;
+    /*)    printf '#!%s' "$sb" ;;
+    *)     printf '#!/usr/bin/env %s' "$sb" ;;
+  esac
+}
+
+default_shebang_for() {
+  case "$1" in
+    bash)    echo "#!/usr/bin/env bash" ;;
+    sh)      echo "#!/bin/sh" ;;
+    py)      echo "#!/usr/bin/env python3" ;;
+    uv)      echo "#!/usr/bin/env -S uv run --script" ;;
+    fish)    echo "#!/usr/bin/env fish" ;;
+    zsh)     echo "#!/usr/bin/env zsh" ;;
+    js)      echo "#!/usr/bin/env node" ;;
+    ts)      echo "#!/usr/bin/env -S bun run" ;;
+    rb)      echo "#!/usr/bin/env ruby" ;;
+    pl)      echo "#!/usr/bin/env perl" ;;
+    minimal) echo "#!/usr/bin/env bash" ;;
+    *)       return 1 ;;
+  esac
+}
+
+# Writes template content to $1 and sets CURSOR_LINE to the best editing line.
+CURSOR_LINE=3
+write_template() {
+  local target="$1"
+  local tpl="$2"
+  local shebang="$3"
+  local desc="$4"
+  local minimal="$5"
+  local base today
+  base="$(basename "$target")"
+  today="$(date +%Y-%m-%d)"
+  [[ -n "$desc" ]] || desc="TODO: Describe what ${base} does."
+
+  if [[ "$minimal" -eq 1 || "$tpl" == "minimal" ]]; then
+    printf '%s\n\n' "$shebang" >"$target"
+    CURSOR_LINE=3
+    return 0
+  fi
+
+  case "$tpl" in
+    bash)
+      cat >"$target" <<EOF
+${shebang}
+# ${base} — ${desc}
+# Author: ${AUTHOR} | Created: ${today}
+
+set -euo pipefail
+
+usage() {
+  cat <<'USAGE'
+Usage: ${base} [options]
+
+${desc}
+
+Options:
+  -h, --help    Show this help message
+USAGE
+}
+
+main() {
+  while [[ \$# -gt 0 ]]; do
+    case "\$1" in
+      -h|--help) usage; exit 0 ;;
+      --) shift; break ;;
+      -*) printf 'Unknown option: %s\n' "\$1" >&2; usage >&2; exit 1 ;;
+      *) break ;;
     esac
   done
-  shift $((OPTIND - 1)) # Remove parsed options
+
+  # TODO: implement ${base}
+  printf 'Hello from %s!\n' "${base}"
+}
+
+main "\$@"
+EOF
+      CURSOR_LINE=29
+      ;;
+
+    sh)
+      cat >"$target" <<EOF
+${shebang}
+# ${base} — ${desc}
+# Author: ${AUTHOR} | Created: ${today}
+
+set -eu
+
+usage() {
+  printf 'Usage: %s [-h]\n\n%s\n' "${base}" "${desc}"
+}
+
+while getopts "h" opt; do
+  case "\$opt" in
+    h) usage; exit 0 ;;
+    *) usage >&2; exit 1 ;;
+  esac
+done
+shift \$((OPTIND - 1))
+
+# TODO: implement ${base}
+printf 'Hello from %s!\n' "${base}"
+EOF
+      CURSOR_LINE=19
+      ;;
+
+    py)
+      cat >"$target" <<EOF
+${shebang}
+"""${base} — ${desc}
+
+Author: ${AUTHOR} | Created: ${today}
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="${base}", description="${desc}")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    _ = args
+    # TODO: implement ${base}
+    print("Hello from ${base}!")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+EOF
+      CURSOR_LINE=21
+      ;;
+
+    uv)
+      cat >"$target" <<EOF
+${shebang}
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+"""${base} — ${desc}
+
+Author: ${AUTHOR} | Created: ${today}
+"""
+
+from __future__ import annotations
+
+import argparse
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="${base}", description="${desc}")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    _ = args
+    # TODO: implement ${base}
+    print("Hello from ${base}!")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+EOF
+      CURSOR_LINE=24
+      ;;
+
+    fish)
+      cat >"$target" <<EOF
+${shebang}
+# ${base} — ${desc}
+# Author: ${AUTHOR} | Created: ${today}
+
+argparse h/help -- \$argv
+or exit 1
+
+if set -ql _flag_help
+    echo "Usage: ${base} [-h|--help]"
+    echo "${desc}"
+    exit 0
+end
+
+# TODO: implement ${base}
+echo "Hello from ${base}!"
+EOF
+      CURSOR_LINE=14
+      ;;
+
+    zsh)
+      cat >"$target" <<EOF
+${shebang}
+# ${base} — ${desc}
+# Author: ${AUTHOR} | Created: ${today}
+
+emulate -L zsh
+setopt err_exit no_unset pipe_fail
+
+usage() {
+  print -r -- "Usage: ${base} [-h|--help]"
+  print -r -- "${desc}"
+}
+
+main() {
+  if [[ "\${1:-}" == "-h" || "\${1:-}" == "--help" ]]; then
+    usage
+    return 0
+  fi
+
+  # TODO: implement ${base}
+  print -r -- "Hello from ${base}!"
+}
+
+main "\$@"
+EOF
+      CURSOR_LINE=19
+      ;;
+
+    js)
+      cat >"$target" <<EOF
+${shebang}
+// ${base} — ${desc}
+// Author: ${AUTHOR} | Created: ${today}
+
+"use strict";
+
+function main(args) {
+  if (args.includes("-h") || args.includes("--help")) {
+    console.log("Usage: ${base} [-h|--help]\\n\\n${desc}");
+    return;
+  }
+
+  // TODO: implement ${base}
+  console.log("Hello from ${base}!");
+}
+
+main(process.argv.slice(2));
+EOF
+      CURSOR_LINE=13
+      ;;
+
+    ts)
+      cat >"$target" <<EOF
+${shebang}
+// ${base} — ${desc}
+// Author: ${AUTHOR} | Created: ${today}
+
+function main(args: string[]): void {
+  if (args.includes("-h") || args.includes("--help")) {
+    console.log("Usage: ${base} [-h|--help]\\n\\n${desc}");
+    return;
+  }
+
+  // TODO: implement ${base}
+  console.log("Hello from ${base}!");
+}
+
+main(process.argv.slice(2));
+EOF
+      CURSOR_LINE=11
+      ;;
+
+    rb)
+      cat >"$target" <<EOF
+${shebang}
+# frozen_string_literal: true
+# ${base} — ${desc}
+# Author: ${AUTHOR} | Created: ${today}
+
+require "optparse"
+
+OptionParser.new do |opts|
+  opts.banner = "Usage: ${base} [options]"
+  opts.on("-h", "--help", "Show help") { puts opts; exit }
+end.parse!
+
+# TODO: implement ${base}
+puts "Hello from ${base}!"
+EOF
+      CURSOR_LINE=13
+      ;;
+
+    pl)
+      cat >"$target" <<EOF
+${shebang}
+# ${base} — ${desc}
+# Author: ${AUTHOR} | Created: ${today}
+
+use strict;
+use warnings;
+use Getopt::Long qw(GetOptions);
+
+my \$help = 0;
+GetOptions('h|help' => \\\$help) or die "Usage: ${base} [--help]\n";
+if (\$help) {
+    print "Usage: ${base} [--help]\n${desc}\n";
+    exit 0;
+}
+
+# TODO: implement ${base}
+print "Hello from ${base}!\n";
+EOF
+      CURSOR_LINE=16
+      ;;
+
+    *)
+      die "Unknown template '$tpl'. Run 'mkscript --list-templates' to see valid options."
+      ;;
+  esac
+}
+
+# --- Editor Resolution & Launch ---
+
+resolve_editor() {
+  local requested="$1"
+  local first_word="${requested%% *}"
+  if command -v "$first_word" >/dev/null 2>&1; then
+    printf '%s' "$requested"
+    return 0
+  fi
+
+  local fallback
+  for fallback in nvim vim nano vi; do
+    if command -v "$fallback" >/dev/null 2>&1; then
+      warn "Editor '$requested' not found; falling back to '$fallback'."
+      printf '%s' "$fallback"
+      return 0
+    fi
+  done
+
+  return 1
+}
+
+launch_editor() {
+  local editor_cmd="$1"
+  local target="$2"
+  local line="$3"
+  local -a parts=()
+  read -r -a parts <<< "$editor_cmd"
+  local bin_name
+  bin_name="$(basename "${parts[0]}")"
+
+  case "$bin_name" in
+    nvim|vim|vi|nano)
+      "${parts[@]}" "+${line}" "$target"
+      ;;
+    *)
+      "${parts[@]}" "$target"
+      ;;
+  esac
+}
+
+# --- Post-Edit Syntax Check ---
+
+check_syntax() {
+  local target="$1"
+  local tpl="$2"
+  local err=""
+
+  case "$tpl" in
+    bash)
+      if ! err="$(bash -n "$target" 2>&1)"; then
+        warn "Bash syntax issue detected:\n$err"
+        return 1
+      fi
+      ;;
+    sh)
+      if ! err="$(sh -n "$target" 2>&1)"; then
+        warn "POSIX sh syntax issue detected:\n$err"
+        return 1
+      fi
+      ;;
+    py|uv)
+      if command -v python3 >/dev/null 2>&1; then
+        if ! err="$(python3 -m py_compile "$target" 2>&1)"; then
+          warn "Python syntax issue detected:\n$err"
+          return 1
+        fi
+        # Clean up __pycache__ created by py_compile for scripts in bin dirs
+        rm -rf "$(dirname "$target")/__pycache__" 2>/dev/null || true
+      fi
+      ;;
+    fish)
+      if command -v fish >/dev/null 2>&1; then
+        if ! err="$(fish -n "$target" 2>&1)"; then
+          warn "Fish syntax issue detected:\n$err"
+          return 1
+        fi
+      fi
+      ;;
+    zsh)
+      if command -v zsh >/dev/null 2>&1; then
+        if ! err="$(zsh -n "$target" 2>&1)"; then
+          warn "Zsh syntax issue detected:\n$err"
+          return 1
+        fi
+      fi
+      ;;
+    *)
+      return 0
+      ;;
+  esac
+  printf '%s -> Syntax check passed (%s).%s\n' "$C_GREEN" "$tpl" "$C_RESET"
+  return 0
+}
+
+# --- PATH Shadowing Check (for -b / scripts in PATH) ---
+
+check_path_collision() {
+  local target="$1"
+  local base existing
+  base="$(basename "$target")"
+  if existing="$(command -v "$base" 2>/dev/null)"; then
+    if [[ "$existing" != "$target" ]]; then
+      warn "'${base}' already exists in PATH at '${existing}' — creating '${target}' may shadow it!"
+    fi
+  fi
+}
+
+# --- Interactive Wizard (gum with plain fallback) ---
+
+run_interactive() {
+  local use_gum=0
+  if command -v gum >/dev/null 2>&1 && [[ -t 0 && -t 1 ]]; then
+    use_gum=1
+  fi
+
+  if [[ "$use_gum" -eq 1 ]]; then
+    gum style --border rounded --border-foreground 212 --padding "0 2" --bold \
+      "mkscript v3.0 — Interactive Script Conjurer"
+    INT_NAME="$(gum input --placeholder "my-script.sh" --prompt "Script name: ")" || exit 0
+    [[ -n "$INT_NAME" ]] || die "No script name provided."
+
+    local loc
+    loc="$(gum choose --header "Where should it live?" \
+      "Current directory ($(pwd))" \
+      "Scripts bin (${BIN_DIR})")" || exit 0
+    [[ "$loc" == "Scripts bin"* ]] && INT_USE_BIN=1 || INT_USE_BIN=0
+
+    INT_TEMPLATE="$(gum choose --header "Template:" \
+      auto bash sh py uv fish zsh js ts rb pl minimal)" || exit 0
+
+    INT_DESC="$(gum input --placeholder "Short description (optional)" --prompt "Description: ")" || INT_DESC=""
+
+    local p_choice
+    p_choice="$(gum choose --header "Persona:" \
+      random wizard glados dm sassy sarcastic)" || exit 0
+    [[ "$p_choice" == "random" ]] && INT_PERSONA="" || INT_PERSONA="$p_choice"
+  else
+    printf '%smkscript v3.0 — Interactive Mode%s\n' "$C_BOLD" "$C_RESET"
+    read -r -p "Script name: " INT_NAME
+    [[ -n "$INT_NAME" ]] || die "No script name provided."
+    read -r -p "Create in scripts bin (${BIN_DIR})? [y/N]: " ans
+    [[ "${ans,,}" == y* ]] && INT_USE_BIN=1 || INT_USE_BIN=0
+    read -r -p "Template [auto/bash/sh/py/uv/fish/zsh/js/ts/rb/pl/minimal] (auto): " INT_TEMPLATE
+    INT_TEMPLATE="${INT_TEMPLATE:-auto}"
+    read -r -p "Short description (optional): " INT_DESC
+    read -r -p "Persona [random/wizard/glados/dm/sassy/sarcastic] (random): " INT_PERSONA
+    [[ "$INT_PERSONA" == "random" ]] && INT_PERSONA=""
+  fi
+}
+
+# --- Main Execution ---
+
+main() {
+  local persona_choice=""
+  local shebang_override=""
+  local editor="$DEFAULT_EDITOR"
+  local template="auto"
+  local desc=""
+  local use_bin=0
+  local minimal=0
+  local no_edit=0
+  local force=0
+  local interactive=0
+  local script_arg=""
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -p|--persona)
+        [[ $# -ge 2 ]] || die "Option $1 requires an argument."
+        persona_choice="$2"; shift 2 ;;
+      --persona=*)
+        persona_choice="${1#*=}"; shift ;;
+      -t|--template)
+        [[ $# -ge 2 ]] || die "Option $1 requires an argument."
+        template="$2"; shift 2 ;;
+      --template=*)
+        template="${1#*=}"; shift ;;
+      -s|--shebang)
+        [[ $# -ge 2 ]] || die "Option $1 requires an argument."
+        shebang_override="$2"; shift 2 ;;
+      --shebang=*)
+        shebang_override="${1#*=}"; shift ;;
+      -d|--desc)
+        [[ $# -ge 2 ]] || die "Option $1 requires an argument."
+        desc="$2"; shift 2 ;;
+      --desc=*)
+        desc="${1#*=}"; shift ;;
+      -e|--editor)
+        [[ $# -ge 2 ]] || die "Option $1 requires an argument."
+        editor="$2"; shift 2 ;;
+      --editor=*)
+        editor="${1#*=}"; shift ;;
+      -b|--bin)
+        use_bin=1; shift ;;
+      -m|--minimal)
+        minimal=1; shift ;;
+      -q|--quick|--fast|--no-theatrics)
+        SKIP_THEATRICS=1; shift ;;
+      -n|--no-edit)
+        no_edit=1; shift ;;
+      -f|--force)
+        force=1; shift ;;
+      -i|--interactive)
+        interactive=1; shift ;;
+      --list-templates)
+        list_templates; exit 0 ;;
+      -h|--help)
+        print_usage; exit 0 ;;
+      --)
+        shift
+        [[ $# -gt 0 ]] && script_arg="$1"
+        break ;;
+      -*)
+        printf '%sError: Unknown option "%s"%s\n' "$C_RED" "$1" "$C_RESET" >&2
+        print_usage >&2
+        exit 1 ;;
+      *)
+        if [[ -z "$script_arg" ]]; then
+          script_arg="$1"
+        else
+          die "Unexpected extra argument: '$1'"
+        fi
+        shift ;;
+    esac
+  done
+
+  # Interactive mode when requested explicitly, or no args in a TTY
+  if [[ "$interactive" -eq 1 || ( -z "$script_arg" && -t 0 && -t 1 ) ]]; then
+    INT_NAME="" INT_USE_BIN="$use_bin" INT_TEMPLATE="$template" INT_DESC="$desc" INT_PERSONA="$persona_choice"
+    run_interactive
+    script_arg="$INT_NAME"
+    use_bin="$INT_USE_BIN"
+    template="$INT_TEMPLATE"
+    desc="$INT_DESC"
+    persona_choice="$INT_PERSONA"
+  fi
 
   setup_persona "$persona_choice"
 
-  if [ -z "$1" ]; then
-    printf "${C_RED}%s${C_RESET}\n" "${TEXT[no_filename]}" >&2
-    exit 1
-  fi
-  local SCRIPT_NAME="$1"
-
-  if [ -e "$SCRIPT_NAME" ]; then
-    printf "${C_RED}"
-    printf "${TEXT[already_exists]}" "$SCRIPT_NAME"
-    printf "${C_RESET}\n" >&2
+  if [[ -z "$script_arg" ]]; then
+    printf '%s%s%s\n' "$C_RED" "$(fmt_msg no_filename)" "$C_RESET" >&2
     exit 1
   fi
 
-  clear
-  cat <<EOF
-====================================================================
-${TEXT[title]}
-${TEXT[author]}
-====================================================================
-EOF
+  # Compute target path
+  local target_path="$script_arg"
+  if [[ "$use_bin" -eq 1 ]]; then
+    if [[ "$script_arg" == */* ]]; then
+      die "With -b/--bin, pass a script name rather than a path (got '$script_arg')."
+    fi
+    target_path="${BIN_DIR}/${script_arg}"
+  fi
+
+  # Existing file safety check
+  if [[ -e "$target_path" && "$force" -eq 0 ]]; then
+    printf '%s%s%s\n' "$C_RED" "$(fmt_msg already_exists "$target_path")" "$C_RESET" >&2
+    exit 1
+  fi
+
+  # Check PATH collision if targeting bin dir (or a directory in PATH)
+  if [[ "$use_bin" -eq 1 ]]; then
+    check_path_collision "$target_path"
+  fi
+
+  # Resolve template & shebang
+  local resolved_tpl="$template"
+  if [[ "$resolved_tpl" == "auto" ]]; then
+    resolved_tpl="$(detect_template "$target_path")"
+  fi
+  local shebang=""
+  if [[ -n "$shebang_override" ]]; then
+    shebang="$(normalize_shebang "$shebang_override")"
+  else
+    shebang="$(default_shebang_for "$resolved_tpl")" \
+      || die "Unknown template '$resolved_tpl'. Run 'mkscript --list-templates'."
+  fi
+
+  # Banner & optional theatrics
+  if [[ "$SKIP_THEATRICS" -eq 0 && -t 1 ]]; then
+    clear 2>/dev/null || true
+  fi
+  printf '%s====================================================================%s\n' "$C_PURPLE" "$C_RESET"
+  printf '  %s%s%s  %s[%s · %s]%s\n' "$C_BOLD" "${TEXT[title]}" "$C_RESET" "$C_DIM" "$ACTIVE_PERSONA" "$resolved_tpl" "$C_RESET"
+  printf '  %s%s%s\n' "$C_DIM" "${TEXT[author]}" "$C_RESET"
+  printf '%s====================================================================%s\n' "$C_PURPLE" "$C_RESET"
 
   initial_loader
 
-  printf "\n"
-  printf "${C_CYAN}"
-  printf "${TEXT[creating]}" "$SCRIPT_NAME"
-  printf "${C_RESET}\n"
+  printf '\n%s%s%s\n' "$C_CYAN" "$(fmt_msg creating "$target_path")" "$C_RESET"
 
-  printf "%s\n\n" "$shebang" >"$SCRIPT_NAME"
-  printf " -> %s\n" "${TEXT[shebang_written]}"
+  # Ensure parent directories exist
+  local parent_dir
+  parent_dir="$(dirname "$target_path")"
+  if [[ ! -d "$parent_dir" ]]; then
+    mkdir -p "$parent_dir"
+    printf ' -> Created directory: %s\n' "$parent_dir"
+  fi
 
-  chmod +x "$SCRIPT_NAME"
-  printf " -> %s\n" "${TEXT[chmod_perms]}"
+  write_template "$target_path" "$resolved_tpl" "$shebang" "$desc" "$minimal"
+  printf ' -> %s (%s)\n' "${TEXT[shebang_written]}" "$shebang"
 
-  printf " -> "
-  printf "${TEXT[editor_summon]}" "$editor" "$SCRIPT_NAME"
-  printf "\n"
+  chmod +x "$target_path"
+  printf ' -> %s\n' "${TEXT[chmod_perms]}"
 
-  # Launch the editor
-  "$editor" "$SCRIPT_NAME"
+  if [[ "$no_edit" -eq 0 ]]; then
+    local resolved_editor
+    if resolved_editor="$(resolve_editor "$editor")"; then
+      printf ' -> %s\n' "$(fmt_msg editor_summon "$target_path" "$resolved_editor")"
+      launch_editor "$resolved_editor" "$target_path" "$CURSOR_LINE"
+      check_syntax "$target_path" "$resolved_tpl" || true
+    else
+      warn "No editor found (tried '$editor', nvim, vim, nano, vi). Skipping editor."
+    fi
+  else
+    check_syntax "$target_path" "$resolved_tpl" || true
+  fi
 
-  printf "\n${C_GREEN}*** "
-  printf "${TEXT[conclusion]}" "$SCRIPT_NAME"
-  printf " ***${C_RESET}\n\n"
+  printf '\n%s*** %s ***%s\n\n' "$C_GREEN" "$(fmt_msg conclusion "$target_path")" "$C_RESET"
 }
 
-# --- Script Entry Point ---
 main "$@"
-
-exit 0
