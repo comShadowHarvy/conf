@@ -1,234 +1,632 @@
-#!/bin/bash
+#!/usr/bin/env python3
+"""
+network_info v2.0 — Comprehensive Linux network adapter & routing inspector.
 
-#===============================================================================
-# network_info - Network Adapter Information Display
-# Shows network adapters with their IPs and network ranges
-#===============================================================================
+Displays physical, Wi-Fi, VPN, and virtual interfaces with real CIDR network
+ranges, IPv4/IPv6 addresses, Wi-Fi SSID/signal/bitrate, Ethernet speed/duplex,
+driver, default gateways, DNS servers, RX/TX traffic counters, optional public
+WAN IP + latency, live --watch throughput mode, and --json output.
+"""
 
-set -euo pipefail
+from __future__ import annotations
 
-# Colors for output
-readonly RED='\033[0;31m'
-readonly GREEN='\033[0;32m'
-readonly YELLOW='\033[1;33m'
-readonly BLUE='\033[0;34m'
-readonly CYAN='\033[0;36m'
-readonly BOLD='\033[1m'
-readonly NC='\033[0m' # No Color
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from typing import Any, Dict, List, Optional, Tuple
 
-# Function to print colored output
-print_header() {
-    echo -e "${BOLD}${CYAN}🌐 Network Adapter Information${NC}"
-    echo -e "${CYAN}================================${NC}"
-    echo
-}
+try:
+    from rich.console import Console, Group
+    from rich.live import Live
+    from rich.panel import Panel
+    from rich.table import Table
+    HAS_RICH = True
+except ImportError:
+    HAS_RICH = False
 
-# Function to calculate network range from IP and netmask
-calculate_network_range() {
-    local ip=$1
-    local netmask=$2
-    
-    # Convert IP to decimal
-    IFS=. read -r i1 i2 i3 i4 <<< "$ip"
-    ip_dec=$((i1 * 256**3 + i2 * 256**2 + i3 * 256 + i4))
-    
-    # Convert netmask to decimal
-    IFS=. read -r m1 m2 m3 m4 <<< "$netmask"
-    mask_dec=$((m1 * 256**3 + m2 * 256**2 + m3 * 256 + m4))
-    
-    # Calculate network address
-    network_dec=$((ip_dec & mask_dec))
-    
-    # Calculate broadcast address
-    broadcast_dec=$((network_dec | (0xFFFFFFFF ^ mask_dec)))
-    
-    # Convert back to dotted decimal
-    network_ip=$((network_dec >> 24 & 255)).$((network_dec >> 16 & 255)).$((network_dec >> 8 & 255)).$((network_dec & 255))
-    broadcast_ip=$((broadcast_dec >> 24 & 255)).$((broadcast_dec >> 16 & 255)).$((broadcast_dec >> 8 & 255)).$((broadcast_dec & 255))
-    
-    # Calculate CIDR by counting bits
-    local temp_mask=$mask_dec
-    local cidr=0
-    while [[ $temp_mask -ne 0 ]]; do
-        if [[ $((temp_mask & 1)) -eq 1 ]]; then
-            ((cidr++))
-        fi
-        temp_mask=$((temp_mask >> 1))
-    done
-    
-    echo "${network_ip}/${cidr} (${network_ip} - ${broadcast_ip})"
-}
+console = Console() if HAS_RICH else None
 
-# Function to get adapter info using ip command
-get_adapter_info_ip() {
-    local interface=$1
-    local info
-    
-    # Get IP address and netmask
-    info=$(ip addr show "$interface" 2>/dev/null | grep -E 'inet [0-9]' | head -1)
-    
-    if [[ -n "$info" ]]; then
-        local ip_cidr
-        ip_cidr=$(echo "$info" | awk '{print $2}')
-        local ip="${ip_cidr%/*}"
-        local cidr="${ip_cidr#*/}"
-        
-        # Convert CIDR to netmask
-        local mask_dec=$((0xFFFFFFFF << (32 - cidr) & 0xFFFFFFFF))
-        local netmask="$((mask_dec >> 24 & 255)).$((mask_dec >> 16 & 255)).$((mask_dec >> 8 & 255)).$((mask_dec & 255))"
-        
-        echo "$ip|$netmask|$ip_cidr"
-    fi
-}
 
-# Function to get adapter info using ifconfig (fallback)
-get_adapter_info_ifconfig() {
-    local interface=$1
-    local ip netmask
-    
-    if command -v ifconfig >/dev/null 2>&1; then
-        local info
-        info=$(ifconfig "$interface" 2>/dev/null | grep -E 'inet [0-9]')
-        
-        if [[ -n "$info" ]]; then
-            ip=$(echo "$info" | awk '{print $2}' | sed 's/addr://')
-            netmask=$(echo "$info" | awk '{print $4}' | sed 's/Mask://')
-            
-            if [[ -n "$ip" && -n "$netmask" ]]; then
-                echo "$ip|$netmask|"
-            fi
-        fi
-    fi
-}
+# --- Formatting Helpers ------------------------------------------------------
 
-# Function to get MAC address
-get_mac_address() {
-    local interface=$1
-    
-    if [[ -f "/sys/class/net/$interface/address" ]]; then
-        cat "/sys/class/net/$interface/address" 2>/dev/null
-    else
-        ip link show "$interface" 2>/dev/null | grep -o -E '([[:xdigit:]]{1,2}:){5}[[:xdigit:]]{1,2}' | head -1
-    fi
-}
+def human_bytes(n: int) -> str:
+    val = float(max(0, n))
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if val < 1024.0:
+            if unit == "B":
+                return f"{int(val)} B"
+            return f"{val:.2f} {unit}" if val < 10 else f"{val:.1f} {unit}"
+        val /= 1024.0
+    return f"{val:.1f} PiB"
 
-# Function to get interface state
-get_interface_state() {
-    local interface=$1
-    
-    if [[ -f "/sys/class/net/$interface/operstate" ]]; then
-        cat "/sys/class/net/$interface/operstate" 2>/dev/null
-    else
-        echo "unknown"
-    fi
-}
 
-# Function to display adapter information
-display_adapter_info() {
-    local interface=$1
-    local mac="" state="" ip="" netmask="" ip_cidr="" network_range=""
-    
-    # Skip loopback unless it's the only interface
-    if [[ "$interface" == "lo" ]] && [[ $(ls /sys/class/net/ | wc -l) -gt 1 ]]; then
-        return
-    fi
-    
-    # Get MAC address
-    mac=$(get_mac_address "$interface")
-    
-    # Get interface state
-    state=$(get_interface_state "$interface")
-    
-    # Get IP information
-    local adapter_info
-    adapter_info=$(get_adapter_info_ip "$interface")
-    
-    if [[ -z "$adapter_info" ]]; then
-        adapter_info=$(get_adapter_info_ifconfig "$interface")
-    fi
-    
-    if [[ -n "$adapter_info" ]]; then
-        IFS='|' read -r ip netmask ip_cidr <<< "$adapter_info"
-        
-        if [[ -n "$ip_cidr" ]]; then
-            network_range="$ip_cidr"
-        else
-            network_range=$(calculate_network_range "$ip" "$netmask")
-        fi
-    fi
-    
-    # Display information
-    echo -e "${BOLD}${BLUE}Interface: ${GREEN}$interface${NC}"
-    
-    if [[ -n "$mac" && "$mac" != "00:00:00:00:00:00" ]]; then
-        echo -e "  ${YELLOW}MAC Address:${NC} $mac"
-    fi
-    
-    echo -e "  ${YELLOW}State:${NC} $state"
-    
-    if [[ -n "$ip" ]]; then
-        echo -e "  ${YELLOW}IP Address:${NC} $ip"
-        echo -e "  ${YELLOW}Network Range:${NC} $network_range"
-    else
-        echo -e "  ${RED}No IP assigned${NC}"
-    fi
-    
-    echo
-}
+def human_rate(bps: float) -> str:
+    if bps < 1024:
+        return f"{bps:.0f} B/s"
+    if bps < 1024 ** 2:
+        return f"{bps / 1024:.1f} KiB/s"
+    return f"{bps / (1024 ** 2):.2f} MiB/s"
 
-# Main function
-main() {
-    print_header
-    
-    # Check if we have network interfaces
-    if [[ ! -d "/sys/class/net" ]]; then
-        echo -e "${RED}❌ Unable to access network interface information${NC}"
-        exit 1
-    fi
-    
-    # Get all network interfaces
-    local interfaces
-    interfaces=$(ls /sys/class/net/ 2>/dev/null | sort)
-    
-    if [[ -z "$interfaces" ]]; then
-        echo -e "${RED}❌ No network interfaces found${NC}"
-        exit 1
-    fi
-    
-    # Display information for each interface
-    for interface in $interfaces; do
-        display_adapter_info "$interface"
-    done
-    
-    echo -e "${CYAN}💡 Tip: Use 'ip addr' or 'ifconfig' for more detailed information${NC}"
-}
 
-# Help function
-show_help() {
-    echo "Usage: $0 [OPTIONS]"
-    echo ""
-    echo "Display network adapter information including IPs and network ranges."
-    echo ""
-    echo "Options:"
-    echo "  -h, --help    Show this help message"
-    echo ""
-    echo "Examples:"
-    echo "  $0            Show all network adapters"
-    echo ""
-}
+def _read_sysfs(path: Path) -> Optional[str]:
+    try:
+        return path.read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        return None
 
-# Parse command line arguments
-case "${1:-}" in
-    -h|--help)
-        show_help
-        exit 0
-        ;;
-    "")
-        main
-        ;;
-    *)
-        echo -e "${RED}❌ Invalid option: $1${NC}"
-        echo "Use -h for help"
-        exit 1
-        ;;
-esac
+
+def _run_json(cmd: List[str]) -> Optional[Any]:
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=2.0)
+        if res.returncode == 0 and res.stdout.strip():
+            return json.loads(res.stdout)
+    except Exception:
+        pass
+    return None
+
+
+# --- Network Data Collection -------------------------------------------------
+
+def classify_interface(name: str, sys_dir: Path) -> str:
+    if name == "lo":
+        return "loopback"
+    if (sys_dir / "wireless").exists() or (sys_dir / "phy80211").exists() or name.startswith(("wl", "wlan")):
+        return "wifi"
+    if name.startswith(("wg", "tailscale", "tun", "tap", "ppp", "nordlynx", "mullvad")):
+        return "vpn"
+    if (sys_dir / "bridge").exists() or name.startswith(("docker", "br-", "virbr", "cni", "podman")):
+        return "bridge"
+    if name.startswith(("veth", "dummy", "bond", "vboxnet", "vmnet")):
+        return "virtual"
+    if (sys_dir / "device").exists() or name.startswith(("en", "eth")):
+        return "ethernet"
+    return "virtual"
+
+
+def get_driver_name(sys_dir: Path) -> Optional[str]:
+    drv = sys_dir / "device" / "driver"
+    if drv.exists():
+        try:
+            return drv.resolve().name
+        except OSError:
+            pass
+    return None
+
+
+def get_wifi_details(name: str) -> Optional[Dict[str, str]]:
+    if not shutil.which("iw"):
+        return None
+    try:
+        res = subprocess.run(["iw", "dev", name, "link"], capture_output=True, text=True, timeout=1.5)
+        if res.returncode != 0 or "Not connected" in res.stdout:
+            return None
+        info: Dict[str, str] = {}
+        for line in res.stdout.splitlines():
+            s = line.strip()
+            if s.startswith("SSID:"):
+                info["ssid"] = s.split(":", 1)[1].strip()
+            elif s.startswith("freq:"):
+                freq_raw = s.split(":", 1)[1].strip().split()[0]
+                try:
+                    mhz = float(freq_raw)
+                    band = "6 GHz" if mhz >= 5900 else ("5 GHz" if mhz >= 4900 else "2.4 GHz")
+                    info["freq"] = f"{mhz / 1000:.2f} GHz ({band})"
+                except ValueError:
+                    info["freq"] = freq_raw
+            elif s.startswith("signal:"):
+                info["signal"] = s.split(":", 1)[1].strip()
+            elif s.startswith("tx bitrate:"):
+                info["tx_bitrate"] = s.split(":", 1)[1].strip().split(" ", 2)[:2]
+                info["tx_bitrate"] = " ".join(info["tx_bitrate"])
+            elif s.startswith("rx bitrate:"):
+                info["rx_bitrate"] = " ".join(s.split(":", 1)[1].strip().split(" ", 2)[:2])
+        return info if info else None
+    except Exception:
+        return None
+
+
+def get_routes_by_dev() -> Tuple[Dict[str, Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """Return per-device default gateway info and primary default route."""
+    routes = _run_json(["ip", "-j", "route", "show", "default"]) or []
+    by_dev: Dict[str, Dict[str, Any]] = {}
+    primary: Optional[Dict[str, Any]] = None
+    best_metric = 10 ** 9
+
+    for r in routes:
+        dev = r.get("dev")
+        gw = r.get("gateway")
+        metric = int(r.get("metric", 0) or 0)
+        entry = {"dev": dev, "gateway": gw, "metric": metric, "prefsrc": r.get("prefsrc")}
+        if dev and (dev not in by_dev or metric < by_dev[dev]["metric"]):
+            by_dev[dev] = entry
+        if metric < best_metric:
+            best_metric = metric
+            primary = entry
+    return by_dev, primary
+
+
+def get_dns_servers() -> List[str]:
+    servers: List[str] = []
+    # Prefer resolvectl when systemd-resolved is active
+    if shutil.which("resolvectl"):
+        try:
+            res = subprocess.run(["resolvectl", "dns"], capture_output=True, text=True, timeout=1.5)
+            if res.returncode == 0:
+                for line in res.stdout.splitlines():
+                    if ":" not in line:
+                        continue
+                    rhs = line.split(":", 1)[1].strip()
+                    for tok in rhs.split():
+                        ip_part = tok.split("%", 1)[0]
+                        try:
+                            ipaddress.ip_address(ip_part)
+                            if ip_part not in servers:
+                                servers.append(ip_part)
+                        except ValueError:
+                            pass
+        except Exception:
+            pass
+    if not servers:
+        try:
+            for line in Path("/etc/resolv.conf").read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = line.strip()
+                if line.startswith("nameserver"):
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1] not in servers:
+                        servers.append(parts[1])
+        except OSError:
+            pass
+    return servers
+
+
+def _compute_ipv4_details(ip: str, prefixlen: int) -> Dict[str, Any]:
+    iface = ipaddress.IPv4Interface(f"{ip}/{prefixlen}")
+    net = iface.network
+    if prefixlen <= 30:
+        first_host = str(net.network_address + 1)
+        last_host = str(net.broadcast_address - 1)
+        usable = f"{first_host} - {last_host}"
+        host_count = max(0, net.num_addresses - 2)
+    else:
+        usable = f"{net.network_address} - {net.broadcast_address}"
+        host_count = net.num_addresses
+    return {
+        "ip": ip,
+        "prefixlen": prefixlen,
+        "cidr": f"{ip}/{prefixlen}",
+        "netmask": str(net.netmask),
+        "network": str(net),
+        "broadcast": str(net.broadcast_address),
+        "usable_range": usable,
+        "hosts": host_count,
+    }
+
+
+def _fetch_public_info(timeout: float = 2.0) -> Dict[str, str]:
+    def _wan() -> str:
+        if shutil.which("curl"):
+            try:
+                r = subprocess.run(
+                    ["curl", "-fsS", "--max-time", str(timeout), "https://api.ipify.org"],
+                    capture_output=True, text=True, timeout=timeout + 0.5,
+                )
+                if r.returncode == 0 and r.stdout.strip():
+                    return r.stdout.strip()
+            except Exception:
+                pass
+        try:
+            import urllib.request
+            with urllib.request.urlopen("https://api.ipify.org", timeout=timeout) as resp:
+                return resp.read().decode("utf-8", errors="ignore").strip()
+        except Exception:
+            return "Offline / N/A"
+
+    def _ping() -> str:
+        try:
+            t0 = time.monotonic()
+            with socket.create_connection(("1.1.1.1", 53), timeout=timeout):
+                pass
+            return f"{(time.monotonic() - t0) * 1000:.0f} ms"
+        except OSError:
+            return "Unreachable"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_wan = pool.submit(_wan)
+        f_ping = pool.submit(_ping)
+        return {"wan_ip": f_wan.result(), "latency": f_ping.result()}
+
+
+def collect_interfaces(include_ipv6: bool = True) -> List[Dict[str, Any]]:
+    ip_data = _run_json(["ip", "-j", "-s", "addr"]) or []
+    ip_by_name: Dict[str, Dict[str, Any]] = {item["ifname"]: item for item in ip_data if "ifname" in item}
+    routes_by_dev, _ = get_routes_by_dev()
+
+    # Merge interfaces visible in ip -j addr and /sys/class/net
+    names_set = set(ip_by_name.keys())
+    net_root = Path("/sys/class/net")
+    if net_root.is_dir():
+        for entry in net_root.iterdir():
+            names_set.add(entry.name)
+
+    order_rank = {"wifi": 0, "ethernet": 1, "vpn": 2, "bridge": 3, "virtual": 4, "loopback": 5}
+    results: List[Dict[str, Any]] = []
+
+    for name in sorted(names_set):
+        sys_dir = net_root / name
+        ip_entry = ip_by_name.get(name, {})
+        kind = classify_interface(name, sys_dir)
+
+        state = (ip_entry.get("operstate") or _read_sysfs(sys_dir / "operstate") or "UNKNOWN").upper()
+        # WireGuard/tun/lo often report UNKNOWN even when UP in flags
+        flags = ip_entry.get("flags", [])
+        if state == "UNKNOWN" and "UP" in flags:
+            state = "UP"
+
+        mac = ip_entry.get("address") or _read_sysfs(sys_dir / "address") or ""
+        if mac == "00:00:00:00:00:00":
+            mac = ""
+        mtu_raw = ip_entry.get("mtu") or _read_sysfs(sys_dir / "mtu")
+        mtu = int(mtu_raw) if mtu_raw and str(mtu_raw).isdigit() else None
+
+        driver = get_driver_name(sys_dir)
+
+        # Link speed / duplex for Ethernet
+        speed_mbps: Optional[int] = None
+        duplex: Optional[str] = None
+        if kind == "ethernet" and state == "UP":
+            sp = _read_sysfs(sys_dir / "speed")
+            if sp and sp.isdigit() and int(sp) > 0:
+                speed_mbps = int(sp)
+            dp = _read_sysfs(sys_dir / "duplex")
+            if dp in ("full", "half"):
+                duplex = dp
+
+        wifi = get_wifi_details(name) if kind == "wifi" else None
+
+        # Addresses
+        ipv4_list: List[Dict[str, Any]] = []
+        ipv6_list: List[Dict[str, Any]] = []
+        for addr in ip_entry.get("addr_info", []):
+            fam = addr.get("family")
+            local = addr.get("local")
+            plen = addr.get("prefixlen")
+            if not local or plen is None:
+                continue
+            if fam == "inet":
+                try:
+                    ipv4_list.append(_compute_ipv4_details(local, int(plen)))
+                except ValueError:
+                    pass
+            elif fam == "inet6" and include_ipv6:
+                ipv6_list.append({
+                    "cidr": f"{local}/{plen}",
+                    "scope": addr.get("scope", ""),
+                })
+
+        # Traffic counters (prefer ip -s JSON, fallback to /sys/class/net/<name>/statistics)
+        stats64 = ip_entry.get("stats64") or {}
+        rx = stats64.get("rx") or {}
+        tx = stats64.get("tx") or {}
+        rx_bytes = rx.get("bytes")
+        tx_bytes = tx.get("bytes")
+        rx_err = int(rx.get("errors", 0) or 0) + int(rx.get("dropped", 0) or 0)
+        tx_err = int(tx.get("errors", 0) or 0) + int(tx.get("dropped", 0) or 0)
+
+        if rx_bytes is None:
+            s_rx = _read_sysfs(sys_dir / "statistics" / "rx_bytes")
+            rx_bytes = int(s_rx) if s_rx and s_rx.isdigit() else 0
+        if tx_bytes is None:
+            s_tx = _read_sysfs(sys_dir / "statistics" / "tx_bytes")
+            tx_bytes = int(s_tx) if s_tx and s_tx.isdigit() else 0
+
+        gw_info = routes_by_dev.get(name)
+
+        results.append({
+            "name": name,
+            "kind": kind,
+            "state": state,
+            "mac": mac,
+            "mtu": mtu,
+            "driver": driver,
+            "speed_mbps": speed_mbps,
+            "duplex": duplex,
+            "wifi": wifi,
+            "ipv4": ipv4_list,
+            "ipv6": ipv6_list,
+            "gateway": gw_info["gateway"] if gw_info else None,
+            "metric": gw_info["metric"] if gw_info else None,
+            "rx_bytes": int(rx_bytes),
+            "tx_bytes": int(tx_bytes),
+            "rx_err": rx_err,
+            "tx_err": tx_err,
+            "_rank": order_rank.get(kind, 9),
+        })
+
+    results.sort(key=lambda d: (d["_rank"], d["state"] != "UP", d["name"]))
+    for d in results:
+        d.pop("_rank", None)
+    return results
+
+
+def filter_interfaces(
+    interfaces: List[Dict[str, Any]],
+    names: List[str],
+    show_all: bool,
+    up_only: bool,
+) -> List[Dict[str, Any]]:
+    if names:
+        wanted = set(names)
+        out = [d for d in interfaces if d["name"] in wanted]
+    elif show_all:
+        out = list(interfaces)
+    else:
+        # Default: physical + VPN interfaces; fall back to all if none exist
+        out = [d for d in interfaces if d["kind"] in ("wifi", "ethernet", "vpn")]
+        if not out:
+            out = list(interfaces)
+
+    if up_only:
+        out = [d for d in out if d["state"] == "UP"]
+    return out
+
+
+# --- Rendering ---------------------------------------------------------------
+
+def _state_badge(state: str) -> str:
+    if state == "UP":
+        return "[bold green]● UP[/bold green]"
+    if state == "DOWN":
+        return "[bold red]○ DOWN[/bold red]"
+    return f"[yellow]◐ {state}[/yellow]"
+
+
+def _kind_badge(kind: str) -> str:
+    colors = {
+        "wifi": "cyan",
+        "ethernet": "blue",
+        "vpn": "magenta",
+        "bridge": "yellow",
+        "virtual": "dim",
+        "loopback": "dim",
+    }
+    col = colors.get(kind, "white")
+    return f"[{col}]{kind.upper()}[/{col}]"
+
+
+def build_rich_view(
+    interfaces: List[Dict[str, Any]],
+    primary_route: Optional[Dict[str, Any]],
+    dns_servers: List[str],
+    public_info: Optional[Dict[str, str]],
+    rates: Dict[str, Tuple[float, float]],
+    compact: bool,
+    watching: bool,
+) -> Group:
+    renderables: List[Any] = []
+
+    # Top global overview bar
+    hdr = Table.grid(padding=(0, 2))
+    hdr.add_column(style="bold cyan", justify="right")
+    hdr.add_column()
+    hdr.add_row("Host", f"[bold white]{socket.gethostname()}[/bold white]")
+    if primary_route:
+        gw_str = primary_route.get("gateway") or "direct"
+        hdr.add_row(
+            "Default Route",
+            f"[green]{primary_route.get('dev')}[/green] via [bold]{gw_str}[/bold] [dim](metric {primary_route.get('metric', 0)})[/dim]",
+        )
+    else:
+        hdr.add_row("Default Route", "[yellow]None[/yellow]")
+    hdr.add_row("DNS", ", ".join(dns_servers) if dns_servers else "[dim]None configured[/dim]")
+    if public_info:
+        hdr.add_row(
+            "Public WAN",
+            f"[bold yellow]{public_info['wan_ip']}[/bold yellow]  [dim](1.1.1.1 TCP: {public_info['latency']})[/dim]",
+        )
+    subtitle = "[dim]LIVE · Ctrl+C to exit[/dim]" if watching else None
+    renderables.append(Panel(hdr, title="[bold cyan]🌐 Network Overview[/bold cyan]", subtitle=subtitle, border_style="cyan", padding=(0, 1)))
+
+    if not interfaces:
+        renderables.append(Panel("[yellow]No matching network interfaces found (try -a / --all).[/yellow]", border_style="yellow"))
+        return Group(*renderables)
+
+    if compact:
+        tbl = Table(header_style="bold white", box=None, padding=(0, 1))
+        tbl.add_column("Interface", style="bold")
+        tbl.add_column("Type")
+        tbl.add_column("State")
+        tbl.add_column("IPv4 / CIDR", style="green")
+        tbl.add_column("Network", style="cyan")
+        tbl.add_column("RX / TX", style="dim")
+        for d in interfaces:
+            v4 = d["ipv4"][0]["cidr"] if d["ipv4"] else "-"
+            net = d["ipv4"][0]["network"] if d["ipv4"] else "-"
+            if d["name"] in rates:
+                r_rx, r_tx = rates[d["name"]]
+                traffic = f"↓{human_rate(r_rx)} ↑{human_rate(r_tx)}"
+            else:
+                traffic = f"↓{human_bytes(d['rx_bytes'])} ↑{human_bytes(d['tx_bytes'])}"
+            tbl.add_row(d["name"], _kind_badge(d["kind"]), _state_badge(d["state"]), v4, net, traffic)
+        renderables.append(tbl)
+        return Group(*renderables)
+
+    # Detailed cards per interface
+    for d in interfaces:
+        g = Table.grid(padding=(0, 2))
+        g.add_column(style="bold yellow", justify="right")
+        g.add_column()
+
+        meta_bits = [_state_badge(d["state"]), _kind_badge(d["kind"])]
+        if d["driver"]:
+            meta_bits.append(f"[dim]driver: {d['driver']}[/dim]")
+        if d["mtu"]:
+            meta_bits.append(f"[dim]MTU {d['mtu']}[/dim]")
+        if d["speed_mbps"]:
+            sp = f"{d['speed_mbps'] / 1000:g} Gbps" if d["speed_mbps"] >= 1000 else f"{d['speed_mbps']} Mbps"
+            dup = f" {d['duplex']}" if d["duplex"] else ""
+            meta_bits.append(f"[green]{sp}{dup}[/green]")
+        g.add_row("Status", "  ·  ".join(meta_bits))
+
+        if d["mac"]:
+            g.add_row("MAC", d["mac"])
+
+        if d["wifi"]:
+            w = d["wifi"]
+            w_parts = []
+            if "ssid" in w:
+                w_parts.append(f"[bold cyan]{w['ssid']}[/bold cyan]")
+            if "signal" in w:
+                w_parts.append(w["signal"])
+            if "freq" in w:
+                w_parts.append(f"[dim]{w['freq']}[/dim]")
+            if "tx_bitrate" in w:
+                w_parts.append(f"[green]TX {w['tx_bitrate']}[/green]")
+            g.add_row("Wi-Fi", "  ·  ".join(w_parts))
+
+        if d["ipv4"]:
+            for v4 in d["ipv4"]:
+                g.add_row("IPv4", f"[bold green]{v4['cidr']}[/bold green]  [dim](mask {v4['netmask']})[/dim]")
+                g.add_row(
+                    "Subnet",
+                    f"[cyan]{v4['network']}[/cyan]  [dim]usable {v4['usable_range']} ({v4['hosts']:,} hosts · bcast {v4['broadcast']})[/dim]",
+                )
+        else:
+            g.add_row("IPv4", "[dim]None assigned[/dim]")
+
+        if d["ipv6"]:
+            v6_str = ", ".join(f"{x['cidr']} ({x['scope']})" if x["scope"] else x["cidr"] for x in d["ipv6"][:3])
+            g.add_row("IPv6", f"[dim]{v6_str}[/dim]")
+
+        if d["gateway"]:
+            g.add_row("Gateway", f"{d['gateway']} [dim](metric {d['metric']})[/dim]")
+
+        err_note = ""
+        if d["rx_err"] or d["tx_err"]:
+            err_note = f"  [red](err/drop: rx={d['rx_err']} tx={d['tx_err']})[/red]"
+        rate_note = ""
+        if d["name"] in rates:
+            r_rx, r_tx = rates[d["name"]]
+            rate_note = f"  [bold cyan]↓ {human_rate(r_rx)}  ↑ {human_rate(r_tx)}[/bold cyan]"
+        g.add_row("Traffic", f"↓ {human_bytes(d['rx_bytes'])}  ↑ {human_bytes(d['tx_bytes'])}{rate_note}{err_note}")
+
+        border = "green" if d["state"] == "UP" else ("dim" if d["kind"] in ("bridge", "virtual", "loopback") else "red")
+        renderables.append(Panel(g, title=f"[bold]{d['name']}[/bold]", border_style=border, padding=(0, 1)))
+
+    return Group(*renderables)
+
+
+def print_plain(
+    interfaces: List[Dict[str, Any]],
+    primary_route: Optional[Dict[str, Any]],
+    dns_servers: List[str],
+    public_info: Optional[Dict[str, str]],
+) -> None:
+    print(f"Host: {socket.gethostname()}")
+    if primary_route:
+        print(f"Default Route: {primary_route.get('dev')} via {primary_route.get('gateway') or 'direct'} (metric {primary_route.get('metric', 0)})")
+    print(f"DNS: {', '.join(dns_servers) if dns_servers else 'None'}")
+    if public_info:
+        print(f"Public WAN: {public_info['wan_ip']} (1.1.1.1 TCP: {public_info['latency']})")
+    print("-" * 60)
+    for d in interfaces:
+        print(f"{d['name']} [{d['kind'].upper()}] — {d['state']}" + (f" (driver: {d['driver']})" if d["driver"] else ""))
+        if d["mac"]:
+            print(f"  MAC    : {d['mac']}")
+        for v4 in d["ipv4"]:
+            print(f"  IPv4   : {v4['cidr']} (mask {v4['netmask']})")
+            print(f"  Subnet : {v4['network']} | usable {v4['usable_range']} | bcast {v4['broadcast']}")
+        if not d["ipv4"]:
+            print("  IPv4   : None assigned")
+        if d["gateway"]:
+            print(f"  Gateway: {d['gateway']} (metric {d['metric']})")
+        print(f"  Traffic: RX {human_bytes(d['rx_bytes'])} | TX {human_bytes(d['tx_bytes'])}")
+        print()
+
+
+# --- CLI & Entry Point -------------------------------------------------------
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        prog="network_info",
+        description="Display network adapters, CIDR ranges, Wi-Fi/Ethernet link stats, routes, DNS & traffic.",
+    )
+    p.add_argument("interfaces", nargs="*", help="Specific interface name(s) to display (e.g. wlan0 eth0).")
+    p.add_argument("-a", "--all", action="store_true", help="Include loopback, Docker bridges, and virtual interfaces.")
+    p.add_argument("-u", "--up", action="store_true", help="Show only UP/active interfaces.")
+    p.add_argument("-c", "--compact", action="store_true", help="Compact one-line-per-interface table.")
+    p.add_argument("-p", "--public", action="store_true", help="Also query public WAN IP and 1.1.1.1 TCP latency.")
+    p.add_argument("-w", "--watch", nargs="?", const=1.5, type=float, default=None, help="Live refresh every SEC seconds with RX/TX speeds (default: 1.5).")
+    p.add_argument("--no-ipv6", action="store_true", help="Hide IPv6 addresses.")
+    p.add_argument("-j", "--json", dest="json_out", action="store_true", help="Output collected network info as JSON.")
+    return p.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    include_v6 = not args.no_ipv6
+    public_info = _fetch_public_info() if args.public else None
+
+    if args.watch is not None and not args.json_out and HAS_RICH and console is not None:
+        interval = max(0.5, args.watch)
+        prev_bytes: Dict[str, Tuple[int, int]] = {}
+        prev_time = time.monotonic()
+        try:
+            with Live(console=console, refresh_per_second=4, transient=False) as live:
+                while True:
+                    now = time.monotonic()
+                    dt = max(0.05, now - prev_time)
+                    all_ifaces = collect_interfaces(include_ipv6=include_v6)
+                    shown = filter_interfaces(all_ifaces, args.interfaces, args.all, args.up)
+                    _, primary = get_routes_by_dev()
+                    dns = get_dns_servers()
+
+                    rates: Dict[str, Tuple[float, float]] = {}
+                    for d in shown:
+                        if d["name"] in prev_bytes:
+                            p_rx, p_tx = prev_bytes[d["name"]]
+                            rates[d["name"]] = (
+                                max(0.0, (d["rx_bytes"] - p_rx) / dt),
+                                max(0.0, (d["tx_bytes"] - p_tx) / dt),
+                            )
+                        prev_bytes[d["name"]] = (d["rx_bytes"], d["tx_bytes"])
+                    prev_time = now
+
+                    live.update(build_rich_view(shown, primary, dns, public_info, rates, args.compact, watching=True))
+                    time.sleep(interval)
+        except KeyboardInterrupt:
+            return 0
+
+    all_ifaces = collect_interfaces(include_ipv6=include_v6)
+    shown = filter_interfaces(all_ifaces, args.interfaces, args.all, args.up)
+    _, primary = get_routes_by_dev()
+    dns = get_dns_servers()
+
+    if args.json_out:
+        payload = {
+            "hostname": socket.gethostname(),
+            "default_route": primary,
+            "dns": dns,
+            "public": public_info,
+            "interfaces": shown,
+        }
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    if HAS_RICH and console is not None:
+        console.print(build_rich_view(shown, primary, dns, public_info, {}, args.compact, watching=False))
+    else:
+        print_plain(shown, primary, dns, public_info)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
