@@ -79,6 +79,28 @@ def _encode_vlq(val: int) -> bytes:
     return bytes(reversed(buf))
 
 
+GM_FAMILIES = (
+    "Piano", "Chromatic Perc", "Organ", "Guitar",
+    "Bass", "Strings", "Ensemble", "Brass",
+    "Reed", "Pipe", "Synth Lead", "Synth Pad",
+    "Synth FX", "Ethnic", "Percussive", "SFX",
+)
+
+
+def gm_program_name(prog: Optional[int]) -> str:
+    if prog is None or not (0 <= prog <= 127):
+        return "-"
+    specials = {
+        0: "Grand Piano", 1: "Bright Piano", 4: "Electric Piano", 6: "Harpsichord",
+        19: "Church Organ", 24: "Acoustic Guitar", 25: "Steel Guitar", 27: "Clean Guitar",
+        29: "Overdriven Guitar", 30: "Distortion Guitar", 32: "Acoustic Bass",
+        33: "Electric Bass", 40: "Violin", 42: "Cello", 48: "String Ensemble",
+        52: "Choir Aahs", 53: "Voice Oohs", 54: "Synth Voice", 56: "Trumpet",
+        65: "Alto Sax", 73: "Flute", 80: "Square Lead", 81: "Saw Lead",
+    }
+    return specials.get(prog, GM_FAMILIES[prog // 8])
+
+
 @dataclass
 class MidiNoteEvent:
     tick: int
@@ -86,6 +108,53 @@ class MidiNoteEvent:
     velocity: int
     channel: int
     track: int
+    time_sec: float = 0.0
+    step_sec: float = 0.11
+
+
+def _build_melody_from_notes(
+    notes: List[MidiNoteEvent],
+    tempo_events: List[Tuple[int, int]],
+    division: int,
+) -> List[MidiNoteEvent]:
+    """Sort notes chronologically, keep melody line on chords, and compute real timing."""
+    sorted_notes = sorted(notes, key=lambda e: (e.tick, -e.note))
+    melody: List[MidiNoteEvent] = []
+    last_tick = -1
+    for ev in sorted_notes:
+        if ev.tick != last_tick:
+            melody.append(MidiNoteEvent(ev.tick, ev.note, ev.velocity, ev.channel, ev.track))
+            last_tick = ev.tick
+
+    # Convert ticks to seconds using tempo map (default 120 BPM = 500000 us/quarter)
+    tpq = max(1, division & 0x7FFF)
+    tempos = sorted(tempo_events, key=lambda x: x[0]) if tempo_events else [(0, 500000)]
+    if tempos[0][0] > 0:
+        tempos.insert(0, (0, 500000))
+
+    def tick_to_sec(target_tick: int) -> float:
+        sec = 0.0
+        prev_t = 0
+        cur_us = tempos[0][1]
+        for t_tick, us in tempos[1:]:
+            if target_tick <= t_tick:
+                break
+            sec += ((t_tick - prev_t) / tpq) * (cur_us / 1_000_000.0)
+            prev_t = t_tick
+            cur_us = us
+        sec += ((target_tick - prev_t) / tpq) * (cur_us / 1_000_000.0)
+        return sec
+
+    for ev in melody:
+        ev.time_sec = tick_to_sec(ev.tick)
+    for i in range(len(melody)):
+        if i + 1 < len(melody):
+            dt = melody[i + 1].time_sec - melody[i].time_sec
+            # Preserve musical rhythm while clamping extreme rests or micro-flams
+            melody[i].step_sec = max(0.055, min(0.36, dt))
+        else:
+            melody[i].step_sec = 0.16
+    return melody
 
 
 def parse_midi_file(path: str, track_filter: Optional[int] = None) -> Tuple[List[MidiNoteEvent], Dict[str, Any]]:
@@ -99,8 +168,10 @@ def parse_midi_file(path: str, track_filter: Optional[int] = None) -> Tuple[List
     pos = 8 + hdr_len
 
     all_notes: List[MidiNoteEvent] = []
-    track_counts: Dict[int, int] = {}
+    tempo_events: List[Tuple[int, int]] = []
+    track_notes: Dict[int, List[MidiNoteEvent]] = {}
     track_names: Dict[int, str] = {}
+    track_programs: Dict[int, int] = {}
 
     for t_idx in range(ntracks):
         if pos + 8 > len(raw) or raw[pos:pos + 4] != b"MTrk":
@@ -128,6 +199,9 @@ def parse_midi_file(path: str, track_filter: Optional[int] = None) -> Tuple[List
                 pos += mlen
                 if meta_type == 0x03 and t_idx not in track_names:
                     track_names[t_idx] = mdata.decode("utf-8", errors="ignore").strip()
+                elif meta_type == 0x51 and len(mdata) == 3:
+                    us_per_qn = int.from_bytes(mdata, "big")
+                    tempo_events.append((abs_tick, us_per_qn))
                 elif meta_type == 0x2F:  # End of track
                     break
             elif b in (0xF0, 0xF7):  # SysEx
@@ -143,7 +217,13 @@ def parse_midi_file(path: str, track_filter: Optional[int] = None) -> Tuple[List
                     status = running_status
                 ev_type = status & 0xF0
                 ch = status & 0x0F
-                if ev_type in (0xC0, 0xD0):  # 1 data byte
+                if ev_type == 0xC0:  # Program change (1 byte)
+                    if pos < end:
+                        prog = raw[pos]
+                        pos += 1
+                        if ch != 9 and t_idx not in track_programs:
+                            track_programs[t_idx] = prog
+                elif ev_type == 0xD0:  # Channel pressure (1 byte)
                     pos += 1
                 elif ev_type in (0x80, 0x90, 0xA0, 0xB0, 0xE0):  # 2 data bytes
                     if pos + 2 > end:
@@ -152,8 +232,9 @@ def parse_midi_file(path: str, track_filter: Optional[int] = None) -> Tuple[List
                     pos += 2
                     # Note On with velocity > 0; skip percussion channel 9 (MIDI ch 10)
                     if ev_type == 0x90 and d2 > 0 and ch != 9:
-                        all_notes.append(MidiNoteEvent(abs_tick, d1, d2, ch, t_idx))
-                        track_counts[t_idx] = track_counts.get(t_idx, 0) + 1
+                        ev = MidiNoteEvent(abs_tick, d1, d2, ch, t_idx)
+                        all_notes.append(ev)
+                        track_notes.setdefault(t_idx, []).append(ev)
                 else:
                     break
         pos = end
@@ -161,21 +242,33 @@ def parse_midi_file(path: str, track_filter: Optional[int] = None) -> Tuple[List
     if not all_notes:
         raise ValueError(f"No melodic Note-On events found in MIDI file: {path}")
 
-    chosen_track: Optional[int] = track_filter
-    if chosen_track is not None:
-        filtered = [n for n in all_notes if n.track == chosen_track]
-        if not filtered:
-            raise ValueError(f"Track {chosen_track} has no melodic notes (available tracks: {sorted(track_counts.keys())}).")
-        all_notes = filtered
+    # Build per-track metadata & melodies so tracks can be listed or cycled live
+    track_info: List[Dict[str, Any]] = []
+    melodies_by_track: Dict[Optional[int], List[MidiNoteEvent]] = {
+        None: _build_melody_from_notes(all_notes, tempo_events, division)
+    }
+    for t_idx in sorted(track_notes.keys()):
+        t_evs = track_notes[t_idx]
+        t_mel = _build_melody_from_notes(t_evs, tempo_events, division)
+        melodies_by_track[t_idx] = t_mel
+        pitches = [e.note for e in t_evs]
+        avg_p = sum(pitches) / len(pitches)
+        track_info.append({
+            "track": t_idx,
+            "name": track_names.get(t_idx) or "(unnamed)",
+            "instrument": gm_program_name(track_programs.get(t_idx)),
+            "notes": len(t_evs),
+            "melody_notes": len(t_mel),
+            "low": midi_to_name(min(pitches)),
+            "high": midi_to_name(max(pitches)),
+            "avg_pitch": round(avg_p, 1),
+        })
 
-    # Sort chronologically; for simultaneous chords, keep highest note (melody line)
-    all_notes.sort(key=lambda e: (e.tick, -e.note))
-    melody: List[MidiNoteEvent] = []
-    last_tick = -1
-    for ev in all_notes:
-        if ev.tick != last_tick:
-            melody.append(ev)
-            last_tick = ev.tick
+    if track_filter is not None and track_filter not in melodies_by_track:
+        avail = [t["track"] for t in track_info]
+        raise ValueError(f"Track {track_filter} has no melodic notes (available tracks: {avail}).")
+
+    melody = melodies_by_track[track_filter]
 
     meta = {
         "file": os.path.basename(path),
@@ -184,8 +277,8 @@ def parse_midi_file(path: str, track_filter: Optional[int] = None) -> Tuple[List
         "division": division,
         "total_notes": len(all_notes),
         "melody_notes": len(melody),
-        "track_counts": track_counts,
-        "track_names": track_names,
+        "track_info": track_info,
+        "melodies_by_track": melodies_by_track,
     }
     return melody, meta
 
@@ -439,6 +532,7 @@ class SortItem:
     freq_hz: float      # Musical tone frequency when read/moved
     note_label: str     # e.g. "E5" or "523Hz"
     midi_note: int      # MIDI pitch 0..127 (for color/info)
+    step_sec: float = 0.095  # Playback rhythm step during final verification sweep
 
 
 SCALES: Dict[str, List[int]] = {
@@ -490,13 +584,20 @@ def build_items_from_midi(
     max_bars: int,
     midi_mode: str,
     distribution: str,
+    window_mode: str = "contiguous",
+    offset: int = 0,
 ) -> List[SortItem]:
-    # Fit melody cleanly to terminal bar count (evenly sample if longer than max_bars)
-    if len(melody) > max_bars:
+    if not melody:
+        return []
+
+    if window_mode == "span" and len(melody) > max_bars:
         step = len(melody) / float(max_bars)
         sampled = [melody[int(i * step)] for i in range(max_bars)]
     else:
-        sampled = list(melody)
+        # Contiguous slice: preserves the real recognizable melody & rhythm!
+        max_start = max(0, len(melody) - max_bars)
+        start = max(0, min(offset, max_start))
+        sampled = melody[start:start + max_bars]
 
     pitches = [e.note for e in sampled]
     min_p, max_p = min(pitches), max(pitches)
@@ -506,17 +607,15 @@ def build_items_from_midi(
     for idx, ev in enumerate(sampled):
         pitch_norm = 0.10 + 0.90 * ((ev.note - min_p) / span)
         if midi_mode == "pitch":
-            # Sort by MIDI pitch (low -> high); bar height shows pitch
             items.append(SortItem(
                 sort_key=ev.note,
                 display_h=pitch_norm,
                 freq_hz=midi_to_freq(ev.note),
                 note_label=midi_to_name(ev.note),
                 midi_note=ev.note,
+                step_sec=ev.step_sec,
             ))
         else:
-            # "song" mode: sort back into original song order (0..N-1)!
-            # Bar height shows chronological progress; tone plays the actual MIDI note!
             pos_norm = 0.08 + 0.92 * (idx / max(1, len(sampled) - 1))
             items.append(SortItem(
                 sort_key=idx,
@@ -524,10 +623,10 @@ def build_items_from_midi(
                 freq_hz=midi_to_freq(ev.note),
                 note_label=midi_to_name(ev.note),
                 midi_note=ev.note,
+                step_sec=ev.step_sec,
             ))
 
     if midi_mode == "pitch":
-        # Keep the song's natural note order as the initial unsorted array!
         return items
     return _apply_distribution(items, distribution)
 
@@ -884,6 +983,1001 @@ def algo_gnome(a: InstrumentedArray) -> SortGen:
                 i -= 1
 
 
+def algo_introsort(a: InstrumentedArray) -> SortGen:
+    """C++ std::sort hybrid: Quick Sort + Heap Sort fallback + Insertion Sort."""
+    n = len(a)
+    if n <= 1:
+        return
+    max_depth = 2 * int(math.log2(max(2, n)))
+
+    def _ins(lo: int, hi: int) -> SortGen:
+        for i in range(lo + 1, hi + 1):
+            cur = a.items[i]
+            a.reads += 1
+            j = i - 1
+            while j >= lo:
+                a.comparisons += 1
+                a.reads += 1
+                yield ("compare", (j, j + 1), lo)
+                if a.items[j].sort_key > cur.sort_key:
+                    a.write(j + 1, a.items[j])
+                    yield ("write", (j + 1,), lo)
+                    j -= 1
+                else:
+                    break
+            a.write(j + 1, cur)
+            yield ("write", (j + 1,), lo)
+
+    def _heapsort_range(lo: int, hi: int) -> SortGen:
+        size = hi - lo + 1
+
+        def _sift(s: int, root: int) -> SortGen:
+            while True:
+                largest = root
+                l = 2 * root + 1
+                r = 2 * root + 2
+                if l < s:
+                    yield ("compare", (lo + l, lo + largest), lo + root)
+                    if a.cmp_gt(lo + l, lo + largest):
+                        largest = l
+                if r < s:
+                    yield ("compare", (lo + r, lo + largest), lo + root)
+                    if a.cmp_gt(lo + r, lo + largest):
+                        largest = r
+                if largest != root:
+                    a.swap(lo + root, lo + largest)
+                    yield ("swap", (lo + root, lo + largest), lo + root)
+                    root = largest
+                else:
+                    break
+
+        for i in range(size // 2 - 1, -1, -1):
+            yield from _sift(size, i)
+        for end in range(size - 1, 0, -1):
+            a.swap(lo, lo + end)
+            yield ("swap", (lo, lo + end), lo + end)
+            yield from _sift(end, 0)
+
+    def _intro(lo: int, hi: int, depth: int) -> SortGen:
+        size = hi - lo + 1
+        if size <= 1:
+            return
+        if size <= 12:
+            yield from _ins(lo, hi)
+            return
+        if depth <= 0:
+            yield from _heapsort_range(lo, hi)
+            return
+        mid = (lo + hi) // 2
+        a.swap(mid, hi)
+        yield ("swap", (mid, hi), hi)
+        pivot_key = a.key(hi)
+        i = lo
+        for j in range(lo, hi):
+            a.comparisons += 1
+            a.reads += 1
+            yield ("compare", (j, hi), hi)
+            if a.items[j].sort_key <= pivot_key:
+                if i != j:
+                    a.swap(i, j)
+                    yield ("swap", (i, j), hi)
+                i += 1
+        if i != hi:
+            a.swap(i, hi)
+            yield ("swap", (i, hi), i)
+        yield from _intro(lo, i - 1, depth - 1)
+        yield from _intro(i + 1, hi, depth - 1)
+
+    yield from _intro(0, n - 1, max_depth)
+
+
+def algo_dualpivot(a: InstrumentedArray) -> SortGen:
+    """Dual-Pivot Quick Sort (Java Arrays.sort style 3-way partition)."""
+    def _dp(lo: int, hi: int) -> SortGen:
+        if lo >= hi:
+            return
+        yield ("compare", (lo, hi), lo)
+        if a.cmp_gt(lo, hi):
+            a.swap(lo, hi)
+            yield ("swap", (lo, hi), lo)
+        p1 = a.key(lo)
+        p2 = a.key(hi)
+        lt = lo + 1
+        gt = hi - 1
+        i = lo + 1
+        while i <= gt:
+            a.comparisons += 1
+            a.reads += 1
+            yield ("compare", (i, lo), hi)
+            if a.items[i].sort_key < p1:
+                if i != lt:
+                    a.swap(i, lt)
+                    yield ("swap", (i, lt), lo)
+                lt += 1
+                i += 1
+            else:
+                a.comparisons += 1
+                a.reads += 1
+                yield ("compare", (i, hi), lo)
+                if a.items[i].sort_key > p2:
+                    if i != gt:
+                        a.swap(i, gt)
+                        yield ("swap", (i, gt), hi)
+                    gt -= 1
+                else:
+                    i += 1
+        lt -= 1
+        gt += 1
+        if lo != lt:
+            a.swap(lo, lt)
+            yield ("swap", (lo, lt), lt)
+        if hi != gt:
+            a.swap(hi, gt)
+            yield ("swap", (hi, gt), gt)
+        yield from _dp(lo, lt - 1)
+        if p1 < p2:
+            yield from _dp(lt + 1, gt - 1)
+        yield from _dp(gt + 1, hi)
+
+    yield from _dp(0, len(a) - 1)
+
+
+def algo_bitonic(a: InstrumentedArray) -> SortGen:
+    """Arbitrary-length Bitonic Sorting Network (Knuth greatest-pow2 split)."""
+    def _greatest_pow2_lt(n: int) -> int:
+        k = 1
+        while k < n:
+            k <<= 1
+        return k >> 1
+
+    def _merge(lo: int, cnt: int, asc: bool) -> SortGen:
+        if cnt <= 1:
+            return
+        m = _greatest_pow2_lt(cnt)
+        for i in range(lo, lo + cnt - m):
+            yield ("compare", (i, i + m), None)
+            if asc == a.cmp_gt(i, i + m):
+                a.swap(i, i + m)
+                yield ("swap", (i, i + m), None)
+        yield from _merge(lo, m, asc)
+        yield from _merge(lo + m, cnt - m, asc)
+
+    def _sort(lo: int, cnt: int, asc: bool) -> SortGen:
+        if cnt <= 1:
+            return
+        m = cnt // 2
+        yield from _sort(lo, m, not asc)
+        yield from _sort(lo + m, cnt - m, asc)
+        yield from _merge(lo, cnt, asc)
+
+    yield from _sort(0, len(a), True)
+
+
+def algo_radix_msd(a: InstrumentedArray) -> SortGen:
+    """Recursive Most-Significant-Digit Radix Sort (base 4)."""
+    n = len(a)
+    if n <= 1:
+        return
+    max_k = max(it.sort_key for it in a.items)
+    base = 4
+    exp = 1
+    while exp * base <= max_k:
+        exp *= base
+
+    def _msd(lo: int, hi: int, div: int) -> SortGen:
+        if hi - lo <= 1 or div <= 0:
+            return
+        buckets: List[List[SortItem]] = [[] for _ in range(base)]
+        for i in range(lo, hi):
+            k = a.key(i)
+            yield ("read", (i,), lo)
+            buckets[(k // div) % base].append(a.items[i])
+        idx = lo
+        ranges: List[Tuple[int, int]] = []
+        for b in buckets:
+            b_start = idx
+            for item in b:
+                a.write(idx, item)
+                yield ("write", (idx,), b_start)
+                idx += 1
+            if idx - b_start > 1:
+                ranges.append((b_start, idx))
+        for b_lo, b_hi in ranges:
+            yield from _msd(b_lo, b_hi, div // base)
+
+    yield from _msd(0, n, exp)
+
+
+def algo_counting(a: InstrumentedArray) -> SortGen:
+    """Counting Sort — linear-time frequency distribution sweep."""
+    n = len(a)
+    if n <= 1:
+        return
+    min_k = a.key(0)
+    max_k = min_k
+    for i in range(n):
+        k = a.key(i)
+        yield ("read", (i,), None)
+        if k < min_k:
+            min_k = k
+        if k > max_k:
+            max_k = k
+    buckets: List[List[SortItem]] = [[] for _ in range(max_k - min_k + 1)]
+    for i in range(n):
+        k = a.key(i)
+        yield ("read", (i,), None)
+        buckets[k - min_k].append(a.items[i])
+    idx = 0
+    for b in buckets:
+        for item in b:
+            a.write(idx, item)
+            yield ("write", (idx,), None)
+            idx += 1
+
+
+def algo_bucket(a: InstrumentedArray) -> SortGen:
+    """Bucket Sort — distributes into sqrt(n) buckets then insertion-sorts each."""
+    n = len(a)
+    if n <= 1:
+        return
+    min_k = min(it.sort_key for it in a.items)
+    max_k = max(it.sort_key for it in a.items)
+    span = max(1, max_k - min_k + 1)
+    nb = max(4, int(math.sqrt(n)))
+    buckets: List[List[SortItem]] = [[] for _ in range(nb)]
+    for i in range(n):
+        k = a.key(i)
+        yield ("read", (i,), None)
+        b_idx = min(nb - 1, int(((k - min_k) * nb) // span))
+        buckets[b_idx].append(a.items[i])
+    idx = 0
+    for b in buckets:
+        b_start = idx
+        for item in b:
+            a.write(idx, item)
+            yield ("write", (idx,), b_start)
+            idx += 1
+        for i in range(b_start + 1, idx):
+            cur = a.items[i]
+            a.reads += 1
+            j = i - 1
+            while j >= b_start:
+                a.comparisons += 1
+                a.reads += 1
+                yield ("compare", (j, j + 1), b_start)
+                if a.items[j].sort_key > cur.sort_key:
+                    a.write(j + 1, a.items[j])
+                    yield ("write", (j + 1,), b_start)
+                    j -= 1
+                else:
+                    break
+            a.write(j + 1, cur)
+            yield ("write", (j + 1,), b_start)
+
+
+def algo_binary_insertion(a: InstrumentedArray) -> SortGen:
+    """Binary Insertion Sort — binary searches sorted prefix before shifting."""
+    for i in range(1, len(a)):
+        cur = a.items[i]
+        a.reads += 1
+        lo, hi = 0, i
+        while lo < hi:
+            mid = (lo + hi) // 2
+            a.comparisons += 1
+            a.reads += 1
+            yield ("compare", (mid, i), mid)
+            if cur.sort_key < a.items[mid].sort_key:
+                hi = mid
+            else:
+                lo = mid + 1
+        for j in range(i, lo, -1):
+            a.write(j, a.items[j - 1])
+            yield ("write", (j,), lo)
+        a.write(lo, cur)
+        yield ("write", (lo,), lo)
+
+
+def algo_double_selection(a: InstrumentedArray) -> SortGen:
+    """Double Selection Sort — selects min & max simultaneously from both ends."""
+    lo, hi = 0, len(a) - 1
+    while lo < hi:
+        min_i = lo
+        max_i = lo
+        for j in range(lo + 1, hi + 1):
+            yield ("compare", (j, min_i), min_i)
+            if a.cmp_lt(j, min_i):
+                min_i = j
+            yield ("compare", (j, max_i), max_i)
+            if a.cmp_gt(j, max_i):
+                max_i = j
+        if min_i != lo:
+            a.swap(lo, min_i)
+            yield ("swap", (lo, min_i), lo)
+            if max_i == lo:
+                max_i = min_i
+        if max_i != hi:
+            a.swap(hi, max_i)
+            yield ("swap", (hi, max_i), hi)
+        lo += 1
+        hi -= 1
+
+
+def algo_cycle(a: InstrumentedArray) -> SortGen:
+    """Cycle Sort — minimum possible number of array writes."""
+    n = len(a)
+    for cycle_start in range(n - 1):
+        item = a.items[cycle_start]
+        a.reads += 1
+        pos = cycle_start
+        for i in range(cycle_start + 1, n):
+            a.comparisons += 1
+            a.reads += 1
+            yield ("compare", (i, cycle_start), cycle_start)
+            if a.items[i].sort_key < item.sort_key:
+                pos += 1
+        if pos == cycle_start:
+            continue
+        while pos < n and item.sort_key == a.items[pos].sort_key:
+            pos += 1
+        if pos < n:
+            nxt = a.items[pos]
+            a.write(pos, item)
+            item = nxt
+            yield ("write", (pos,), cycle_start)
+        while pos != cycle_start:
+            pos = cycle_start
+            for i in range(cycle_start + 1, n):
+                a.comparisons += 1
+                a.reads += 1
+                yield ("compare", (i, cycle_start), cycle_start)
+                if a.items[i].sort_key < item.sort_key:
+                    pos += 1
+            while pos < n and item.sort_key == a.items[pos].sort_key:
+                pos += 1
+            if pos < n:
+                nxt = a.items[pos]
+                a.write(pos, item)
+                item = nxt
+                yield ("write", (pos,), cycle_start)
+
+
+def algo_pancake(a: InstrumentedArray) -> SortGen:
+    """Pancake Sort — only flips prefixes [0..k]."""
+    def _flip(k: int) -> SortGen:
+        lo, hi = 0, k
+        while lo < hi:
+            a.swap(lo, hi)
+            yield ("swap", (lo, hi), k)
+            lo += 1
+            hi -= 1
+
+    for size in range(len(a), 1, -1):
+        max_i = 0
+        for i in range(1, size):
+            yield ("compare", (i, max_i), max_i)
+            if a.cmp_gt(i, max_i):
+                max_i = i
+        if max_i != size - 1:
+            if max_i > 0:
+                yield from _flip(max_i)
+            yield from _flip(size - 1)
+
+
+def algo_oddeven(a: InstrumentedArray) -> SortGen:
+    """Odd-Even (Brick) Sort — parallel bubble sort alternating odd & even pairs."""
+    n = len(a)
+    sorted_flag = False
+    while not sorted_flag:
+        sorted_flag = True
+        for parity in (1, 0):
+            for i in range(parity, n - 1, 2):
+                yield ("compare", (i, i + 1), None)
+                if a.cmp_gt(i, i + 1):
+                    a.swap(i, i + 1)
+                    yield ("swap", (i, i + 1), None)
+                    sorted_flag = False
+
+
+def algo_strand(a: InstrumentedArray) -> SortGen:
+    """Strand Sort — extracts ascending strands and merges them."""
+    n = len(a)
+    if n <= 1:
+        return
+    rem = list(a.items)
+    result: List[SortItem] = []
+
+    while rem:
+        strand = [rem.pop(0)]
+        a.reads += 1
+        rest: List[SortItem] = []
+        for idx, it in enumerate(rem):
+            a.comparisons += 1
+            a.reads += 1
+            yield ("read", (min(n - 1, len(result) + idx),), None)
+            if it.sort_key >= strand[-1].sort_key:
+                strand.append(it)
+            else:
+                rest.append(it)
+        rem = rest
+        # Merge strand into result
+        merged: List[SortItem] = []
+        i = j = 0
+        while i < len(result) and j < len(strand):
+            a.comparisons += 1
+            if result[i].sort_key <= strand[j].sort_key:
+                merged.append(result[i]); i += 1
+            else:
+                merged.append(strand[j]); j += 1
+        merged.extend(result[i:])
+        merged.extend(strand[j:])
+        result = merged
+        # Reflect current progress visually in array
+        snapshot = result + rem
+        for k, it in enumerate(snapshot):
+            if a.items[k] is not it:
+                a.write(k, it)
+                yield ("write", (k,), len(result) - 1)
+
+
+def algo_bottomup_merge(a: InstrumentedArray) -> SortGen:
+    """Iterative Bottom-Up Merge Sort (merges runs of size 1, 2, 4, 8...)."""
+    n = len(a)
+    width = 1
+    while width < n:
+        for lo in range(0, n, 2 * width):
+            mid = min(n, lo + width)
+            hi = min(n, lo + 2 * width)
+            if mid >= hi:
+                continue
+            left = a.items[lo:mid]
+            right = a.items[mid:hi]
+            i = j = 0
+            k = lo
+            while i < len(left) and j < len(right):
+                a.comparisons += 1
+                a.reads += 2
+                yield ("compare", (lo + i, mid + j), mid)
+                if left[i].sort_key <= right[j].sort_key:
+                    a.write(k, left[i]); i += 1
+                else:
+                    a.write(k, right[j]); j += 1
+                yield ("write", (k,), mid)
+                k += 1
+            while i < len(left):
+                a.write(k, left[i]); yield ("write", (k,), mid); i += 1; k += 1
+            while j < len(right):
+                a.write(k, right[j]); yield ("write", (k,), mid); j += 1; k += 1
+        width *= 2
+
+
+def algo_smoothsort(a: InstrumentedArray) -> SortGen:
+    """Dijkstra's Smooth Sort (adaptive Leonardo-heap in-place sort)."""
+    n = len(a)
+    if n <= 1:
+        return
+
+    # Precompute Leonardo numbers up to > n
+    leo = [1, 1]
+    while leo[-1] < n:
+        leo.append(leo[-1] + leo[-2] + 1)
+
+    def _sift(p: int, order: int) -> SortGen:
+        while order >= 2:
+            r = p - 1
+            l = p - 1 - leo[order - 2]
+            yield ("compare", (l, r), p)
+            if a.cmp_gt(l, r):
+                child, c_ord = l, order - 1
+            else:
+                child, c_ord = r, order - 2
+            yield ("compare", (child, p), p)
+            if a.cmp_gt(child, p):
+                a.swap(p, child)
+                yield ("swap", (p, child), p)
+                p, order = child, c_ord
+            else:
+                break
+
+    def _trinkle(p: int, orders: List[int]) -> SortGen:
+        idx = len(orders) - 1
+        cur_p = p
+        while idx > 0:
+            prev_p = cur_p - leo[orders[idx]]
+            yield ("compare", (prev_p, cur_p), cur_p)
+            if not a.cmp_gt(prev_p, cur_p):
+                break
+            if orders[idx] >= 2:
+                r = cur_p - 1
+                l = cur_p - 1 - leo[orders[idx] - 2]
+                yield ("compare", (prev_p, l), cur_p)
+                if not a.cmp_gt(prev_p, l):
+                    break
+                yield ("compare", (prev_p, r), cur_p)
+                if not a.cmp_gt(prev_p, r):
+                    break
+            a.swap(cur_p, prev_p)
+            yield ("swap", (cur_p, prev_p), cur_p)
+            cur_p = prev_p
+            idx -= 1
+        yield from _sift(cur_p, orders[idx])
+
+    orders: List[int] = []
+    for i in range(n):
+        if len(orders) >= 2 and orders[-2] == orders[-1] + 1:
+            orders.pop()
+            orders[-1] += 1
+        elif orders and orders[-1] == 1:
+            orders.append(0)
+        else:
+            orders.append(1)
+        yield from _trinkle(i, orders)
+
+    for i in range(n - 1, -1, -1):
+        ord_top = orders.pop()
+        if ord_top >= 2:
+            l_ord = ord_top - 1
+            r_ord = ord_top - 2
+            r_pos = i - 1
+            l_pos = r_pos - leo[r_ord]
+            orders.append(l_ord)
+            yield from _trinkle(l_pos, orders)
+            orders.append(r_ord)
+            yield from _trinkle(r_pos, orders)
+
+
+def algo_ternary_heap(a: InstrumentedArray) -> SortGen:
+    """Ternary (3-ary) Heap Sort — 3 children per node."""
+    n = len(a)
+
+    def _sift(size: int, root: int) -> SortGen:
+        while True:
+            largest = root
+            for k in (1, 2, 3):
+                c = 3 * root + k
+                if c < size:
+                    yield ("compare", (c, largest), root)
+                    if a.cmp_gt(c, largest):
+                        largest = c
+            if largest != root:
+                a.swap(root, largest)
+                yield ("swap", (root, largest), root)
+                root = largest
+            else:
+                break
+
+    for i in range((n - 2) // 3, -1, -1):
+        yield from _sift(n, i)
+    for end in range(n - 1, 0, -1):
+        a.swap(0, end)
+        yield ("swap", (0, end), end)
+        yield from _sift(end, 0)
+
+
+def algo_tournament(a: InstrumentedArray) -> SortGen:
+    """Tournament Sort — knockout bracket tree repeatedly crowns the minimum."""
+    n = len(a)
+    if n <= 1:
+        return
+    size = 1
+    while size < n:
+        size <<= 1
+    orig = list(a.items)
+    tree: List[Optional[int]] = [None] * (2 * size)
+    for i in range(n):
+        tree[size + i] = i
+        a.reads += 1
+        yield ("read", (i,), None)
+
+    for node in range(size - 1, 0, -1):
+        l, r = tree[2 * node], tree[2 * node + 1]
+        if l is None:
+            tree[node] = r
+        elif r is None:
+            tree[node] = l
+        else:
+            a.comparisons += 1
+            yield ("compare", (l, r), None)
+            tree[node] = l if orig[l].sort_key <= orig[r].sort_key else r
+
+    for out_i in range(n):
+        winner = tree[1]
+        if winner is None:
+            break
+        a.write(out_i, orig[winner])
+        yield ("write", (out_i,), out_i)
+        pos = size + winner
+        tree[pos] = None
+        pos //= 2
+        while pos >= 1:
+            l, r = tree[2 * pos], tree[2 * pos + 1]
+            if l is None:
+                tree[pos] = r
+            elif r is None:
+                tree[pos] = l
+            else:
+                a.comparisons += 1
+                yield ("compare", (min(n - 1, l), min(n - 1, r)), out_i)
+                tree[pos] = l if orig[l].sort_key <= orig[r].sort_key else r
+            pos //= 2
+
+
+def algo_patience(a: InstrumentedArray) -> SortGen:
+    """Patience (Solitaire) Sort — deals items into piles then k-way merges."""
+    import heapq as _hq
+    n = len(a)
+    if n <= 1:
+        return
+    piles: List[List[SortItem]] = []
+    for i in range(n):
+        item = a.items[i]
+        a.reads += 1
+        yield ("read", (i,), None)
+        # Binary search leftmost pile whose top >= item
+        lo, hi = 0, len(piles)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            a.comparisons += 1
+            if piles[mid][-1].sort_key >= item.sort_key:
+                hi = mid
+            else:
+                lo = mid + 1
+        if lo == len(piles):
+            piles.append([item])
+        else:
+            piles[lo].append(item)
+
+    heap: List[Tuple[int, int, SortItem]] = []
+    for p_idx, pile in enumerate(piles):
+        top = pile.pop()
+        _hq.heappush(heap, (top.sort_key, p_idx, top))
+
+    for out_i in range(n):
+        _, p_idx, item = _hq.heappop(heap)
+        a.write(out_i, item)
+        yield ("write", (out_i,), out_i)
+        if piles[p_idx]:
+            nxt = piles[p_idx].pop()
+            a.comparisons += 1
+            _hq.heappush(heap, (nxt.sort_key, p_idx, nxt))
+
+
+def algo_tree(a: InstrumentedArray) -> SortGen:
+    """Binary Search Tree Sort — builds BST then paints in-order traversal."""
+    n = len(a)
+    if n <= 1:
+        return
+
+    # Iterative BST node: [item, left, right]
+    root: Optional[List[Any]] = None
+    for i in range(n):
+        item = a.items[i]
+        a.reads += 1
+        yield ("read", (i,), None)
+        node = [item, None, None]
+        if root is None:
+            root = node
+        else:
+            cur = root
+            while True:
+                a.comparisons += 1
+                if item.sort_key < cur[0].sort_key:
+                    if cur[1] is None:
+                        cur[1] = node
+                        break
+                    cur = cur[1]
+                else:
+                    if cur[2] is None:
+                        cur[2] = node
+                        break
+                    cur = cur[2]
+
+    # Iterative in-order traversal
+    stack: List[List[Any]] = []
+    cur = root
+    idx = 0
+    while stack or cur is not None:
+        while cur is not None:
+            stack.append(cur)
+            cur = cur[1]
+        cur = stack.pop()
+        a.write(idx, cur[0])
+        yield ("write", (idx,), idx)
+        idx += 1
+        cur = cur[2]
+
+
+def algo_batcher(a: InstrumentedArray) -> SortGen:
+    """Batcher's Odd-Even Merge Sorting Network (arbitrary-length iterative)."""
+    n = len(a)
+    p = 1
+    while p < n:
+        k = p
+        while k >= 1:
+            for j in range(k % p, n - k, 2 * k):
+                for i in range(min(k, n - j - k)):
+                    if (i + j) // (2 * p) == (i + j + k) // (2 * p):
+                        x, y = i + j, i + j + k
+                        yield ("compare", (x, y), None)
+                        if a.cmp_gt(x, y):
+                            a.swap(x, y)
+                            yield ("swap", (x, y), None)
+            k //= 2
+        p *= 2
+
+
+def algo_circle(a: InstrumentedArray) -> SortGen:
+    """Circle Sort — recursively compares outer-to-inner symmetric pairs."""
+    n = len(a)
+    if n <= 1:
+        return
+
+    swapped_any = [False]
+
+    def _circle(lo: int, hi: int) -> SortGen:
+        if lo >= hi:
+            return
+        l, r = lo, hi
+        while l < r:
+            yield ("compare", (l, r), (lo + hi) // 2)
+            if a.cmp_gt(l, r):
+                a.swap(l, r)
+                yield ("swap", (l, r), (lo + hi) // 2)
+                swapped_any[0] = True
+            l += 1
+            r -= 1
+        if l == r and r + 1 <= hi:
+            yield ("compare", (l, r + 1), l)
+            if a.cmp_gt(l, r + 1):
+                a.swap(l, r + 1)
+                yield ("swap", (l, r + 1), l)
+                swapped_any[0] = True
+        mid = (hi - lo) // 2
+        yield from _circle(lo, lo + mid)
+        yield from _circle(lo + mid + 1, hi)
+
+    while True:
+        swapped_any[0] = False
+        yield from _circle(0, n - 1)
+        if not swapped_any[0]:
+            break
+
+
+def algo_american_flag(a: InstrumentedArray) -> SortGen:
+    """American Flag Sort — in-place MSD radix sort (base 4) with cycle swaps."""
+    n = len(a)
+    if n <= 1:
+        return
+    max_k = max(it.sort_key for it in a.items)
+    base = 4
+    exp = 1
+    while exp * base <= max_k:
+        exp *= base
+
+    def _flag(lo: int, hi: int, div: int) -> SortGen:
+        if hi - lo <= 1 or div <= 0:
+            return
+        counts = [0] * base
+        for i in range(lo, hi):
+            k = a.key(i)
+            yield ("read", (i,), lo)
+            counts[(k // div) % base] += 1
+
+        starts = [lo] * base
+        for b in range(1, base):
+            starts[b] = starts[b - 1] + counts[b - 1]
+        ends = [starts[b] + counts[b] for b in range(base)]
+        cursors = list(starts)
+
+        for b in range(base):
+            while cursors[b] < ends[b]:
+                idx = cursors[b]
+                digit = (a.key(idx) // div) % base
+                yield ("read", (idx,), starts[b])
+                if digit == b:
+                    cursors[b] += 1
+                else:
+                    dst = cursors[digit]
+                    a.swap(idx, dst)
+                    yield ("swap", (idx, dst), starts[digit])
+                    cursors[digit] += 1
+
+        for b in range(base):
+            if ends[b] - starts[b] > 1:
+                yield from _flag(starts[b], ends[b], div // base)
+
+    yield from _flag(0, n, exp)
+
+
+def algo_flash(a: InstrumentedArray) -> SortGen:
+    """Flash Sort — O(n) distribution classification + in-place cycle permutation."""
+    n = len(a)
+    if n <= 1:
+        return
+    min_k = a.key(0)
+    max_i = 0
+    for i in range(1, n):
+        k = a.key(i)
+        yield ("read", (i,), max_i)
+        if k < min_k:
+            min_k = k
+        if k > a.items[max_i].sort_key:
+            max_i = i
+    max_k = a.items[max_i].sort_key
+    if min_k == max_k:
+        return
+
+    m = max(2, int(0.45 * n))
+    c1 = (m - 1) / float(max_k - min_k)
+    L = [0] * m
+    for i in range(n):
+        k = a.key(i)
+        yield ("read", (i,), None)
+        L[int(c1 * (k - min_k))] += 1
+    for j in range(1, m):
+        L[j] += L[j - 1]
+
+    if max_i != 0:
+        a.swap(max_i, 0)
+        yield ("swap", (max_i, 0), 0)
+
+    move = 0
+    j = 0
+    k_cls = m - 1
+    while move < n - 1:
+        while j >= L[k_cls]:
+            j += 1
+            k_cls = int(c1 * (a.key(j) - min_k))
+            yield ("read", (j,), None)
+        flash_item = a.items[j]
+        while j != L[k_cls]:
+            k_cls = int(c1 * (flash_item.sort_key - min_k))
+            L[k_cls] -= 1
+            dst = L[k_cls]
+            nxt = a.items[dst]
+            a.write(dst, flash_item)
+            flash_item = nxt
+            yield ("write", (dst,), j)
+            move += 1
+
+    # Final insertion pass cleans up within each class
+    for i in range(1, n):
+        cur = a.items[i]
+        a.reads += 1
+        p = i - 1
+        while p >= 0:
+            a.comparisons += 1
+            a.reads += 1
+            yield ("compare", (p, p + 1), i)
+            if a.items[p].sort_key > cur.sort_key:
+                a.write(p + 1, a.items[p])
+                yield ("write", (p + 1,), i)
+                p -= 1
+            else:
+                break
+        a.write(p + 1, cur)
+        yield ("write", (p + 1,), i)
+
+
+def algo_pigeonhole(a: InstrumentedArray) -> SortGen:
+    """Pigeonhole Sort — drops every item into its exact key pigeonhole."""
+    n = len(a)
+    if n <= 1:
+        return
+    min_k = min(it.sort_key for it in a.items)
+    max_k = max(it.sort_key for it in a.items)
+    holes: List[List[SortItem]] = [[] for _ in range(max_k - min_k + 1)]
+    for i in range(n):
+        k = a.key(i)
+        yield ("read", (i,), None)
+        holes[k - min_k].append(a.items[i])
+    idx = 0
+    for h in holes:
+        for item in h:
+            a.write(idx, item)
+            yield ("write", (idx,), idx)
+            idx += 1
+
+
+def algo_gravity(a: InstrumentedArray) -> SortGen:
+    """Bead / Gravity Sort — abacus beads fall under gravity onto lower rows."""
+    n = len(a)
+    if n <= 1:
+        return
+    # Map unique sorted keys to compact bead levels 0..M so gravity stays crisp
+    unique_keys = sorted({it.sort_key for it in a.items})
+    rank_of = {k: r for r, k in enumerate(unique_keys)}
+    key_of = {r: k for r, k in enumerate(unique_keys)}
+    by_key: Dict[int, List[SortItem]] = {}
+    for it in a.items:
+        by_key.setdefault(it.sort_key, []).append(it)
+
+    levels = [rank_of[it.sort_key] for it in a.items]
+    max_lvl = len(unique_keys) - 1
+    if max_lvl <= 0:
+        return
+
+    # Count beads in each column (level 1..max_lvl)
+    col_beads = [0] * max_lvl
+    for i, lv in enumerate(levels):
+        a.reads += 1
+        yield ("read", (i,), None)
+        for c in range(lv):
+            col_beads[c] += 1
+
+    # Drop beads column by column from bottom to top, showing progressive settling!
+    settled = [0] * n
+    for c in range(max_lvl):
+        cnt = col_beads[c]
+        for row in range(n - cnt, n):
+            settled[row] += 1
+        # Visually show partial gravity wave on the top of each column drop
+        sample_idx = n - cnt
+        if 0 <= sample_idx < n:
+            yield ("read", (sample_idx,), n - cnt)
+
+    # Map final settled bead heights back to exact lossless SortItems
+    for i, lv in enumerate(settled):
+        item = by_key[key_of[lv]].pop(0)
+        a.write(i, item)
+        yield ("write", (i,), i)
+
+
+def algo_slowsort(a: InstrumentedArray) -> SortGen:
+    """Slow Sort — 'multiply and surrender' comedic recursive sort."""
+    def _slow(lo: int, hi: int) -> SortGen:
+        if lo >= hi:
+            return
+        mid = (lo + hi) // 2
+        yield from _slow(lo, mid)
+        yield from _slow(mid + 1, hi)
+        yield ("compare", (mid, hi), hi)
+        if a.cmp_gt(mid, hi):
+            a.swap(mid, hi)
+            yield ("swap", (mid, hi), hi)
+        yield from _slow(lo, hi - 1)
+
+    yield from _slow(0, len(a) - 1)
+
+
+def algo_stooge(a: InstrumentedArray) -> SortGen:
+    """Stooge Sort — comedic O(n^2.71) 2/3-overlapping recursive sort."""
+    def _stooge(lo: int, hi: int) -> SortGen:
+        if lo >= hi:
+            return
+        yield ("compare", (lo, hi), None)
+        if a.cmp_gt(lo, hi):
+            a.swap(lo, hi)
+            yield ("swap", (lo, hi), None)
+        if hi - lo + 1 > 2:
+            t = (hi - lo + 1) // 3
+            yield from _stooge(lo, hi - t)
+            yield from _stooge(lo + t, hi)
+            yield from _stooge(lo, hi - t)
+
+    yield from _stooge(0, len(a) - 1)
+
+
+def algo_bozo(a: InstrumentedArray) -> SortGen:
+    """Bozo Sort — swaps two random bars until sorted."""
+    n = len(a)
+    if n <= 1:
+        return
+    while True:
+        sorted_ok = True
+        for i in range(n - 1):
+            yield ("compare", (i, i + 1), None)
+            if a.cmp_gt(i, i + 1):
+                sorted_ok = False
+                break
+        if sorted_ok:
+            return
+        i = random.randrange(n)
+        j = random.randrange(n)
+        if i != j:
+            a.swap(i, j)
+            yield ("swap", (i, j), None)
+
+
 def algo_bogo(a: InstrumentedArray) -> SortGen:
     n = len(a)
     while True:
@@ -904,21 +1998,49 @@ def algo_bogo(a: InstrumentedArray) -> SortGen:
 
 
 ALGORITHMS: List[Tuple[str, str, str, Any]] = [
-    ("quicksort",  "Quick Sort",      "O(n log n)", algo_quicksort),
-    ("mergesort",  "Merge Sort",      "O(n log n)", algo_mergesort),
-    ("heapsort",   "Heap Sort",       "O(n log n)", algo_heapsort),
-    ("timsort",    "Tim Sort",        "O(n log n)", algo_timsort),
-    ("shellsort",  "Shell Sort",      "O(n log²n)", algo_shellsort),
-    ("radix",      "LSD Radix Sort",  "O(nk)",      algo_radix),
-    ("comb",       "Comb Sort",       "O(n log n)", algo_comb),
-    ("cocktail",   "Cocktail Shaker", "O(n²)",      algo_cocktail),
-    ("insertion",  "Insertion Sort",  "O(n²)",      algo_insertion),
-    ("selection",  "Selection Sort",  "O(n²)",      algo_selection),
-    ("bubble",     "Bubble Sort",     "O(n²)",      algo_bubble),
-    ("gnome",      "Gnome Sort",      "O(n²)",      algo_gnome),
-    ("bogo",       "Bogo Sort",       "O(n·n!)",    algo_bogo),
+    ("quicksort",      "Quick Sort",        "O(n log n)",   algo_quicksort),
+    ("dualpivot",      "Dual-Pivot Quick",  "O(n log n)",   algo_dualpivot),
+    ("introsort",      "Intro Sort",        "O(n log n)",   algo_introsort),
+    ("mergesort",      "Merge Sort",        "O(n log n)",   algo_mergesort),
+    ("bottomup_merge", "Bottom-Up Merge",   "O(n log n)",   algo_bottomup_merge),
+    ("timsort",        "Tim Sort",          "O(n log n)",   algo_timsort),
+    ("heapsort",       "Heap Sort",         "O(n log n)",   algo_heapsort),
+    ("ternary_heap",   "Ternary Heap Sort", "O(n log n)",   algo_ternary_heap),
+    ("smoothsort",     "Smooth Sort",       "O(n log n)",   algo_smoothsort),
+    ("tournament",     "Tournament Sort",   "O(n log n)",   algo_tournament),
+    ("patience",       "Patience Sort",     "O(n log n)",   algo_patience),
+    ("tree",           "Binary Tree Sort",  "O(n log n)",   algo_tree),
+    ("shellsort",      "Shell Sort",        "O(n log²n)",   algo_shellsort),
+    ("bitonic",        "Bitonic Network",   "O(n log²n)",   algo_bitonic),
+    ("batcher",        "Batcher Odd-Even",  "O(n log²n)",   algo_batcher),
+    ("circle",         "Circle Sort",       "O(n log²n)",   algo_circle),
+    ("radix",          "LSD Radix Sort",    "O(nk)",        algo_radix),
+    ("radix_msd",      "MSD Radix Sort",    "O(nk)",        algo_radix_msd),
+    ("american_flag",  "American Flag",     "O(nk)",        algo_american_flag),
+    ("flash",          "Flash Sort",        "O(n) avg",     algo_flash),
+    ("counting",       "Counting Sort",     "O(n + k)",     algo_counting),
+    ("pigeonhole",     "Pigeonhole Sort",   "O(n + k)",     algo_pigeonhole),
+    ("bucket",         "Bucket Sort",       "O(n + k)",     algo_bucket),
+    ("gravity",        "Bead / Gravity",    "O(n·k)",       algo_gravity),
+    ("comb",           "Comb Sort",         "O(n log n)",   algo_comb),
+    ("binary_ins",     "Binary Insertion",  "O(n²)",        algo_binary_insertion),
+    ("insertion",      "Insertion Sort",    "O(n²)",        algo_insertion),
+    ("cocktail",       "Cocktail Shaker",   "O(n²)",        algo_cocktail),
+    ("oddeven",        "Odd-Even Brick",    "O(n²)",        algo_oddeven),
+    ("double_sel",     "Double Selection",  "O(n²)",        algo_double_selection),
+    ("selection",      "Selection Sort",    "O(n²)",        algo_selection),
+    ("cycle",          "Cycle Sort",        "O(n²)",        algo_cycle),
+    ("pancake",        "Pancake Sort",      "O(n²)",        algo_pancake),
+    ("strand",         "Strand Sort",       "O(n²)",        algo_strand),
+    ("bubble",         "Bubble Sort",       "O(n²)",        algo_bubble),
+    ("gnome",          "Gnome Sort",        "O(n²)",        algo_gnome),
+    ("stooge",         "Stooge Sort",       "O(n^2.71)",    algo_stooge),
+    ("slowsort",       "Slow Sort",         "O(n^(log n))", algo_slowsort),
+    ("bozo",           "Bozo Sort",         "O(n·n!)",      algo_bozo),
+    ("bogo",           "Bogo Sort",         "O(n·n!)",      algo_bogo),
 ]
 ALGO_BY_KEY = {k: idx for idx, (k, _, _, _) in enumerate(ALGORITHMS)}
+SHOWCASE_SKIP = {"stooge", "slowsort", "bozo", "bogo"}
 
 
 # =============================================================================
@@ -1051,9 +2173,45 @@ def render_frame(
         "\033[38;2;255;55;110m■\033[0m Move/Write  "
         "\033[38;2;0;245;255m■\033[0m Pivot  "
         "\033[38;2;46;232;124m■\033[0m Verified   "
-        "\033[90m│ [Space]Pause [a/←→]Algo [r]Reset [+/-]Speed [t]Tone [k]Mode [d]Dist [m]Mute [c]Theme [q]Quit\033[0m"
+        "\033[90m│ [g]PickAlgo [a/←→]Algo [Space]Pause [r]Reset [+/-]Speed [t]Tone [k]Mode [v]Track [[]/[]]Phrase [m]Mute [q]Quit\033[0m"
     )
     out.append(legend + "\033[K")
+    return "".join(out)
+
+
+def render_algo_picker(selected: int) -> str:
+    cols, rows = shutil.get_terminal_size((100, 30))
+    total = len(ALGORITHMS)
+    num_cols = 2 if cols >= 78 else 1
+    per_col = (total + num_cols - 1) // num_cols
+
+    out = ["\033[H\033[2J"]
+    out.append(f" \033[1;36m♫ SORTVIZ — Choose Algorithm ({total} available)\033[0m  \033[90m[↑↓←→] Move  [Enter] Select  [Esc/g] Cancel\033[0m\n")
+    out.append("\033[90m" + "─" * cols + "\033[0m\n")
+
+    max_rows = min(per_col, max(6, rows - 5))
+    # Scroll window if terminal is shorter than per_col
+    col_of_sel = selected // per_col
+    row_of_sel = selected % per_col
+    row_offset = max(0, min(per_col - max_rows, row_of_sel - max_rows // 2))
+
+    col_w = max(36, (cols - 4) // num_cols)
+    for r in range(row_offset, min(per_col, row_offset + max_rows)):
+        line = " "
+        for c in range(num_cols):
+            idx = c * per_col + r
+            if idx < total:
+                key, title, comp, _ = ALGORITHMS[idx]
+                cell = f"{idx + 1:>2}. {title:<18} {comp:<12}"
+                if idx == selected:
+                    line += f"\033[1;30;46m▶ {cell:<{col_w - 2}}\033[0m "
+                else:
+                    line += f"  \033[1;37m{idx + 1:>2}.\033[0m {title:<18} \033[90m{comp:<{max(10, col_w - 25)}}\033[0m "
+        out.append(line + "\033[K\n")
+
+    out.append("\033[90m" + "─" * cols + "\033[0m\n")
+    key, title, comp, _ = ALGORITHMS[selected]
+    out.append(f" \033[36mSelected:\033[0m \033[1m{title}\033[0m (\033[33m-a {key}\033[0m · {comp})\033[K")
     return "".join(out)
 
 
@@ -1095,7 +2253,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("-n", "--size", type=int, default=0, help="Number of bars (default: auto-fit terminal width, or MIDI melody length).")
     p.add_argument("--speed", type=float, default=65.0, help="Operations per second (default: 65).")
     p.add_argument("--midi-mode", choices=("song", "pitch"), default="song", help="'song' unscrambles the MIDI melody back into song order (default); 'pitch' sorts notes low-to-high.")
-    p.add_argument("--track", type=int, default=None, help="Specific MIDI track index to load (default: merge melodic tracks).")
+    p.add_argument("--track", type=int, default=None, help="Specific MIDI track index to load (default: merge melodic tracks; see --list-tracks).")
+    p.add_argument("--list-tracks", action="store_true", help="Inspect melodic tracks in the given MIDI file (names, instruments, note counts) and exit.")
+    p.add_argument("--window", choices=("contiguous", "span"), default="contiguous", help="How long MIDI files fit into bars: 'contiguous' keeps a continuous melody phrase (default); 'span' samples evenly across the whole file.")
+    p.add_argument("--offset", type=int, default=0, help="Starting note index in the MIDI melody when using --window contiguous (default: 0).")
     p.add_argument("--scale", choices=tuple(SCALES.keys()), default="pentatonic", help="Musical scale when no MIDI file is provided (default: pentatonic).")
     p.add_argument("--dist", choices=DISTRIBUTIONS, default="random", help="Initial array distribution (default: random).")
     p.add_argument("--tone", choices=WAVEFORMS, default="triangle", help="Synthesizer waveform (default: triangle).")
@@ -1126,10 +2287,22 @@ def main() -> int:
     midi_meta: Optional[Dict[str, Any]] = None
     if args.midi_file:
         try:
-            melody, midi_meta = parse_midi_file(args.midi_file, track_filter=args.track)
+            melody, midi_meta = parse_midi_file(args.midi_file, track_filter=None if args.list_tracks else args.track)
         except Exception as e:
             print(f"Error loading MIDI file: {e}", file=sys.stderr)
             return 1
+
+    if args.list_tracks:
+        if not midi_meta:
+            print("Error: --list-tracks requires a MIDI file path.", file=sys.stderr)
+            return 1
+        print(f"MIDI File: {midi_meta['file']} ({midi_meta['tracks']} track(s), {midi_meta['total_notes']} melodic notes)")
+        print(f"  {'TRACK':<6} {'NAME':<26} {'INSTRUMENT':<20} {'NOTES':>6}  {'RANGE':<11}")
+        print("  " + "-" * 74)
+        for ti in midi_meta["track_info"]:
+            print(f"  {ti['track']:<6} {ti['name'][:25]:<26} {ti['instrument'][:19]:<20} {ti['notes']:>6}  {ti['low']}-{ti['high']}")
+        print(f"\nRun with a specific track:  sortviz {args.midi_file!r} --track <N>")
+        return 0
 
     cols, _ = shutil.get_terminal_size((100, 30))
     auto_n = max(16, min(64, (cols - 4) // 2))
@@ -1137,6 +2310,15 @@ def main() -> int:
 
     algo_idx = ALGO_BY_KEY[args.algo]
     midi_mode = args.midi_mode
+    window_mode = args.window
+    midi_offset = max(0, args.offset)
+    track_choices: List[Optional[int]] = [None]
+    active_track_pos = 0
+    if midi_meta is not None:
+        track_choices = [None] + [ti["track"] for ti in midi_meta["track_info"]]
+        if args.track in track_choices:
+            active_track_pos = track_choices.index(args.track)
+
     scale_names = list(SCALES.keys())
     scale_idx = scale_names.index(args.scale)
     dist_idx = DISTRIBUTIONS.index(args.dist)
@@ -1146,13 +2328,33 @@ def main() -> int:
 
     synth = ToneSynth(enabled=not args.mute, waveform=args.tone, volume=args.volume)
 
+    def current_melody() -> Optional[List[MidiNoteEvent]]:
+        if midi_meta is None:
+            return None
+        tk = track_choices[active_track_pos]
+        return midi_meta["melodies_by_track"].get(tk, melody)
+
     def make_session() -> Tuple[InstrumentedArray, SortGen, str]:
+        nonlocal midi_offset
         _, _, _, fn = ALGORITHMS[algo_idx]
         dist = DISTRIBUTIONS[dist_idx]
-        if melody is not None and midi_meta is not None:
-            items = build_items_from_midi(melody, max_bars=bar_count, midi_mode=midi_mode, distribution=dist)
-            mode_tag = "Song Unscramble" if midi_mode == "song" else "Pitch Sort"
-            src_lbl = f"MIDI: {midi_meta['file']} ({mode_tag})"
+        cur_mel = current_melody()
+        if cur_mel is not None and midi_meta is not None:
+            max_start = max(0, len(cur_mel) - bar_count)
+            midi_offset = max(0, min(midi_offset, max_start))
+            items = build_items_from_midi(
+                cur_mel,
+                max_bars=bar_count,
+                midi_mode=midi_mode,
+                distribution=dist,
+                window_mode=window_mode,
+                offset=midi_offset,
+            )
+            mode_tag = "Song" if midi_mode == "song" else "Pitch"
+            tk = track_choices[active_track_pos]
+            tk_tag = "All" if tk is None else f"T{tk}"
+            win_tag = f"@{midi_offset}..{midi_offset + len(items)}/{len(cur_mel)}" if window_mode == "contiguous" else "span"
+            src_lbl = f"MIDI: {midi_meta['file']} [{tk_tag} · {mode_tag} · {win_tag}]"
         else:
             sc = scale_names[scale_idx]
             items = build_items_from_scale(bar_count, sc, dist)
@@ -1170,6 +2372,8 @@ def main() -> int:
     last_note = "--"
     last_freq = 0.0
     done_since = 0.0
+    picker_open = False
+    picker_idx = algo_idx
 
     is_tty = sys.stdin.isatty() and sys.stdout.isatty()
     old_tty = None
@@ -1188,8 +2392,40 @@ def main() -> int:
             step_once = False
             if is_tty:
                 key = read_key_nonblocking()
+                if picker_open:
+                    cols_now, _ = shutil.get_terminal_size((100, 30))
+                    per_col = (len(ALGORITHMS) + (1 if cols_now >= 78 else 0)) // (2 if cols_now >= 78 else 1)
+                    if key in ("q", "Q", "\x03"):
+                        break
+                    elif key in ("ESC", "g", "G"):
+                        picker_open = False
+                        sys.stdout.write("\033[2J\033[H")
+                    elif key in ("\r", "\n", " "):
+                        algo_idx = picker_idx
+                        picker_open = False
+                        arr, gen, source_label = make_session()
+                        phase, verify_idx, verified_upto, last_active, last_pivot = "sorting", 0, 0, (), None
+                        sys.stdout.write("\033[2J\033[H")
+                    elif key in ("DOWN", "j", "J"):
+                        picker_idx = (picker_idx + 1) % len(ALGORITHMS)
+                    elif key in ("UP", "k", "K"):
+                        picker_idx = (picker_idx - 1) % len(ALGORITHMS)
+                    elif key in ("RIGHT", "l", "L"):
+                        picker_idx = min(len(ALGORITHMS) - 1, picker_idx + per_col)
+                    elif key in ("LEFT", "h", "H"):
+                        picker_idx = max(0, picker_idx - per_col)
+                    sys.stdout.write(render_algo_picker(picker_idx))
+                    sys.stdout.flush()
+                    time.sleep(0.015)
+                    continue
                 if key in ("q", "Q", "ESC", "\x03"):
                     break
+                elif key in ("g", "G"):
+                    picker_open = True
+                    picker_idx = algo_idx
+                    sys.stdout.write(render_algo_picker(picker_idx))
+                    sys.stdout.flush()
+                    continue
                 elif key == " ":
                     paused = not paused
                 elif key in ("n", "N") and paused:
@@ -1224,6 +2460,25 @@ def main() -> int:
                         midi_mode = "pitch" if midi_mode == "song" else "song"
                     else:
                         scale_idx = (scale_idx + 1) % len(scale_names)
+                    arr, gen, source_label = make_session()
+                    phase, verify_idx, verified_upto, last_active, last_pivot = "sorting", 0, 0, (), None
+                elif key in ("v", "V") and midi_meta is not None:
+                    active_track_pos = (active_track_pos + 1) % len(track_choices)
+                    midi_offset = 0
+                    arr, gen, source_label = make_session()
+                    phase, verify_idx, verified_upto, last_active, last_pivot = "sorting", 0, 0, (), None
+                elif key in ("w", "W") and midi_meta is not None:
+                    window_mode = "span" if window_mode == "contiguous" else "contiguous"
+                    arr, gen, source_label = make_session()
+                    phase, verify_idx, verified_upto, last_active, last_pivot = "sorting", 0, 0, (), None
+                elif key == "]" and midi_meta is not None:
+                    window_mode = "contiguous"
+                    midi_offset += max(1, bar_count // 2)
+                    arr, gen, source_label = make_session()
+                    phase, verify_idx, verified_upto, last_active, last_pivot = "sorting", 0, 0, (), None
+                elif key == "[" and midi_meta is not None:
+                    window_mode = "contiguous"
+                    midi_offset = max(0, midi_offset - max(1, bar_count // 2))
                     arr, gen, source_label = make_session()
                     phase, verify_idx, verified_upto, last_active, last_pivot = "sorting", 0, 0, (), None
 
@@ -1262,9 +2517,12 @@ def main() -> int:
                         last_action = "verify"
                         last_active = (verify_idx,)
                         last_note, last_freq = it.note_label, it.freq_hz
-                        # Play the final sorted melody/scale clearly!
-                        verify_delay = 0.095 if (melody is not None and midi_mode == "song") else max(0.015, min(0.045, 1.5 / len(arr)))
-                        synth.trigger(it.freq_hz, duration_ms=max(85.0, verify_delay * 1400.0), accent=1.2)
+                        # Play the final sorted melody with its real song rhythm!
+                        if melody is not None and midi_mode == "song":
+                            verify_delay = it.step_sec
+                        else:
+                            verify_delay = max(0.015, min(0.045, 1.5 / len(arr)))
+                        synth.trigger(it.freq_hz, duration_ms=max(80.0, verify_delay * 1250.0), accent=1.2)
                         verify_idx += 1
                         verified_upto = verify_idx
                         next_step_at = now + verify_delay
@@ -1276,8 +2534,11 @@ def main() -> int:
 
                 elif phase == "done":
                     if args.showcase and (now - done_since) >= 1.2:
-                        # Advance to next showcase algorithm (skip bogo in showcase)
-                        algo_idx = (algo_idx + 1) % (len(ALGORITHMS) - 1)
+                        # Advance to next showcase algorithm (skip slow novelty algos like stooge/bogo)
+                        for _ in range(len(ALGORITHMS)):
+                            algo_idx = (algo_idx + 1) % len(ALGORITHMS)
+                            if ALGORITHMS[algo_idx][0] not in SHOWCASE_SKIP:
+                                break
                         arr, gen, source_label = make_session()
                         phase, verify_idx, verified_upto, last_active, last_pivot = "sorting", 0, 0, (), None
                     elif not is_tty:
@@ -1287,9 +2548,10 @@ def main() -> int:
             # Render at up to ~45 FPS
             if now - last_render_at >= (1.0 / 45.0) or step_once:
                 _, algo_title, comp, _ = ALGORITHMS[algo_idx]
+                algo_display = f"{algo_title} [{algo_idx + 1}/{len(ALGORITHMS)}]"
                 frame = render_frame(
                     arr=arr,
-                    algo_title=algo_title,
+                    algo_title=algo_display,
                     complexity=comp,
                     source_label=source_label,
                     action=last_action,
