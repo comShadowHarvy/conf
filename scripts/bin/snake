@@ -107,17 +107,32 @@ class PowerupDef:
 
 
 POWERUPS: Tuple[PowerupDef, ...] = (
-    PowerupDef("turbo",  "Turbo",     "»»", "»", (255, 215, 45),  44, "2x movement speed & +5 bonus on eat"),
-    PowerupDef("shield", "Shield",    "◈ ", "◈", (75, 245, 255),  95, "Absorbs 1 fatal wall or snake crash"),
-    PowerupDef("ghost",  "Ghost",     "◌ ", "◌", (195, 125, 255), 52, "Phase through snakes & wrap walls"),
-    PowerupDef("magnet", "Magnet",    "◎ ", "◎", (255, 85, 215),  60, "Pulls nearby apples & loot toward you"),
-    PowerupDef("freeze", "Frost",     "✻ ", "✻", (125, 215, 255), 42, "Slows all rival snakes to half speed"),
-    PowerupDef("double", "2x Score",  "2×", "×", (255, 235, 95),  70, "Doubles all food & kill points"),
-    PowerupDef("shrink", "Trim",      "✂ ", "✂", (95, 255, 185),   0, "Instant: trims 40% tail, keeps score"),
-    PowerupDef("bomb",   "Shockwave", "✹ ", "✹", (255, 85, 95),    0, "Instant: blasts rival tails into loot"),
-    PowerupDef("feast",  "Feast",     "✦ ", "✦", (255, 185, 95),   0, "Instant: rains golden fruit on board"),
+    PowerupDef("turbo",    "Turbo",       "»»", "»", (255, 215, 45),  44, "2x movement speed & +5 bonus on eat"),
+    PowerupDef("shield",   "Shield",      "◈ ", "◈", (75, 245, 255),  95, "Absorbs 1 fatal wall or snake crash"),
+    PowerupDef("ghost",    "Ghost",       "◌ ", "◌", (195, 125, 255), 52, "Phase through snakes, walls & obstacles"),
+    PowerupDef("magnet",   "Magnet",      "◎ ", "◎", (255, 85, 215),  60, "Pulls nearby apples & loot toward you"),
+    PowerupDef("freeze",   "Frost",       "✻ ", "✻", (125, 215, 255), 42, "Slows all rival snakes to half speed"),
+    PowerupDef("double",   "2x Score",    "2×", "×", (255, 235, 95),  70, "Doubles all food & kill points"),
+    PowerupDef("revive",   "Phoenix",     "♥ ", "♥", (255, 105, 165), 140, "Survives death once & respawns in flames"),
+    PowerupDef("shrink",   "Trim",        "✂ ", "✂", (95, 255, 185),   0, "Instant: trims 40% tail, keeps score"),
+    PowerupDef("bomb",     "Shockwave",   "✹ ", "✹", (255, 85, 95),    0, "Instant: blasts rival tails into loot"),
+    PowerupDef("laser",    "Plasma Beam", "↗ ", "↗", (65, 250, 235),   0, "Instant: fires laser slicing rivals ahead"),
+    PowerupDef("scramble", "Scramble",    "⇄ ", "⇄", (180, 255, 75),   0, "Instant: flips all rival snakes backwards"),
+    PowerupDef("rush",     "Gold Rush",   "◆ ", "◆", (255, 205, 45),   0, "Instant: turns all apples into Gold Fruit"),
+    PowerupDef("feast",    "Feast",       "✦ ", "✦", (255, 185, 95),   0, "Instant: rains 6 golden fruits on board"),
 )
 POWERUP_BY_KEY: Dict[str, PowerupDef] = {p.key: p for p in POWERUPS}
+
+ARENA_MAPS: Tuple[Tuple[str, str], ...] = (
+    ("open",     "Open Arena"),
+    ("pillars",  "Neon Pillars"),
+    ("cross",    "Crossroads"),
+    ("fortress", "Corner Bunkers"),
+    ("portals",  "Twin Wormholes"),
+    ("random",   "Random Map / Round"),
+)
+MAP_KEYS: Tuple[str, ...] = tuple(k for k, _ in ARENA_MAPS)
+MAP_LABELS: Dict[str, str] = dict(ARENA_MAPS)
 
 
 # =============================================================================
@@ -166,6 +181,8 @@ class Snake:
     eats: int = 0
     peak_len: int = 4
     survived_ticks: int = 0
+    combo: int = 0
+    combo_timer: int = 0
     effects: Dict[str, int] = field(default_factory=dict)
     input_queue: deque[Dir] = field(default_factory=lambda: deque(maxlen=2))
     ai_state: Dict[str, Any] = field(default_factory=dict)
@@ -179,9 +196,18 @@ class Snake:
         return self.effects.get(effect, 0) > 0
 
     def queue_dir(self, d: Dir) -> None:
-        last_dir = self.input_queue[-1] if self.input_queue else self.direction
-        if d != last_dir and d != OPPOSITE[last_dir]:
-            self.input_queue.append(d)
+        if not self.input_queue:
+            if d != self.direction and d != OPPOSITE[self.direction]:
+                self.input_queue.append(d)
+        elif len(self.input_queue) == 1:
+            first = self.input_queue[0]
+            if d != first and d != OPPOSITE[first]:
+                self.input_queue.append(d)
+        else:
+            # Replace second buffered turn without evicting the first turn
+            first = self.input_queue[0]
+            if d != first and d != OPPOSITE[first]:
+                self.input_queue[1] = d
 
 
 # =============================================================================
@@ -196,18 +222,30 @@ class Arena:
         wrap: bool = False,
         powerup_mode: str = "normal",
         game_mode: str = "elimination",
+        map_key: str = "open",
+        storm_enabled: bool = True,
+        play_until_all_dead: bool = True,
     ) -> None:
         self.w = max(18, w)
         self.h = max(12, h)
         self.wrap = wrap
         self.powerup_mode = powerup_mode  # "normal", "chaos", "off"
         self.game_mode = game_mode        # "elimination", "endless"
+        self.map_key = map_key
+        self.storm_enabled = storm_enabled
+        self.play_until_all_dead = play_until_all_dead
         self.snakes: List[Snake] = []
         self.foods: Dict[Pos, FoodItem] = {}
         self.powerups: Dict[Pos, PowerupItem] = {}
+        self.obstacles: Set[Pos] = set()
+        self.portals: Dict[Pos, Tuple[Pos, RGB, str]] = {}
+        self.storm_ring: int = 0
+        self.storm_cells: Set[Pos] = set()
         self.particles: List[Particle] = []
-        self.events: deque[Tuple[str, RGB]] = deque(maxlen=5)
+        self.events: deque[Tuple[str, RGB]] = deque(maxlen=6)
         self.tick_num = 0
+        self.solo_ticks = 0
+        self.last_survivor: Optional[Snake] = None
         self.round_over = False
         self.winner: Optional[Snake] = None
         self.endless_limit = 600  # ~60s at 10 tps in endless mode
@@ -221,26 +259,52 @@ class Arena:
     def log(self, text: str, col: RGB = (180, 210, 240)) -> None:
         self.events.appendleft((text, col))
 
+    def advance_storm(self) -> bool:
+        max_ring = max(0, min(self.w, self.h) // 2 - 1)
+        if self.storm_ring >= max_ring:
+            return False
+        r = self.storm_ring
+        for x in range(r, self.w - r):
+            self.storm_cells.add((x, r))
+            self.storm_cells.add((x, self.h - 1 - r))
+        for y in range(r, self.h - r):
+            self.storm_cells.add((r, y))
+            self.storm_cells.add((self.w - 1 - r, y))
+        self.storm_ring += 1
+        # Sweep items caught inside the storm
+        for p in list(self.foods.keys()):
+            if p in self.storm_cells:
+                del self.foods[p]
+        for p in list(self.powerups.keys()):
+            if p in self.storm_cells:
+                del self.powerups[p]
+        return True
+
     def step_pos(self, pos: Pos, d: Dir, allow_wrap: bool = False) -> Optional[Pos]:
         nx = pos[0] + d[0]
         ny = pos[1] + d[1]
-        if self.wrap or allow_wrap:
-            return (nx % self.w, ny % self.h)
-        if 0 <= nx < self.w and 0 <= ny < self.h:
-            return (nx, ny)
-        return None
+        can_wrap = (self.wrap or allow_wrap) and self.storm_ring == 0
+        if can_wrap:
+            nxt = (nx % self.w, ny % self.h)
+        elif 0 <= nx < self.w and 0 <= ny < self.h:
+            nxt = (nx, ny)
+        else:
+            return None
+        if nxt in self.portals:
+            return self.portals[nxt][0]
+        return nxt
 
     def dist(self, a: Pos, b: Pos) -> int:
         dx = abs(a[0] - b[0])
         dy = abs(a[1] - b[1])
-        if self.wrap:
+        if self.wrap and self.storm_ring == 0:
             dx = min(dx, self.w - dx)
             dy = min(dy, self.h - dy)
         return dx + dy
 
     def rebuild_caches(self) -> None:
-        occ_all: Set[Pos] = set()
-        occ_no_tails: Set[Pos] = set()
+        occ_all: Set[Pos] = set(self.obstacles) | set(self.storm_cells)
+        occ_no_tails: Set[Pos] = set(self.obstacles) | set(self.storm_cells)
         for s in self.snakes:
             if not s.alive:
                 continue
@@ -255,6 +319,8 @@ class Arena:
 
     def is_safe_cell(self, snake: Snake, pos: Optional[Pos]) -> bool:
         if pos is None:
+            return False
+        if pos in self.storm_cells:
             return False
         if snake.has("ghost"):
             return True
@@ -436,18 +502,21 @@ class Arena:
 
     def _find_free_cell(self, margin: int = 0) -> Optional[Pos]:
         occ = self._occ_all
-        lo_x = min(margin, self.w // 4)
-        lo_y = min(margin, self.h // 4)
+        pad = max(margin, self.storm_ring)
+        lo_x = min(pad, max(0, self.w // 2 - 1))
+        lo_y = min(pad, max(0, self.h // 2 - 1))
+        hi_x = max(lo_x, self.w - 1 - lo_x)
+        hi_y = max(lo_y, self.h - 1 - lo_y)
         for _ in range(90):
-            x = random.randint(lo_x, self.w - 1 - lo_x)
-            y = random.randint(lo_y, self.h - 1 - lo_y)
+            x = random.randint(lo_x, hi_x)
+            y = random.randint(lo_y, hi_y)
             p = (x, y)
-            if p not in occ and p not in self.foods and p not in self.powerups:
+            if p not in occ and p not in self.foods and p not in self.powerups and p not in self.portals:
                 return p
-        for y in range(self.h):
-            for x in range(self.w):
+        for y in range(lo_y, hi_y + 1):
+            for x in range(lo_x, hi_x + 1):
                 p = (x, y)
-                if p not in occ and p not in self.foods and p not in self.powerups:
+                if p not in occ and p not in self.foods and p not in self.powerups and p not in self.portals:
                     return p
         return None
 
@@ -1050,7 +1119,9 @@ class MatchConfig:
     num_bots: int = 5              # 0..9 in play mode; 2..9 in watch mode
     ai_preset: str = "random"      # key in AI_PRESETS, single AI key, or "custom"
     custom_ais: List[str] = field(default_factory=lambda: [a.key for a in AI_REGISTRY[:9]])
+    map_key: str = "open"          # open, pillars, cross, fortress, portals, random
     wrap: bool = False
+    storm_enabled: bool = True     # Shrinking Sudden Death storm in solo finale / late game
     powerup_mode: str = "normal"   # "normal", "chaos", "off"
     speed_name: str = "normal"     # "chill", "normal", "fast", "insane"
     game_mode: str = "elimination" # "elimination", "endless"
@@ -1087,8 +1158,78 @@ def resolve_bot_ais(cfg: MatchConfig) -> List[str]:
     return [valid[i % len(valid)] for i in range(n)]
 
 
+def _build_map(arena: Arena, map_key: str, protected: Set[Pos]) -> str:
+    chosen = random.choice(("open", "pillars", "cross", "fortress", "portals")) if map_key == "random" else map_key
+    w, h = arena.w, arena.h
+    cx, cy = w // 2, h // 2
+
+    def add_obs(x: int, y: int) -> None:
+        p = (x, y)
+        if 1 <= x < w - 1 and 1 <= y < h - 1 and p not in protected:
+            arena.obstacles.add(p)
+
+    if chosen == "pillars":
+        for px in (w // 4, (3 * w) // 4):
+            for py in (h // 3, (2 * h) // 3):
+                for dy in (-1, 0, 1):
+                    for dx in (-1, 0):
+                        add_obs(px + dx, py + dy)
+    elif chosen == "cross":
+        span_x = max(3, w // 6)
+        span_y = max(2, h // 5)
+        for dx in range(-span_x, span_x + 1):
+            if abs(dx) >= 2:
+                add_obs(cx + dx, cy)
+        for dy in range(-span_y, span_y + 1):
+            if abs(dy) >= 2:
+                add_obs(cx, cy + dy)
+    elif chosen == "fortress":
+        mx, my = max(4, w // 5), max(3, h // 4)
+        for sx in (mx, w - 1 - mx):
+            for sy in (my, h - 1 - my):
+                dx_in = 1 if sx < cx else -1
+                dy_in = 1 if sy < cy else -1
+                for k in range(3):
+                    add_obs(sx + dx_in * k, sy)
+                    add_obs(sx, sy + dy_in * k)
+    elif chosen == "portals":
+        # Two linked glowing wormhole pairs across opposite quadrants (nudge if spawn-protected)
+        def pick_portal(bx: int, by: int) -> Pos:
+            for rad in range(0, 5):
+                for dy in range(-rad, rad + 1):
+                    for dx in range(-rad, rad + 1):
+                        cand = (max(2, min(w - 3, bx + dx)), max(2, min(h - 3, by + dy)))
+                        if cand not in protected and cand not in arena.portals:
+                            return cand
+            return (max(2, min(w - 3, bx)), max(2, min(h - 3, by)))
+
+        p1a = pick_portal(w // 4, h // 4)
+        p1b = pick_portal((3 * w) // 4, (3 * h) // 4)
+        p2a = pick_portal((3 * w) // 4, h // 4)
+        p2b = pick_portal(w // 4, (3 * h) // 4)
+        arena.portals[p1a] = (p1b, (55, 240, 255), "⊕ ")
+        arena.portals[p1b] = (p1a, (55, 240, 255), "⊕ ")
+        arena.portals[p2a] = (p2b, (255, 85, 225), "⊗ ")
+        arena.portals[p2b] = (p2a, (255, 85, 225), "⊗ ")
+        # Light central divider pillars
+        add_obs(cx, max(2, cy - 3))
+        add_obs(cx, min(h - 3, cy + 3))
+
+    arena.map_key = chosen
+    return chosen
+
+
 def create_arena(cfg: MatchConfig, grid_w: int, grid_h: int) -> Arena:
-    arena = Arena(grid_w, grid_h, wrap=cfg.wrap, powerup_mode=cfg.powerup_mode, game_mode=cfg.game_mode)
+    arena = Arena(
+        grid_w,
+        grid_h,
+        wrap=cfg.wrap,
+        powerup_mode=cfg.powerup_mode,
+        game_mode=cfg.game_mode,
+        map_key=cfg.map_key,
+        storm_enabled=cfg.storm_enabled,
+        play_until_all_dead=True,
+    )
     bot_ais = resolve_bot_ais(cfg)
 
     total_snakes = len(bot_ais) + (0 if cfg.watch_only else 1)
@@ -1121,7 +1262,10 @@ def create_arena(cfg: MatchConfig, grid_w: int, grid_h: int) -> Arena:
     if not cfg.watch_only:
         body, d = make_spawn(0, total_snakes)
         _, hc, tc = SNAKE_PALETTES[0]
-        arena.snakes.append(Snake(sid, "YOU", True, "human", hc, tc, body, d))
+        human_s = Snake(sid, "YOU", True, "human", hc, tc, body, d)
+        # Brief 15-tick spawn shield so bots can't spawn-snipe you on frame 1
+        human_s.effects["shield"] = 15
+        arena.snakes.append(human_s)
         sid += 1
 
     for bi, ai_key in enumerate(bot_ais):
@@ -1133,6 +1277,19 @@ def create_arena(cfg: MatchConfig, grid_w: int, grid_h: int) -> Arena:
         arena.snakes.append(Snake(sid, f"Bot{bi + 1}-{aidef.tag}", False, ai_key, hc, tc, body, d))
         sid += 1
 
+    # Protect all initial snake bodies + 2 cells ahead of each head from map obstacles
+    protected: Set[Pos] = set()
+    for s in arena.snakes:
+        for seg in s.body:
+            for oy in (-1, 0, 1):
+                for ox in (-1, 0, 1):
+                    protected.add((seg[0] + ox, seg[1] + oy))
+        cur = s.head
+        for _ in range(3):
+            cur = (cur[0] + s.direction[0], cur[1] + s.direction[1])
+            protected.add(cur)
+
+    chosen_map = _build_map(arena, cfg.map_key, protected)
     arena.rebuild_caches()
     # Seed initial apples & a starter powerup
     base_apples = max(4, min(14, total_snakes + 3))
@@ -1144,7 +1301,7 @@ def create_arena(cfg: MatchConfig, grid_w: int, grid_h: int) -> Arena:
             arena.spawn_powerup()
             arena.spawn_powerup()
 
-    arena.log(f"Arena live! {total_snakes} snakes competing.", (95, 235, 255))
+    arena.log(f"Arena [{MAP_LABELS.get(chosen_map, chosen_map)}] — {total_snakes} snakes!", (95, 235, 255))
     return arena
 
 
@@ -1171,6 +1328,63 @@ def _apply_powerup(arena: Arena, s: Snake, pdef: PowerupDef) -> None:
                     blasted += 1
         s.score += 30 + blasted * 15
         arena.log(f"✹ {s.name} shockwaved {blasted} rival(s)!", pdef.color)
+    elif pdef.key == "laser":
+        # Fire a piercing neon beam ahead slicing through rival segments!
+        sliced = 0
+        cur = s.head
+        dx, dy = s.direction
+        for _ in range(max(arena.w, arena.h)):
+            nx, ny = cur[0] + dx, cur[1] + dy
+            if not (0 <= nx < arena.w and 0 <= ny < arena.h):
+                break
+            cur = (nx, ny)
+            if cur in arena.obstacles or cur in arena.storm_cells:
+                break
+            arena.particles.append(Particle(cur, "━ " if dx != 0 else "┃ ", pdef.color, ttl=3))
+            for r in arena.snakes:
+                if not r.alive or r.sid == s.sid:
+                    continue
+                if cur in r.body:
+                    idx = list(r.body).index(cur)
+                    if idx == 0 and not r.has("shield") and not r.has("ghost"):
+                        _kill_snake(arena, r, s, f"vaporized by {s.name}'s laser")
+                        sliced += 2
+                    elif idx > 0 and len(r.body) > 3:
+                        # Sever tail from hit point onward into glowing loot!
+                        kept = deque(list(r.body)[: max(3, idx)])
+                        dropped = list(r.body)[max(3, idx):]
+                        r.body = kept
+                        for seg in dropped:
+                            arena.spawn_food("loot", pos=seg, color=r.head_col)
+                        sliced += len(dropped)
+        s.score += 25 + sliced * 10
+        arena.log(f"↗ {s.name} fired Plasma Beam ({sliced} hits)!", pdef.color)
+    elif pdef.key == "scramble":
+        flipped = 0
+        for r in arena.snakes:
+            if not r.alive or r.sid == s.sid or len(r.body) < 2:
+                continue
+            r.body.reverse()
+            # Face away from new neck
+            h0, h1 = r.body[0], r.body[1]
+            ddx, ddy = h0[0] - h1[0], h0[1] - h1[1]
+            if (ddx, ddy) in ALL_DIRS:
+                r.direction = (ddx, ddy)
+            else:
+                r.direction = OPPOSITE[r.direction]
+            r.input_queue.clear()
+            arena.burst(r.head, pdef.color, 3)
+            flipped += 1
+        s.score += 25
+        arena.log(f"⇄ {s.name} scrambled {flipped} rival(s)!", pdef.color)
+    elif pdef.key == "rush":
+        turned = 0
+        for fp, item in list(arena.foods.items()):
+            if item.kind == "apple":
+                arena.foods[fp] = FoodItem(fp, "golden", 35, 2, (255, 220, 55), ttl=120)
+                turned += 1
+        s.score += 20
+        arena.log(f"◆ {s.name} triggered Gold Rush ({turned} -> Gold)!", pdef.color)
     elif pdef.key == "feast":
         for _ in range(6):
             arena.spawn_food("golden")
@@ -1189,12 +1403,29 @@ def _apply_powerup(arena: Arena, s: Snake, pdef: PowerupDef) -> None:
 
 
 def _kill_snake(arena: Arena, victim: Snake, killer: Optional[Snake], reason: str) -> None:
+    # Phoenix Revive saves the snake once (unless completely crushed with no free safe cell)
+    if victim.has("revive"):
+        victim.effects.pop("revive", None)
+        arena.rebuild_caches()
+        sp = arena._find_free_cell(margin=2)
+        if sp is not None:
+            keep_len = max(3, len(victim.body) // 2)
+            victim.body = deque([sp])
+            victim.grow_pending = keep_len - 1
+            victim.direction = random.choice(ALL_DIRS)
+            victim.effects["shield"] = 35
+            arena.burst(sp, (255, 115, 175), 4)
+            arena.log(f"♥ {victim.name} rose from ashes (Phoenix)!", (255, 115, 175))
+            return
+
     victim.alive = False
+    victim.combo = 0
+    victim.combo_timer = 0
     if arena.game_mode == "endless":
         victim.respawn_cd = 22
     # Drop juicy glowing loot nuggets along the fallen snake's body!
     for idx, seg in enumerate(victim.body):
-        if idx % 2 == 0 and seg not in arena.foods and seg not in arena.powerups:
+        if idx % 2 == 0 and seg not in arena.foods and seg not in arena.powerups and seg not in arena.storm_cells:
             arena.spawn_food("loot", pos=seg, color=victim.head_col)
     arena.burst(victim.head, victim.head_col, 4)
 
@@ -1202,7 +1433,14 @@ def _kill_snake(arena: Arena, victim: Snake, killer: Optional[Snake], reason: st
         killer.kills += 1
         pts = 60 * (2 if killer.has("double") else 1)
         killer.score += pts
-        arena.log(f"☠ {killer.name} eliminated {victim.name}! (+{pts})", killer.head_col)
+        streak_tag = ""
+        if killer.kills == 2:
+            streak_tag = " [DOUBLE!]"
+        elif killer.kills == 3:
+            streak_tag = " [TRIPLE!]"
+        elif killer.kills >= 4:
+            streak_tag = " [RAMPAGE!]"
+        arena.log(f"☠ {killer.name} KO'd {victim.name}! +{pts}{streak_tag}", killer.head_col)
     else:
         arena.log(f"☠ {victim.name} {reason}", (255, 115, 125))
 
@@ -1210,9 +1448,15 @@ def _kill_snake(arena: Arena, victim: Snake, killer: Optional[Snake], reason: st
 def _eat_at(arena: Arena, s: Snake, pos: Pos) -> None:
     if pos in arena.foods:
         f = arena.foods.pop(pos)
+        if s.combo_timer > 0:
+            s.combo = min(5, s.combo + 1)
+        else:
+            s.combo = 1
+        s.combo_timer = 20
         mult = 2 if s.has("double") else 1
         turbo_bonus = 5 if s.has("turbo") else 0
-        s.score += (f.points + turbo_bonus) * mult
+        combo_bonus = (s.combo - 1) * 5
+        s.score += (f.points + turbo_bonus + combo_bonus) * mult
         s.grow_pending += f.growth
         s.eats += 1
         arena.burst(pos, f.color, 3)
@@ -1257,11 +1501,15 @@ def step_arena(arena: Arena) -> None:
                         s.effects = {"shield": 28}
                         arena.log(f"↻ {s.name} respawned!", s.head_col)
 
-    # Tick active status effects & pull magnetized food
+    # Tick active status effects, combo timers & pull magnetized food
     for s in arena.snakes:
         if not s.alive:
             continue
         s.survived_ticks += 1
+        if s.combo_timer > 0:
+            s.combo_timer -= 1
+            if s.combo_timer == 0:
+                s.combo = 0
         for eff in list(s.effects.keys()):
             s.effects[eff] -= 1
             if s.effects[eff] <= 0:
@@ -1273,7 +1521,13 @@ def step_arena(arena: Arena) -> None:
                     dx = 0 if fp[0] == hx else (1 if hx > fp[0] else -1)
                     dy = 0 if fp[1] == hy else (1 if hy > fp[1] else -1)
                     cand = (fp[0] + dx, fp[1]) if abs(hx - fp[0]) >= abs(hy - fp[1]) else (fp[0], fp[1] + dy)
-                    if 0 <= cand[0] < arena.w and 0 <= cand[1] < arena.h and cand not in arena.foods:
+                    if (
+                        0 <= cand[0] < arena.w
+                        and 0 <= cand[1] < arena.h
+                        and cand not in arena.foods
+                        and cand not in arena.obstacles
+                        and cand not in arena.storm_cells
+                    ):
                         item = arena.foods.pop(fp)
                         item.pos = cand
                         arena.foods[cand] = item
@@ -1330,8 +1584,8 @@ def step_arena(arena: Arena) -> None:
         moved_ok: List[Tuple[Snake, Pos]] = []
 
         for s, nxt in movers:
-            if nxt is None:
-                if s.has("shield"):
+            if nxt is None or nxt in arena.storm_cells:
+                if s.has("shield") and nxt not in arena.storm_cells:
                     # Shield bounces snake along a safe turn instead of dying!
                     s.effects.pop("shield", None)
                     arena.burst(s.head, (75, 245, 255), 4)
@@ -1341,10 +1595,24 @@ def step_arena(arena: Arena) -> None:
                         moved_ok.append((s, nxt))
                         arena.log(f"◈ {s.name}'s shield deflected wall!", (75, 245, 255))
                         continue
-                to_die.append((s, None, "hit the arena wall"))
+                to_die.append((s, None, "consumed by Storm" if (nxt is not None and nxt in arena.storm_cells) else "hit the arena wall"))
                 continue
 
             if not s.has("ghost"):
+                # Map obstacle collision
+                if nxt in arena.obstacles:
+                    if s.has("shield"):
+                        s.effects.pop("shield", None)
+                        arena.burst(nxt, (75, 245, 255), 4)
+                        alt = arena.safe_dirs(s)
+                        if alt:
+                            s.direction, nxt = alt[0]
+                            moved_ok.append((s, nxt))
+                            arena.log(f"◈ {s.name}'s shield deflected pillar!", (75, 245, 255))
+                            continue
+                    to_die.append((s, None, "smashed into a neon wall"))
+                    continue
+
                 # Head-on collision with another snake
                 rivals_here = [r for r in dest_counts.get(nxt, []) if r.sid != s.sid and not r.has("ghost")]
                 if rivals_here:
@@ -1396,32 +1664,57 @@ def step_arena(arena: Arena) -> None:
     run_move_phase(0)
     run_move_phase(1)
 
-    # Replenish apples, golden fruits & powerups
+    # Track Last Survivor & Shrinking Sudden Death Storm (guarantees dramatic all-dead finish!)
     alive_snakes = [s for s in arena.snakes if s.alive]
-    want_apples = max(4, min(14, len(alive_snakes) + 3))
+    if arena.game_mode == "elimination":
+        if len(arena.snakes) > 1 and len(alive_snakes) == 1:
+            if arena.last_survivor is None:
+                arena.last_survivor = alive_snakes[0]
+                arena.last_survivor.score += 100
+                arena.log(f"★ {arena.last_survivor.name} LAST SURVIVOR (+100)!", (255, 225, 75))
+            arena.solo_ticks += 1
+
+        if arena.storm_enabled and len(alive_snakes) > 0:
+            trigger_storm = (arena.solo_ticks >= 90) or (arena.tick_num >= 360)
+            if trigger_storm:
+                interval = 14 if arena.solo_ticks >= 90 else 24
+                if (arena.tick_num % interval) == 0:
+                    if arena.advance_storm():
+                        if arena.storm_ring == 1:
+                            arena.log("✹ SUDDEN DEATH! Storm walls closing!", (255, 75, 130))
+                        # Any snake whose head was swallowed by the new storm ring dies immediately
+                        for s in list(alive_snakes):
+                            if s.alive and s.head in arena.storm_cells:
+                                _kill_snake(arena, s, None, "swallowed by Storm")
+                        alive_snakes = [s for s in arena.snakes if s.alive]
+
+    # Replenish apples, golden fruits & powerups
+    want_apples = max(3, min(14, len(alive_snakes) + 3))
     cur_apples = sum(1 for f in arena.foods.values() if f.kind == "apple")
     while cur_apples < want_apples:
+        before = len(arena.foods)
         arena.spawn_food("apple")
+        if len(arena.foods) == before:
+            break
         cur_apples += 1
 
-    if random.random() < 0.025 and sum(1 for f in arena.foods.values() if f.kind == "golden") < 2:
+    if random.random() < 0.028 and sum(1 for f in arena.foods.values() if f.kind == "golden") < 2:
         arena.spawn_food("golden")
 
     if arena.powerup_mode != "off":
         max_pu = 5 if arena.powerup_mode == "chaos" else 3
-        chance = 0.095 if arena.powerup_mode == "chaos" else 0.036
+        chance = 0.095 if arena.powerup_mode == "chaos" else 0.038
         if len(arena.powerups) < max_pu and random.random() < chance:
             arena.spawn_powerup()
 
-    # Check round completion
+    # Check round completion — plays until ALL snakes die in elimination mode!
     if arena.game_mode == "elimination":
-        total = len(arena.snakes)
-        if (total > 1 and len(alive_snakes) <= 1) or (total == 1 and len(alive_snakes) == 0):
+        if len(alive_snakes) == 0:
             arena.round_over = True
-            if len(alive_snakes) == 1:
-                arena.winner = alive_snakes[0]
+            if arena.last_survivor is not None:
+                arena.winner = arena.last_survivor
             else:
-                arena.winner = max(arena.snakes, key=lambda s: (s.score, s.survived_ticks))
+                arena.winner = max(arena.snakes, key=lambda s: (s.survived_ticks, s.score))
     else:
         if arena.tick_num >= arena.endless_limit:
             arena.round_over = True
@@ -1458,6 +1751,7 @@ def render_game(
     round_num: int,
     ai_wins: Dict[str, int],
     rematch_cd: Optional[float] = None,
+    spotlight_sid: Optional[int] = None,
 ) -> str:
     cols, rows = shutil.get_terminal_size((110, 32))
     gw, gh = arena.w, arena.h
@@ -1465,32 +1759,45 @@ def render_game(
     if sidebar_w < 24:
         sidebar_w = 0
 
-    # Build 2D cell grid of (glyph_2char, fg_rgb, bg_rgb)
     # Pre-index snake segments & particles for O(1) lookup
     seg_map: Dict[Pos, Tuple[Snake, int]] = {}
     for s in arena.snakes:
         if not s.alive:
             continue
         for idx, pos in enumerate(s.body):
-            # Prioritize heads over bodies on overlap (e.g. Ghost phase)
             if pos not in seg_map or idx == 0:
                 seg_map[pos] = (s, idx)
 
     part_map: Dict[Pos, Particle] = {p.pos: p for p in arena.particles}
+    spot_snake = next((s for s in arena.snakes if s.sid == spotlight_sid and s.alive), None)
 
     t_pulse = 0.5 + 0.5 * math.sin(arena.tick_num * 0.45)
-    border_col: RGB = (55, 215, 245) if arena.wrap else (95, 115, 225)
+    if arena.storm_ring > 0:
+        border_col: RGB = blend((220, 35, 95), (255, 110, 165), t_pulse)
+    elif arena.wrap:
+        border_col = (55, 215, 245)
+    else:
+        border_col = (95, 115, 225)
     if any(s.alive and s.has("frozen") for s in arena.snakes):
-        border_col = blend(border_col, (140, 225, 255), 0.55)
+        border_col = blend(border_col, (140, 225, 255), 0.50)
 
     # Top title bar
     mode_tag = "AI SPECTATOR" if cfg.watch_only else "PLAYER + AI"
-    wall_tag = "WRAP" if arena.wrap else "WALLS"
+    map_tag = arena.map_key.upper()
     alive_cnt = sum(1 for s in arena.snakes if s.alive)
-    status_mid = "  PAUSED  " if paused else f"  {mode_tag} │ {wall_tag} │ {speed_mult:.1f}x │ Alive {alive_cnt}/{len(arena.snakes)} │ Rd #{round_num} "
+    storm_tag = f" │ STORM R{arena.storm_ring}" if arena.storm_ring > 0 else (" │ SOLO FINALE" if (alive_cnt == 1 and len(arena.snakes) > 1) else "")
+    human_sn = next((s for s in arena.snakes if s.is_human), None)
+    you_tag = ""
+    if human_sn is not None:
+        if human_sn.alive:
+            next_d = human_sn.input_queue[0] if human_sn.input_queue else human_sn.direction
+            you_tag = f" │ YOU:{DIR_GLYPH[next_d].strip()} {human_sn.score}"
+        else:
+            you_tag = " │ YOU:☠"
+    status_mid = "  PAUSED  " if paused else f"  {mode_tag}{you_tag} │ {map_tag} │ {speed_mult:.1f}x │ Alive {alive_cnt}/{len(arena.snakes)} │ Rd #{round_num}{storm_tag} "
     header = (
         f"{bg((16, 22, 38))}{fg((80, 245, 255))}{BOLD} ✦ NEON SNAKE ARENA {RESET}"
-        f"{bg((16, 22, 38))}{fg((190, 215, 240))}{status_mid}"
+        f"{bg((16, 22, 38))}{fg((255, 130, 175) if arena.storm_ring > 0 else (190, 215, 240))}{status_mid}"
     )
     pad_hdr = max(0, cols - (20 + len(status_mid)))
     header += f"{bg((16, 22, 38))}{' ' * pad_hdr}{RESET}"
@@ -1513,26 +1820,39 @@ def render_game(
 
         ranked = sorted(arena.snakes, key=lambda x: (x.alive, x.score, len(x.body)), reverse=True)
         for rank_i, sn in enumerate(ranked[:10], 1):
-            st_icon = "●" if sn.alive else "☠"
-            col_dot = sn.head_col if sn.alive else (105, 110, 125)
-            badges = "".join(POWERUP_BY_KEY[e].badge for e in ("shield", "ghost", "turbo", "magnet", "double") if sn.has(e))
+            is_spot = (spot_snake is not None and sn.sid == spot_snake.sid)
+            is_crown = (arena.last_survivor is not None and sn.sid == arena.last_survivor.sid)
+            st_icon = "★" if is_crown else ("▶" if is_spot else ("●" if sn.alive else "☠"))
+            col_dot = (255, 225, 75) if is_crown else (sn.head_col if sn.alive else (105, 110, 125))
+            badges = "".join(POWERUP_BY_KEY[e].badge for e in ("revive", "shield", "ghost", "turbo", "magnet", "double") if sn.has(e))
             if sn.has("frozen"):
                 badges += "✻"
             name_cut = sn.name[:11]
             info = f" {st_icon} {name_cut:<11} {sn.score:>4} L{len(sn.body):<2}"
-            extra = f" {badges}" if badges else ""
-            # Keep exact visible width safe
+            extra = f" {badges}" if badges else (f" ×{sn.combo}" if sn.combo >= 2 else "")
             vis = len(info) + len(extra)
             if vis > inner_w:
                 extra = ""
                 vis = len(info)
-            col_txt = (235, 245, 255) if sn.alive else (110, 118, 138)
+            col_txt = (255, 240, 170) if is_spot else ((235, 245, 255) if sn.alive else (110, 118, 138))
             if sn.is_human and sn.alive:
                 col_txt = (120, 255, 185)
             s_row(f"{fg(col_dot)} {st_icon} {fg(col_txt)}{name_cut:<11} {fg((255, 220, 110))}{sn.score:>4} {fg((145, 180, 215))}L{len(sn.body):<2}{fg((140, 245, 255))}{extra}", vis)
 
-        # Tournament AI win tally in watch mode (or multi-round play)
-        if ai_wins:
+        # Live AI Inspector card (Tab to cycle!)
+        if spot_snake is not None and len(side_lines) < gh - 4:
+            s_row(f"{fg((55, 75, 115))}{'─' * inner_w}{RESET}", inner_w)
+            ihdr = f" INSPECT: {spot_snake.name}"
+            s_row(f"{BOLD}{fg(spot_snake.head_col)}{ihdr[:inner_w]}{RESET}", min(len(ihdr), inner_w))
+            brain_txt = " Human Player" if spot_snake.is_human else f" {AI_BY_KEY[spot_snake.ai_key].name} ({spot_snake.ai_key})"
+            s_row(f"{fg((180, 215, 245))}{brain_txt[:inner_w]}", min(len(brain_txt), inner_w))
+            stat_txt = f" K:{spot_snake.kills} Eats:{spot_snake.eats} Combo:×{max(1, spot_snake.combo)}"
+            s_row(f"{fg((240, 215, 125))}{stat_txt[:inner_w]}", min(len(stat_txt), inner_w))
+            eff_str = " ".join(f"{POWERUP_BY_KEY[k].badge}{v}" for k, v in spot_snake.effects.items() if k in POWERUP_BY_KEY)
+            if eff_str:
+                e_line = f" FX: {eff_str}"
+                s_row(f"{fg((140, 245, 255))}{e_line[:inner_w]}", min(len(e_line), inner_w))
+        elif ai_wins and len(side_lines) < gh - 4:
             s_row(f"{fg((55, 75, 115))}{'─' * inner_w}{RESET}", inner_w)
             tw_hdr = " TOP AI WINS"
             s_row(f"{BOLD}{fg((255, 215, 90))}{tw_hdr}{RESET}", len(tw_hdr))
@@ -1542,21 +1862,23 @@ def render_game(
                 line_t = f"  ★ {lbl[:inner_w - 9]:<{inner_w - 9}} {wc:>2}W"
                 s_row(f"{fg((240, 215, 125))}{line_t}", len(line_t))
 
-        # Powerup legend
-        s_row(f"{fg((55, 75, 115))}{'─' * inner_w}{RESET}", inner_w)
-        p_hdr = " POWERUPS"
-        s_row(f"{BOLD}{fg((255, 145, 235))}{p_hdr}{RESET}", len(p_hdr))
-        pairs = [
-            ("»»Turbo", "◈ Shield"),
-            ("◌ Ghost", "◎ Magnet"),
-            ("✻ Frost", "2×Score"),
-            ("✂ Trim",  "✹ Bomb"),
-            ("✦ Feast", "◆ Gold"),
-        ]
-        for left_p, right_p in pairs:
-            if len(side_lines) < gh - 4:
-                txt = f" {left_p:<10} {right_p}"
-                s_row(f"{fg((185, 205, 230))}{txt[:inner_w]}", min(len(txt), inner_w))
+        # Powerup quick legend
+        if len(side_lines) < gh - 5:
+            s_row(f"{fg((55, 75, 115))}{'─' * inner_w}{RESET}", inner_w)
+            p_hdr = " POWERUPS (13)"
+            s_row(f"{BOLD}{fg((255, 145, 235))}{p_hdr}{RESET}", len(p_hdr))
+            pairs = [
+                ("»»Turbo",  "◈ Shield"),
+                ("◌ Ghost",  "◎ Magnet"),
+                ("✻ Frost",  "♥ Phoenix"),
+                ("↗ Laser",  "⇄ Scrambl"),
+                ("✹ Bomb",   "2×Score"),
+                ("✂ Trim",   "✦ Feast"),
+            ]
+            for left_p, right_p in pairs:
+                if len(side_lines) < gh - 3:
+                    txt = f" {left_p:<10} {right_p}"
+                    s_row(f"{fg((185, 205, 230))}{txt[:inner_w]}", min(len(txt), inner_w))
 
         # Live feed
         if len(side_lines) < gh - 1:
@@ -1589,7 +1911,11 @@ def render_game(
             cell_fg = (200, 200, 200)
             cell_bg = f_bg
 
-            if pos in seg_map:
+            if pos in arena.storm_cells:
+                cell_bg = (38, 10, 28)
+                cell_fg = blend((195, 35, 95), (255, 85, 145), t_pulse if ((x + y + arena.tick_num) & 1) == 0 else 0.25)
+                glyph = "▓▓"
+            elif pos in seg_map:
                 sn, idx = seg_map[pos]
                 n_len = max(1, len(sn.body) - 1)
                 frac = idx / n_len
@@ -1601,21 +1927,27 @@ def render_game(
                     cell_bg = f_bg
                     glyph = "◌ " if idx == 0 else "░░"
                 elif idx == 0:
-                    # Bright glowing directional head
                     cell_bg = base_c
                     cell_fg = (12, 16, 26)
-                    if sn.has("shield"):
+                    if spot_snake is not None and sn.sid == spot_snake.sid:
+                        cell_bg = blend(base_c, (255, 255, 255), 0.55 * t_pulse)
+                    elif sn.has("shield"):
                         cell_bg = blend(base_c, (140, 250, 255), 0.45)
                     elif sn.has("turbo"):
                         cell_bg = blend(base_c, (255, 240, 120), 0.45)
-                    glyph = DIR_GLYPH[sn.direction]
+                    elif sn.has("revive"):
+                        cell_bg = blend(base_c, (255, 150, 205), 0.42)
+                    glyph = "★ " if (arena.last_survivor is not None and sn.sid == arena.last_survivor.sid) else DIR_GLYPH[sn.direction]
                 else:
-                    # Sleek rounded neon body segments with subtle powerup accents
                     if sn.has("shield") and idx % 2 == 1:
                         cell_fg = (180, 250, 255)
                         cell_bg = scale_rgb(base_c, 0.85)
                         glyph = "▪ "
-                    elif sn.has("double") and (idx + arena.tick_num) % 3 == 0:
+                    elif sn.has("revive") and idx % 3 == 1:
+                        cell_fg = (255, 170, 210)
+                        cell_bg = base_c
+                        glyph = "♥ "
+                    elif (sn.has("double") or sn.combo >= 3) and (idx + arena.tick_num) % 3 == 0:
                         cell_fg = (255, 245, 130)
                         cell_bg = base_c
                         glyph = "· "
@@ -1623,6 +1955,15 @@ def render_game(
                         cell_bg = base_c
                         cell_fg = scale_rgb(base_c, 0.55)
                         glyph = "  " if idx < len(sn.body) - 1 else "▫ "
+            elif pos in arena.obstacles:
+                cell_bg = (30, 44, 78)
+                cell_fg = (75, 125, 215)
+                glyph = "▓▓"
+            elif pos in arena.portals:
+                _, pcol, pgl = arena.portals[pos]
+                cell_fg = blend(pcol, (255, 255, 255), 0.45 * t_pulse)
+                cell_bg = blend(f_bg, pcol, 0.25 + 0.15 * t_pulse)
+                glyph = pgl
             elif pos in arena.powerups:
                 pu = arena.powerups[pos]
                 cell_fg = blend(pu.pdef.color, (255, 255, 255), 0.35 * t_pulse)
@@ -1662,28 +2003,36 @@ def render_game(
     out.append(bot_border + ((" " + side_lines[-1]) if side_lines else "") + "\033[K\n")
 
     # Bottom control footer
-    if cfg.watch_only:
-        foot = " [Space] Pause  [+/-] Speed  [r] Next Round  [v] Auto-Rematch:" + ("ON" if cfg.auto_rematch else "OFF") + "  [m] Lobby  [q] Quit"
+    human_dead = (not cfg.watch_only) and (not any(s.is_human and s.alive for s in arena.snakes)) and (not arena.round_over)
+    if human_dead:
+        foot = " ☠ YOU DIED — Watching remaining AI snakes battle to the end!  [r] Instant Rematch  [+/-] Speed  [Tab] Inspect  [q] Quit"
+    elif cfg.watch_only:
+        foot = " [Space] Pause  [+/-] Speed  [Tab] Inspect AI  [r] Next Rd  [v] Auto:" + ("ON" if cfg.auto_rematch else "OFF") + "  [m] Lobby  [q] Quit"
     else:
-        foot = " [WASD/Arrows] Steer  [Space] Pause  [+/-] Speed  [r] Restart  [m] Lobby  [q] Quit"
-    out.append(f"{bg((16, 22, 38))}{fg((155, 185, 220))}{foot[:cols].ljust(cols)}{RESET}")
+        foot = " [WASD/Arrows] Steer  [Space] Pause  [+/-] Speed  [Tab] Inspect  [r] Restart  [m] Lobby  [q] Quit"
+    out.append(f"{bg((16, 22, 38))}{fg((255, 165, 165) if human_dead else (155, 185, 220))}{foot[:cols].ljust(cols)}{RESET}")
 
-    # Centered Round-Over Podium Overlay
+    # Centered Round-Over Top-3 Podium Overlay
     if arena.round_over and arena.winner is not None:
         w_sn = arena.winner
         ai_lbl = "HUMAN PLAYER" if w_sn.is_human else f"{AI_BY_KEY[w_sn.ai_key].name} ({w_sn.ai_key})"
-        box_w = min(gw * 2 - 2, 48)
-        top_r = max(3, (gh - 8) // 2 + 2)
-        left_c = max(3, (gw * 2 - box_w) // 2 + 2)
+        top3 = sorted(arena.snakes, key=lambda x: (x.sid == w_sn.sid, x.survived_ticks, x.score), reverse=True)[:3]
+        box_w = min(gw * 2 - 2, 54)
         cd_msg = f"Next round in {rematch_cd:.1f}s..." if (rematch_cd is not None and rematch_cd > 0) else "[Enter/r] Rematch  [m] Lobby  [q] Quit"
-        podium_lines = [
-            ("★ ROUND COMPLETE ★", (255, 220, 75), True),
-            (f"Winner: {w_sn.name}", w_sn.head_col, True),
-            (f"Brain:  {ai_lbl}", (185, 220, 255), False),
-            (f"Score: {w_sn.score}   Kills: {w_sn.kills}   Peak Len: {w_sn.peak_len}", (225, 235, 245), False),
+        podium_lines: List[Tuple[str, RGB, bool]] = [
+            ("★ ALL SNAKES ELIMINATED — FINAL PODIUM ★", (255, 220, 75), True),
+            (f"Last Survivor: {w_sn.name}  [{ai_lbl}]", w_sn.head_col, True),
             ("", (100, 100, 100), False),
-            (cd_msg, (130, 235, 210), False),
         ]
+        medals = ("1st", "2nd", "3rd")
+        for mi, sn in enumerate(top3):
+            mcol: RGB = (255, 225, 85) if mi == 0 else ((205, 220, 240) if mi == 1 else (235, 160, 105))
+            podium_lines.append((f"{medals[mi]} {sn.name:<12}  {sn.score:>5} pts  K:{sn.kills}  MaxL:{sn.peak_len}", mcol, mi == 0))
+        podium_lines.append(("", (100, 100, 100), False))
+        podium_lines.append((cd_msg, (130, 235, 210), False))
+
+        top_r = max(3, (gh - len(podium_lines) - 2) // 2 + 2)
+        left_c = max(3, (gw * 2 - box_w) // 2 + 2)
         ov: List[str] = []
         ov.append(f"\033[{top_r};{left_c}H{bg((18, 26, 46))}{fg((255, 215, 80))}╭{'─' * (box_w - 2)}╮{RESET}")
         for i, (txt, col, is_b) in enumerate(podium_lines, 1):
@@ -1725,14 +2074,16 @@ def render_lobby(cfg: MatchConfig, cursor: int, roster_open: bool, roster_slot: 
         )
     )
     items = [
-        ("Game Mode",       "AI SPECTATOR (Watch Only)" if cfg.watch_only else "PLAY (Human vs AI)"),
+        ("Game Mode",       "AI SPECTATOR (Watch Till All Die)" if cfg.watch_only else "PLAY (Human vs AI)"),
         ("AI Snakes",       f"{cfg.num_bots} AI snake(s)" + (" (min 2 in Watch)" if cfg.watch_only else " (0–9)")),
         ("AI Roster",       preset_label),
         ("Edit Bot Slots",  "Customize each bot's AI brain individually ->"),
+        ("Arena Map",       MAP_LABELS.get(cfg.map_key, cfg.map_key)),
         ("Arena Walls",     "Wrap-Around Portals" if cfg.wrap else "Solid Neon Walls"),
-        ("Powerups",        cfg.powerup_mode.upper()),
+        ("Sudden Death",    "ON (Shrinking Storm Finale)" if cfg.storm_enabled else "OFF (Pure Survival)"),
+        ("Powerups",        f"{cfg.powerup_mode.upper()} (13 Powerups)"),
         ("Game Speed",      f"{cfg.speed_name.upper()} ({SPEED_TPS[cfg.speed_name]:.1f} tps)"),
-        ("Match Rules",     "Last Snake Standing" if cfg.game_mode == "elimination" else "Endless Respawn (60s)"),
+        ("Match Rules",     "Fight Till All Die" if cfg.game_mode == "elimination" else "Endless Respawn (60s)"),
         ("▶ START MATCH",   "Launch straight into the Neon Arena!"),
     ]
 
@@ -1747,37 +2098,134 @@ def render_lobby(cfg: MatchConfig, cursor: int, roster_open: bool, roster_slot: 
             out.append(f"    {fg(lcol)}{label:<16}{RESET}  {fg((220, 230, 245))}{val}{RESET}\033[K\n")
 
     out.append(f"\n{fg((60, 85, 130))}{'─' * cols}{RESET}\n")
-    out.append(f" {fg((135, 175, 215))}[↑↓] Navigate   [←→/Space] Change Option   [Enter] Start / Edit   [q] Quit{RESET}\n")
+    out.append(f" {fg((135, 175, 215))}[↑↓/WS] Navigate   [←→/AD/Space/Enter] Change Option   [Enter on START] Play   [q] Quit{RESET}\n")
     out.append(f" {fg((110, 140, 175))}20 AI Brains: " + ", ".join(a.key for a in AI_REGISTRY[:10]) + "\n")
     out.append(f"               " + ", ".join(a.key for a in AI_REGISTRY[10:]) + f"{RESET}\n")
     return "".join(out)
 
 
 # =============================================================================
-# Non-Blocking Terminal Input
+# Bulletproof Non-Blocking Terminal Input (CSI, SS3, Modified & Kitty CSI-u)
 # =============================================================================
 
-def read_key_nonblocking() -> Optional[str]:
+_INPUT_BUF = bytearray()
+
+_KITTY_KEYMAP: Dict[int, str] = {
+    27: "ESC",
+    13: "\r",
+    10: "\n",
+    9: "\t",
+    32: " ",
+    57350: "LEFT",
+    57351: "RIGHT",
+    57352: "UP",
+    57353: "DOWN",
+}
+
+
+def _fill_input_buf(timeout: float = 0.0) -> None:
     if not sys.stdin.isatty():
-        return None
-    if not select.select([sys.stdin], [], [], 0.0)[0]:
-        return None
-    ch = os.read(sys.stdin.fileno(), 1)
-    if not ch:
-        return None
-    if ch == b"\x1b":
-        if select.select([sys.stdin], [], [], 0.015)[0]:
-            seq = os.read(sys.stdin.fileno(), 2)
-            if seq == b"[A":
+        return
+    fd = sys.stdin.fileno()
+    if select.select([fd], [], [], timeout)[0]:
+        try:
+            chunk = os.read(fd, 128)
+            if chunk:
+                _INPUT_BUF.extend(chunk)
+        except OSError:
+            pass
+
+
+def read_key_nonblocking() -> Optional[str]:
+    _fill_input_buf(0.0)
+    while _INPUT_BUF:
+        b0 = _INPUT_BUF[0]
+        if b0 != 0x1B:
+            # Handle UTF-8 or single ASCII byte cleanly
+            del _INPUT_BUF[0]
+            if b0 < 0x80:
+                return chr(b0)
+            continue
+
+        # Escape sequence: wait briefly if only ESC has arrived so far
+        if len(_INPUT_BUF) == 1:
+            _fill_input_buf(0.018)
+        if len(_INPUT_BUF) == 1:
+            del _INPUT_BUF[0]
+            return "ESC"
+
+        b1 = _INPUT_BUF[1]
+        # SS3 application cursor keys: ESC O A/B/C/D
+        if b1 == ord("O"):
+            if len(_INPUT_BUF) < 3:
+                _fill_input_buf(0.015)
+            if len(_INPUT_BUF) >= 3:
+                b2 = _INPUT_BUF[2]
+                del _INPUT_BUF[:3]
+                if b2 == ord("A"):
+                    return "UP"
+                if b2 == ord("B"):
+                    return "DOWN"
+                if b2 == ord("C"):
+                    return "RIGHT"
+                if b2 == ord("D"):
+                    return "LEFT"
+                continue
+            del _INPUT_BUF[:2]
+            continue
+
+        # CSI sequences: ESC [ <params> <final byte 0x40..0x7E>
+        if b1 == ord("["):
+            if len(_INPUT_BUF) < 3:
+                _fill_input_buf(0.015)
+            end_i = -1
+            for i in range(2, min(len(_INPUT_BUF), 24)):
+                if 0x40 <= _INPUT_BUF[i] <= 0x7E:
+                    end_i = i
+                    break
+            if end_i == -1:
+                _fill_input_buf(0.015)
+                for i in range(2, min(len(_INPUT_BUF), 24)):
+                    if 0x40 <= _INPUT_BUF[i] <= 0x7E:
+                        end_i = i
+                        break
+            if end_i == -1:
+                del _INPUT_BUF[:2]
+                continue
+
+            params = _INPUT_BUF[2:end_i].decode("ascii", errors="ignore")
+            final = chr(_INPUT_BUF[end_i])
+            del _INPUT_BUF[: end_i + 1]
+
+            # Ignore Kitty key-release events (event type :3)
+            if ":3" in params:
+                continue
+
+            if final == "A":
                 return "UP"
-            if seq == b"[B":
+            if final == "B":
                 return "DOWN"
-            if seq == b"[C":
+            if final == "C":
                 return "RIGHT"
-            if seq == b"[D":
+            if final == "D":
                 return "LEFT"
+            if final == "u":
+                # Kitty keyboard protocol: CSI <codepoint>[:alt][;<mods>[:event]] u
+                cp_str = params.split(";")[0].split(":")[0]
+                if cp_str.isdigit():
+                    cp = int(cp_str)
+                    if cp in _KITTY_KEYMAP:
+                        return _KITTY_KEYMAP[cp]
+                    if 32 <= cp <= 126:
+                        return chr(cp)
+            # Unknown CSI (e.g. focus in/out ESC[I / ESC[O) — consume silently
+            continue
+
+        # Lone ESC followed by another key (Alt+key or fast ESC+key)
+        del _INPUT_BUF[0]
         return "ESC"
-    return ch.decode("utf-8", errors="ignore")
+
+    return None
 
 
 # =============================================================================
@@ -1800,9 +2248,13 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--list-ais", action="store_true",
                    help="List all 20 available AI types and exit.")
     p.add_argument("--list-powerups", action="store_true",
-                   help="List all 9 powerups and exit.")
+                   help="List all 13 powerups and exit.")
+    p.add_argument("--map", choices=MAP_KEYS, default="open",
+                   help="Arena map layout: open, pillars, cross, fortress, portals, or random (default: open).")
     p.add_argument("--wrap", action="store_true",
                    help="Enable wrap-around portal walls.")
+    p.add_argument("--no-storm", action="store_true",
+                   help="Disable Sudden Death shrinking storm walls in solo finale / late game.")
     p.add_argument("--powerups", choices=("normal", "chaos", "off"), default="normal",
                    help="Powerup frequency (default: normal).")
     p.add_argument("--speed", choices=("chill", "normal", "fast", "insane"), default="normal",
@@ -1845,7 +2297,9 @@ def main() -> int:
         watch_only=watch,
         num_bots=num_bots,
         ai_preset=args.ais,
+        map_key=args.map,
         wrap=args.wrap,
+        storm_enabled=not args.no_storm,
         powerup_mode=args.powerups,
         speed_name=args.speed,
         game_mode=args.mode,
@@ -1884,11 +2338,12 @@ def main() -> int:
             old_termios = termios.tcgetattr(stdin_fd)
             tty.setcbreak(stdin_fd)
         if is_tty:
-            sys.stdout.write("\033[?1049h\033[?25l\033[2J\033[H")
+            # Enter alt-screen, hide cursor, reset application cursor keys (DECCKM off)
+            sys.stdout.write("\033[?1049h\033[?25l\033[?1l\033[2J\033[H")
             sys.stdout.flush()
 
         in_lobby = not (args.watch or args.quick or args.ticks > 0)
-        lobby_cursor = 8
+        lobby_cursor = 10
         roster_open = False
         roster_slot = 0
 
@@ -1897,10 +2352,13 @@ def main() -> int:
         paused = False
         arena: Optional[Arena] = None
         round_over_at: Optional[float] = None
+        spotlight_sid: Optional[int] = None
         total_ticks = 0
+        dirty = True
+        last_cd_render = 0.0
 
         def start_round(new_round_num: int) -> None:
-            nonlocal arena, paused, round_over_at, round_num
+            nonlocal arena, paused, round_over_at, round_num, spotlight_sid, dirty
             round_num = new_round_num
             ts = shutil.get_terminal_size((110, 32))
             gw, gh, _ = compute_board_dims(ts.columns, ts.lines)
@@ -1909,6 +2367,8 @@ def main() -> int:
             arena = create_arena(cfg, gw, gh)
             paused = False
             round_over_at = None
+            spotlight_sid = None
+            dirty = True
             if is_tty:
                 sys.stdout.write("\033[2J\033[H")
 
@@ -1920,6 +2380,7 @@ def main() -> int:
         while running:
             if resized:
                 resized = False
+                dirty = True
                 if is_tty:
                     sys.stdout.write("\033[2J\033[H")
 
@@ -1928,6 +2389,7 @@ def main() -> int:
                 key = read_key_nonblocking()
                 if key is None:
                     break
+                dirty = True
 
                 if in_lobby:
                     if key in ("q", "Q", "\x03"):
@@ -1939,24 +2401,24 @@ def main() -> int:
                             roster_open = False
                             cfg.ai_preset = "custom"
                             if key in ("\r", "\n"):
-                                lobby_cursor = 8
-                        elif key in ("UP", "k", "K"):
+                                lobby_cursor = 10
+                        elif key in ("UP", "k", "K", "w", "W"):
                             roster_slot = (roster_slot - 1) % n_slots
-                        elif key in ("DOWN", "j", "J"):
+                        elif key in ("DOWN", "j", "J", "s", "S"):
                             roster_slot = (roster_slot + 1) % n_slots
-                        elif key in ("LEFT", "h", "H", "RIGHT", "l", "L"):
-                            step = 1 if key in ("RIGHT", "l", "L") else -1
+                        elif key in ("LEFT", "h", "H", "a", "A", "RIGHT", "l", "L", "d", "D"):
+                            step = 1 if key in ("RIGHT", "l", "L", "d", "D") else -1
                             cur_k = cfg.custom_ais[roster_slot]
                             cur_i = next((i for i, a in enumerate(AI_REGISTRY) if a.key == cur_k), 0)
                             cfg.custom_ais[roster_slot] = AI_REGISTRY[(cur_i + step) % len(AI_REGISTRY)].key
                         continue
 
-                    if key in ("UP", "k", "K"):
-                        lobby_cursor = (lobby_cursor - 1) % 9
-                    elif key in ("DOWN", "j", "J"):
-                        lobby_cursor = (lobby_cursor + 1) % 9
-                    elif key in ("LEFT", "h", "H", "RIGHT", "l", "L", " "):
-                        delta = -1 if key in ("LEFT", "h", "H") else 1
+                    if key in ("UP", "k", "K", "w", "W"):
+                        lobby_cursor = (lobby_cursor - 1) % 11
+                    elif key in ("DOWN", "j", "J", "s", "S"):
+                        lobby_cursor = (lobby_cursor + 1) % 11
+                    elif key in ("LEFT", "h", "H", "a", "A", "RIGHT", "l", "L", "d", "D", " ", "\r", "\n"):
+                        delta = -1 if key in ("LEFT", "h", "H", "a", "A") else 1
                         if lobby_cursor == 0:
                             cfg.watch_only = not cfg.watch_only
                             if cfg.watch_only and cfg.num_bots < 2:
@@ -1965,31 +2427,33 @@ def main() -> int:
                             lo = 2 if cfg.watch_only else 0
                             cfg.num_bots = max(lo, min(9, cfg.num_bots + delta))
                         elif lobby_cursor == 2:
-                            ci = preset_cycle.index(cfg.ai_preset) if cfg.ai_preset in preset_cycle else 0
-                            cfg.ai_preset = preset_cycle[(ci + delta) % len(preset_cycle)]
+                            if key in ("\r", "\n") and cfg.ai_preset == "custom":
+                                if cfg.num_bots < 1:
+                                    cfg.num_bots = 1
+                                roster_open = True
+                                roster_slot = 0
+                            else:
+                                ci = preset_cycle.index(cfg.ai_preset) if cfg.ai_preset in preset_cycle else 0
+                                cfg.ai_preset = preset_cycle[(ci + delta) % len(preset_cycle)]
                         elif lobby_cursor == 3:
                             if cfg.num_bots < 1:
                                 cfg.num_bots = 1
                             roster_open = True
                             roster_slot = 0
                         elif lobby_cursor == 4:
-                            cfg.wrap = not cfg.wrap
+                            mi = MAP_KEYS.index(cfg.map_key) if cfg.map_key in MAP_KEYS else 0
+                            cfg.map_key = MAP_KEYS[(mi + delta) % len(MAP_KEYS)]
                         elif lobby_cursor == 5:
-                            cfg.powerup_mode = powerup_cycle[(powerup_cycle.index(cfg.powerup_mode) + delta) % len(powerup_cycle)]
+                            cfg.wrap = not cfg.wrap
                         elif lobby_cursor == 6:
-                            cfg.speed_name = speed_cycle[(speed_cycle.index(cfg.speed_name) + delta) % len(speed_cycle)]
+                            cfg.storm_enabled = not cfg.storm_enabled
                         elif lobby_cursor == 7:
+                            cfg.powerup_mode = powerup_cycle[(powerup_cycle.index(cfg.powerup_mode) + delta) % len(powerup_cycle)]
+                        elif lobby_cursor == 8:
+                            cfg.speed_name = speed_cycle[(speed_cycle.index(cfg.speed_name) + delta) % len(speed_cycle)]
+                        elif lobby_cursor == 9:
                             cfg.game_mode = mode_cycle[(mode_cycle.index(cfg.game_mode) + delta) % len(mode_cycle)]
-                        elif lobby_cursor == 8 and key == " ":
-                            in_lobby = False
-                            start_round(1)
-                    elif key in ("\r", "\n"):
-                        if lobby_cursor == 3 or (lobby_cursor == 2 and cfg.ai_preset == "custom"):
-                            if cfg.num_bots < 1:
-                                cfg.num_bots = 1
-                            roster_open = True
-                            roster_slot = 0
-                        else:
+                        elif lobby_cursor == 10 and key in ("\r", "\n", " "):
                             in_lobby = False
                             start_round(1)
                     continue
@@ -2002,6 +2466,15 @@ def main() -> int:
                     in_lobby = True
                     roster_open = False
                     break
+                elif key == "\t" and arena is not None:
+                    alive_ids = [s.sid for s in arena.snakes if s.alive]
+                    if not alive_ids:
+                        spotlight_sid = None
+                    elif spotlight_sid not in alive_ids:
+                        spotlight_sid = alive_ids[0]
+                    else:
+                        nxt_i = alive_ids.index(spotlight_sid) + 1
+                        spotlight_sid = alive_ids[nxt_i] if nxt_i < len(alive_ids) else None
                 elif key in ("r", "R") or (arena is not None and arena.round_over and key in ("\r", "\n")):
                     start_round(round_num + 1)
                     break
@@ -2014,26 +2487,31 @@ def main() -> int:
                     speed_idx = max(0, speed_idx - 1)
                 elif key in ("v", "V"):
                     cfg.auto_rematch = not cfg.auto_rematch
-                elif arena is not None and not cfg.watch_only:
-                    human = next((s for s in arena.snakes if s.is_human and s.alive), None)
-                    if human is not None:
-                        if key in ("UP", "w", "W", "k", "K"):
-                            human.queue_dir(UP)
-                        elif key in ("DOWN", "s", "S", "j", "J"):
-                            human.queue_dir(DOWN)
-                        elif key in ("LEFT", "a", "A", "h", "H"):
-                            human.queue_dir(LEFT)
-                        elif key in ("RIGHT", "d", "D", "l", "L"):
-                            human.queue_dir(RIGHT)
+                elif arena is not None:
+                    if cfg.watch_only:
+                        if key in ("UP", "DOWN", "LEFT", "RIGHT", "w", "W", "a", "A", "s", "S", "d", "D"):
+                            arena.log("Watch mode — press [m] -> PLAY to steer!", (255, 215, 110))
+                    else:
+                        human = next((s for s in arena.snakes if s.is_human and s.alive), None)
+                        if human is not None:
+                            if key in ("UP", "w", "W", "k", "K"):
+                                human.queue_dir(UP)
+                            elif key in ("DOWN", "s", "S", "j", "J"):
+                                human.queue_dir(DOWN)
+                            elif key in ("LEFT", "a", "A", "h", "H"):
+                                human.queue_dir(LEFT)
+                            elif key in ("RIGHT", "d", "D", "l", "L"):
+                                human.queue_dir(RIGHT)
 
             if not running:
                 break
 
             if in_lobby:
-                if is_tty:
+                if is_tty and dirty:
                     sys.stdout.write(render_lobby(cfg, lobby_cursor, roster_open, roster_slot))
                     sys.stdout.flush()
-                time.sleep(0.03)
+                    dirty = False
+                time.sleep(0.012)
                 continue
 
             assert arena is not None
@@ -2042,7 +2520,6 @@ def main() -> int:
             tick_dt = 1.0 / max(1.0, tps)
 
             if args.ticks > 0:
-                # Headless / fixed-tick fast execution mode
                 step_arena(arena)
                 total_ticks += 1
                 if arena.round_over:
@@ -2056,6 +2533,7 @@ def main() -> int:
             if not paused and not arena.round_over and (now - last_tick) >= tick_dt:
                 last_tick = now
                 step_arena(arena)
+                dirty = True
                 if arena.round_over:
                     round_over_at = now
                     if arena.winner is not None:
@@ -2072,13 +2550,17 @@ def main() -> int:
                         start_round(round_num + 1)
                         last_tick = now
                         continue
+                    if (now - last_cd_render) >= 0.1:
+                        last_cd_render = now
+                        dirty = True
 
-            if is_tty:
-                frame = render_game(arena, cfg, speed_mults[speed_idx], paused, round_num, ai_wins, rematch_cd)
+            if is_tty and dirty:
+                frame = render_game(arena, cfg, speed_mults[speed_idx], paused, round_num, ai_wins, rematch_cd, spotlight_sid)
                 sys.stdout.write(frame)
                 sys.stdout.flush()
+                dirty = False
 
-            time.sleep(0.014)
+            time.sleep(0.008)
 
     finally:
         if old_termios is not None and stdin_fd >= 0:
