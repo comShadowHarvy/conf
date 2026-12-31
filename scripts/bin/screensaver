@@ -1869,6 +1869,637 @@ class ClockScene(Scene):
 
 
 # =============================================================================
+# Scene 17: 4D Rotating Hypercube (Tesseract)
+# =============================================================================
+
+class TesseractScene(Scene):
+    key = "tesseract"
+    title = "4D Tesseract"
+    description = "True 4D rotating hypercube projected through 3D into glowing neon lines"
+
+    def reset(self) -> None:
+        self.canvas = PixelCanvas(self.w, self.h)
+        # 16 hypercube vertices in {-1, +1}^4
+        self.verts = [
+            (x, y, z, w)
+            for x in (-1.0, 1.0)
+            for y in (-1.0, 1.0)
+            for z in (-1.0, 1.0)
+            for w in (-1.0, 1.0)
+        ]
+        # 32 edges connecting vertices differing in exactly 1 coordinate
+        self.edges: List[Tuple[int, int, int]] = []
+        for i in range(16):
+            for j in range(i + 1, 16):
+                diff = sum(1 for a, b in zip(self.verts[i], self.verts[j]) if a != b)
+                if diff == 1:
+                    # 0 = inner cube, 1 = outer cube, 2 = 4D connecting strut
+                    kind = 2 if self.verts[i][3] != self.verts[j][3] else (0 if self.verts[i][3] < 0 else 1)
+                    self.edges.append((i, j, kind))
+        self.t = 0.0
+
+    def step(self, dt: float) -> None:
+        self.t += dt
+
+    def render_lines(self) -> List[str]:
+        self.canvas.clear((4, 6, 15))
+        t = self.t
+        pw, ph = self.canvas.pw, self.canvas.ph
+        cx, cy = pw * 0.5, ph * 0.5
+        scale = min(pw * 0.44, ph * 0.46)
+
+        # Smooth 4D rotations in XW, YZ, and XY planes
+        c1, s1 = math.cos(t * 0.72), math.sin(t * 0.72)
+        c2, s2 = math.cos(t * 0.48), math.sin(t * 0.48)
+        c3, s3 = math.cos(t * 0.31), math.sin(t * 0.31)
+
+        proj: List[Tuple[int, int, float]] = []
+        for x, y, z, w in self.verts:
+            # XW rotation
+            x, w = x * c1 - w * s1, x * s1 + w * c1
+            # YZ rotation
+            y, z = y * c2 - z * s2, y * s2 + z * c2
+            # XY rotation
+            x, y = x * c3 - y * s3, x * s3 + y * c3
+            # 4D -> 3D perspective
+            w_persp = 1.0 / (2.8 - w)
+            x3, y3, z3 = x * w_persp, y * w_persp, z * w_persp
+            # 3D -> 2D perspective
+            z_persp = 1.0 / (2.2 - z3)
+            sx = int(cx + x3 * z_persp * scale * 2.2)
+            sy = int(cy + y3 * z_persp * scale * 2.2)
+            proj.append((sx, sy, z3))
+
+        base_h = (t * 0.04) % 1.0
+        for i, j, kind in self.edges:
+            x0, y0, z0 = proj[i]
+            x1, y1, z1 = proj[j]
+            depth = clamp(((z0 + z1) * 0.5 + 0.9) / 1.8, 0.25, 1.0)
+            hue = (base_h + (0.0 if kind == 1 else (0.33 if kind == 0 else 0.62))) % 1.0
+            col = hsv_to_rgb(hue, 0.85, depth)
+            self.canvas.draw_line(x0, y0, x1, y1, col)
+
+        # Bright vertex nodes
+        for sx, sy, _ in proj:
+            self.canvas.set_px(sx, sy, (240, 250, 255))
+
+        return self.canvas.to_lines()
+
+
+# =============================================================================
+# Scene 18: Northern Lights (Aurora Borealis over Starlit Pines)
+# =============================================================================
+
+class AuroraScene(Scene):
+    key = "aurora"
+    title = "Aurora Borealis"
+    description = "Shimmering emerald & violet Northern Lights dancing over a pine ridge"
+
+    def reset(self) -> None:
+        self.canvas = PixelCanvas(self.w, self.h)
+        pw, ph = self.canvas.pw, self.canvas.ph
+        self.t = 0.0
+        # Sculpt a distant pine-covered mountain horizon in the lower ~22%
+        self.horizon = []
+        base_y = int(ph * 0.78)
+        for x in range(pw):
+            hill = math.sin(x * 0.045) * (ph * 0.07) + math.sin(x * 0.12 + 1.3) * (ph * 0.035)
+            pine = (x % 3 == 0) * random.randint(1, 3)
+            self.horizon.append(int(clamp(base_y + hill - pine, ph * 0.62, ph - 2)))
+        self.stars = [
+            (random.randrange(pw), random.randrange(max(1, int(ph * 0.70))), random.uniform(0.0, math.tau))
+            for _ in range(max(25, (pw * ph) // 90))
+        ]
+
+    def step(self, dt: float) -> None:
+        self.t += dt
+
+    def render_lines(self) -> List[str]:
+        t = self.t
+        pw, ph = self.canvas.pw, self.canvas.ph
+        px = self.canvas.pixels
+        sin = math.sin
+        cos = math.cos
+
+        # Precompute curtain spine & intensity per column
+        band1_y = [ph * (0.28 + 0.11 * sin(x * 0.055 + t * 0.55) + 0.05 * cos(x * 0.11 - t * 0.35)) for x in range(pw)]
+        band2_y = [ph * (0.42 + 0.09 * cos(x * 0.042 - t * 0.42) + 0.06 * sin(x * 0.09 + t * 0.28)) for x in range(pw)]
+        shimmer1 = [0.55 + 0.45 * sin(x * 0.19 - t * 1.1) for x in range(pw)]
+        shimmer2 = [0.50 + 0.50 * sin(x * 0.14 + t * 0.85) for x in range(pw)]
+
+        for y in range(ph):
+            prow = px[y]
+            yf = float(y)
+            sky_grad = yf / max(1.0, ph)
+            base_r = int(4 + 8 * sky_grad)
+            base_g = int(8 + 14 * sky_grad)
+            base_b = int(20 + 24 * sky_grad)
+            for x in range(pw):
+                if y >= self.horizon[x]:
+                    prow[x] = (6, 10, 14)
+                    continue
+                r, g, b = base_r, base_g, base_b
+                # Vertical aurora curtain 1 (emerald -> teal -> violet tips above spine)
+                d1 = band1_y[x] - yf
+                if -4.0 <= d1 <= ph * 0.34:
+                    f1 = (1.0 - max(0.0, d1) / (ph * 0.34)) * (1.0 if d1 >= 0 else max(0.0, 1.0 + d1 / 4.0))
+                    a1 = (f1 ** 1.35) * shimmer1[x]
+                    top_mix = clamp(d1 / (ph * 0.25), 0.0, 1.0)
+                    r += int((20 + 135 * top_mix) * a1)
+                    g += int((235 - 155 * top_mix) * a1)
+                    b += int((140 + 95 * top_mix) * a1)
+
+                # Vertical aurora curtain 2 (cyan -> magenta)
+                d2 = band2_y[x] - yf
+                if -3.0 <= d2 <= ph * 0.26:
+                    f2 = (1.0 - max(0.0, d2) / (ph * 0.26)) * (1.0 if d2 >= 0 else max(0.0, 1.0 + d2 / 3.0))
+                    a2 = (f2 ** 1.5) * shimmer2[x] * 0.72
+                    r += int(95 * a2)
+                    g += int(175 * a2)
+                    b += int(235 * a2)
+
+                prow[x] = (min(255, r), min(255, g), min(255, b))
+
+        # Twinkling stars in upper sky
+        for sx, sy, ph_s in self.stars:
+            if sy < self.horizon[sx]:
+                tw = 0.4 + 0.6 * (0.5 + 0.5 * sin(t * 2.0 + ph_s))
+                r0, g0, b0 = px[sy][sx]
+                add = int(170 * tw)
+                px[sy][sx] = (min(255, r0 + add), min(255, g0 + add), min(255, b0 + int(200 * tw)))
+
+        return self.canvas.to_lines()
+
+
+# =============================================================================
+# Scene 19: Moonlit Ocean Waves
+# =============================================================================
+
+class OceanScene(Scene):
+    key = "ocean"
+    title = "Moonlit Ocean"
+    description = "Rolling twilight ocean swells with shimmering moonlight reflection"
+
+    def reset(self) -> None:
+        self.canvas = PixelCanvas(self.w, self.h)
+        pw, ph = self.canvas.pw, self.canvas.ph
+        self.t = 0.0
+        self.horizon = int(ph * 0.42)
+        self.moon_x = pw * 0.52
+        self.moon_y = ph * 0.19
+        self.moon_r = max(3.0, min(pw, ph) * 0.11)
+        self.stars = [
+            (random.randrange(pw), random.randrange(max(1, self.horizon - 1)), random.uniform(0.0, math.tau))
+            for _ in range(max(22, (pw * self.horizon) // 55))
+        ]
+
+    def step(self, dt: float) -> None:
+        self.t += dt
+
+    def render_lines(self) -> List[str]:
+        t = self.t
+        pw, ph = self.canvas.pw, self.canvas.ph
+        px = self.canvas.pixels
+        hz = self.horizon
+        mx, my, mr = self.moon_x, self.moon_y, self.moon_r
+        sin = math.sin
+
+        # Night sky + glowing moon
+        for y in range(hz):
+            prow = px[y]
+            f = y / max(1.0, hz)
+            sr = int(6 + 18 * f)
+            sg = int(10 + 24 * f)
+            sb = int(28 + 46 * f)
+            for x in range(pw):
+                d = math.hypot((x - mx) * 0.92, (y - my) * 1.05)
+                if d <= mr:
+                    shade = clamp(1.0 - (d / mr) * 0.25, 0.7, 1.0)
+                    prow[x] = (int(248 * shade), int(244 * shade), int(222 * shade))
+                elif d <= mr * 2.6:
+                    halo = (1.0 - (d - mr) / (mr * 1.6)) ** 2
+                    prow[x] = (
+                        min(255, sr + int(95 * halo)),
+                        min(255, sg + int(105 * halo)),
+                        min(255, sb + int(135 * halo)),
+                    )
+                else:
+                    prow[x] = (sr, sg, sb)
+
+        for sx, sy, ps in self.stars:
+            if math.hypot(sx - mx, sy - my) > mr * 1.4:
+                tw = 0.45 + 0.55 * (0.5 + 0.5 * sin(t * 1.8 + ps))
+                px[sy][sx] = (int(180 * tw), int(200 * tw), int(245 * tw))
+
+        # Rolling ocean swells + dancing moonlight glitter column
+        for y in range(hz, ph):
+            prow = px[y]
+            depth = (y - hz) / max(1.0, ph - hz)  # 0 near horizon -> 1 near viewer
+            freq = 0.08 + (1.0 - depth) * 0.14
+            wave_speed = 1.4 + depth * 1.6
+            spread = mr * (0.8 + depth * 2.4)
+            for x in range(pw):
+                w1 = sin(x * freq + t * wave_speed + y * 0.35)
+                w2 = sin(x * (freq * 1.7) - t * (wave_speed * 0.75) + y * 0.6)
+                crest = (w1 + w2) * 0.5  # [-1, 1]
+                r = int(6 + 10 * depth + max(0.0, crest) * 18)
+                g = int(22 + 34 * depth + max(0.0, crest) * 42)
+                b = int(52 + 65 * depth + max(0.0, crest) * 58)
+
+                # Moonlight reflection shimmer
+                dx = abs(x - mx + sin(y * 0.55 - t * 2.2) * (1.5 + depth * 3.0))
+                if dx < spread:
+                    ref = (1.0 - dx / spread) ** 1.5
+                    sparkle = clamp((crest + 0.35) * 1.2, 0.0, 1.0)
+                    glint = ref * sparkle
+                    r = min(255, r + int(225 * glint))
+                    g = min(255, g + int(218 * glint))
+                    b = min(255, b + int(175 * glint))
+                prow[x] = (r, g, b)
+
+        return self.canvas.to_lines()
+
+
+# =============================================================================
+# Scene 20: Rotating Spiral Galaxy
+# =============================================================================
+
+class GalaxyScene(Scene):
+    key = "galaxy"
+    title = "Spiral Galaxy"
+    description = "Hundreds of stars orbiting a golden core along glowing spiral arms"
+
+    def reset(self) -> None:
+        self.t = 0.0
+        n_stars = max(180, min(480, (self.w * self.h) // 9))
+        arms = 3
+        self.stars: List[Tuple[float, float, float, float, str]] = []
+        for i in range(n_stars):
+            r = (random.random() ** 0.72)  # denser toward galactic core
+            arm = i % arms
+            base_angle = (arm / arms) * math.tau + r * 3.4 + random.gauss(0.0, 0.24 + 0.22 * r)
+            ang_vel = 0.55 / (0.18 + r)  # Keplerian differential rotation
+            # Warm gold core -> cyan/violet arms -> deep blue rim
+            hue = (0.11 if r < 0.22 else (0.56 + (r - 0.22) * 0.34)) % 1.0
+            ch = "★" if (r < 0.14 or random.random() < 0.06) else ("•" if random.random() < 0.45 else "·")
+            self.stars.append((r, base_angle, ang_vel, hue, ch))
+
+    def step(self, dt: float) -> None:
+        self.t += dt
+
+    def render_lines(self) -> List[str]:
+        ch_grid = [[" "] * self.w for _ in range(self.h)]
+        col_grid: List[List[Optional[RGB]]] = [[None] * self.w for _ in range(self.h)]
+        cx, cy = self.w * 0.5, self.h * 0.5
+        rx = self.w * 0.46
+        ry = self.h * 0.44
+        tilt = 0.58  # tilted elliptical disk perspective
+
+        for r, ang0, vel, hue, ch in self.stars:
+            ang = ang0 + self.t * vel * 0.35
+            sx = int(cx + math.cos(ang) * r * rx)
+            sy = int(cy + math.sin(ang) * r * ry * tilt)
+            if 0 <= sx < self.w and 0 <= sy < self.h:
+                bright = clamp(1.05 - r * 0.55, 0.35, 1.0)
+                sat = 0.35 if r < 0.16 else 0.78
+                ch_grid[sy][sx] = ch
+                col_grid[sy][sx] = hsv_to_rgb(hue, sat, bright)
+
+        # Glowing galactic nucleus
+        icx, icy = int(cx), int(cy)
+        if 0 <= icx < self.w and 0 <= icy < self.h:
+            ch_grid[icy][icx] = "✦"
+            col_grid[icy][icx] = (255, 245, 210)
+
+        lines: List[str] = []
+        for y in range(self.h):
+            parts: List[str] = []
+            prev: Optional[RGB] = None
+            for x in range(self.w):
+                c = col_grid[y][x]
+                if c is None:
+                    if prev is not None:
+                        parts.append("\033[0m")
+                        prev = None
+                    parts.append(" ")
+                else:
+                    if c != prev:
+                        parts.append(f"\033[38;2;{c[0]};{c[1]};{c[2]}m")
+                        prev = c
+                    parts.append(ch_grid[y][x])
+            parts.append("\033[0m")
+            lines.append("".join(parts))
+        return lines
+
+
+# =============================================================================
+# Scene 21: CRT Oscilloscope Lissajous Harmonograph
+# =============================================================================
+
+class LissajousScene(Scene):
+    key = "lissajous"
+    title = "CRT Lissajous"
+    description = "Glowing phosphor oscilloscope harmonic curves with persistence trails"
+
+    def reset(self) -> None:
+        self.canvas = PixelCanvas(self.w, self.h)
+        self.t = 0.0
+        self.ratios = [(3, 2), (5, 4), (4, 3), (5, 3), (7, 5), (3, 4)]
+        self.ratio_idx = 0
+        self.phase = 0.0
+        self.switch_t = 0.0
+
+    def step(self, dt: float) -> None:
+        self.t += dt
+        self.phase += dt * 0.65
+        self.switch_t += dt
+        if self.switch_t >= 12.0:
+            self.switch_t = 0.0
+            self.ratio_idx = (self.ratio_idx + 1) % len(self.ratios)
+
+    def render_lines(self) -> List[str]:
+        pw, ph = self.canvas.pw, self.canvas.ph
+        # Decay previous phosphor frame instead of hard clear -> authentic CRT trail!
+        px = self.canvas.pixels
+        for y in range(ph):
+            prow = px[y]
+            for x in range(pw):
+                r, g, b = prow[x]
+                prow[x] = (int(r * 0.72), int(g * 0.78), int(b * 0.76))
+
+        # Faint oscilloscope reticle grid
+        mid_x, mid_y = pw // 2, ph // 2
+        for x in range(0, pw, 4):
+            self.canvas.add_px(x, mid_y, (4, 18, 14))
+        for y in range(0, ph, 4):
+            self.canvas.add_px(mid_x, y, (4, 18, 14))
+
+        fx, fy = self.ratios[self.ratio_idx]
+        amp_x = pw * 0.42
+        amp_y = ph * 0.42
+        hue = (0.38 + self.t * 0.03) % 1.0
+        steps = 220
+        prev_pt: Optional[Tuple[int, int]] = None
+        for i in range(steps + 1):
+            u = (i / steps) * math.tau
+            x = int(mid_x + math.sin(fx * u + self.phase) * amp_x)
+            y = int(mid_y + math.sin(fy * u) * amp_y)
+            col = hsv_to_rgb((hue + (i / steps) * 0.22) % 1.0, 0.85, 0.95)
+            if prev_pt is not None:
+                self.canvas.draw_line(prev_pt[0], prev_pt[1], x, y, col)
+            prev_pt = (x, y)
+
+        return self.canvas.to_lines()
+
+
+# =============================================================================
+# Scene 22: Retro 80s Synthwave / Outrun Horizon Grid
+# =============================================================================
+
+class SynthwaveScene(Scene):
+    key = "synthwave"
+    title = "Synthwave Grid"
+    description = "80s outrun neon sunset sun & scrolling perspective wireframe grid"
+
+    def reset(self) -> None:
+        self.canvas = PixelCanvas(self.w, self.h)
+        pw, ph = self.canvas.pw, self.canvas.ph
+        self.t = 0.0
+        self.hz = int(ph * 0.54)
+        self.sun_r = max(5.0, min(pw * 0.20, ph * 0.26))
+        self.mountains = []
+        for x in range(pw):
+            m = abs(math.sin(x * 0.045 + 0.5)) * (ph * 0.14) + abs(math.sin(x * 0.11)) * (ph * 0.06)
+            # Dip near center so the retro sun shines cleanly between peaks
+            center_dip = 1.0 - 0.72 * math.exp(-((x - pw * 0.5) / max(1.0, pw * 0.18)) ** 2)
+            self.mountains.append(int(self.hz - m * center_dip))
+
+    def step(self, dt: float) -> None:
+        self.t += dt
+
+    def render_lines(self) -> List[str]:
+        t = self.t
+        pw, ph = self.canvas.pw, self.canvas.ph
+        px = self.canvas.pixels
+        hz = self.hz
+        cx = pw * 0.5
+        sun_cy = hz - self.sun_r * 0.35
+        sun_r = self.sun_r
+
+        # Upper sky + striped outrun sun + silhouette mountains
+        for y in range(hz):
+            prow = px[y]
+            f = y / max(1.0, hz)
+            sky_r = int(14 + 78 * (f ** 1.6))
+            sky_g = int(4 + 14 * (f ** 1.8))
+            sky_b = int(38 + 68 * f)
+            for x in range(pw):
+                if y >= self.mountains[x]:
+                    # Dark violet mountain with glowing magenta ridge edge
+                    if y == self.mountains[x]:
+                        prow[x] = (230, 55, 195)
+                    else:
+                        prow[x] = (14, 6, 30)
+                    continue
+                d = math.hypot((x - cx) * 0.85, (y - sun_cy) * 1.1)
+                if d <= sun_r:
+                    sf = clamp((y - (sun_cy - sun_r)) / (2.0 * sun_r), 0.0, 1.0)
+                    # Classic horizontal scanline cutouts in lower half of sun
+                    if sf > 0.48 and ((y - int(t * 2)) % 3 == 0):
+                        prow[x] = (sky_r, sky_g, sky_b)
+                    else:
+                        prow[x] = (255, int(230 - 185 * sf), int(65 + 95 * sf))
+                else:
+                    prow[x] = (sky_r, sky_g, sky_b)
+
+        # Lower perspective scrolling wireframe grid
+        scroll = (t * 1.8) % 1.0
+        for y in range(hz, ph):
+            prow = px[y]
+            dy = (y - hz + 0.6) / max(1.0, ph - hz)  # 0 at horizon -> 1 at bottom
+            z = 1.0 / (dy + 0.06)
+            h_line = abs(((z * 0.55 + scroll) % 1.0) - 0.5) < (0.045 + 0.03 * dy)
+            glow = clamp(0.35 + 0.65 * dy, 0.2, 1.0)
+            for x in range(pw):
+                wx = ((x - cx) / max(1.0, pw * 0.22)) * z
+                v_line = abs(((wx + 100.0) % 1.0) - 0.5) < (0.035 + 0.025 * dy)
+                if h_line or v_line:
+                    if h_line and v_line:
+                        prow[x] = (120, 250, 255)
+                    elif v_line:
+                        prow[x] = (int(45 * glow), int(220 * glow), int(255 * glow))
+                    else:
+                        prow[x] = (int(255 * glow), int(45 * glow), int(185 * glow))
+                else:
+                    prow[x] = (int(12 + 16 * (1.0 - dy)), 4, int(26 + 24 * (1.0 - dy)))
+
+        # Bright horizon laser line
+        if 0 <= hz < ph:
+            for x in range(pw):
+                px[hz][x] = (255, 105, 225)
+
+        return self.canvas.to_lines()
+
+
+# =============================================================================
+# Scene 23: Multi-Ant Langton's Ant Colony
+# =============================================================================
+
+class AntsScene(Scene):
+    key = "ants"
+    title = "Langton's Ants"
+    description = "Four colorful Langton's ants building fractals & infinite highways"
+
+    def reset(self) -> None:
+        self.canvas = PixelCanvas(self.w, self.h)
+        pw, ph = self.canvas.pw, self.canvas.ph
+        self.pw, self.ph = pw, ph
+        self.board: List[List[int]] = [[0] * pw for _ in range(ph)]
+        base_h = random.random()
+        # 4 distinct state colors (0 = dark background, 1..4 = ant colors)
+        self.colors: List[RGB] = [(6, 8, 16)] + [hsv_to_rgb((base_h + i * 0.22) % 1.0, 0.85, 0.92) for i in range(4)]
+        # Each ant: [x, y, dir (0..3), color_id (1..4)]
+        self.ants = [
+            [pw // 3, ph // 3, random.randrange(4), 1],
+            [2 * pw // 3, ph // 3, random.randrange(4), 2],
+            [pw // 3, 2 * ph // 3, random.randrange(4), 3],
+            [2 * pw // 3, 2 * ph // 3, random.randrange(4), 4],
+        ]
+        self.steps_done = 0
+
+    def step(self, dt: float) -> None:
+        # Advance smoothly (~18 steps per frame per ant -> mesmerizing symmetry growth!)
+        pw, ph = self.pw, self.ph
+        board = self.board
+        for _ in range(18):
+            for ant in self.ants:
+                ax, ay, adir, cid = ant
+                cell = board[ay][ax]
+                if cell == 0:
+                    adir = (adir + 1) % 4
+                    board[ay][ax] = cid
+                else:
+                    adir = (adir - 1) % 4
+                    board[ay][ax] = 0
+                dx, dy = _DIRS[adir]
+                ant[0] = (ax + dx) % pw
+                ant[1] = (ay + dy) % ph
+                ant[2] = adir
+            self.steps_done += 1
+        if self.steps_done > pw * ph * 4:
+            self.reset()
+
+    def render_lines(self) -> List[str]:
+        px = self.canvas.pixels
+        cols = self.colors
+        board = self.board
+        for y in range(self.ph):
+            brow = board[y]
+            prow = px[y]
+            for x in range(self.pw):
+                prow[x] = cols[brow[x]]
+        for ax, ay, _, _ in self.ants:
+            px[ay][ax] = (255, 255, 255)
+        return self.canvas.to_lines()
+
+
+# =============================================================================
+# Scene 24: Phosphor Sonar / Radar Sweep
+# =============================================================================
+
+class RadarScene(Scene):
+    key = "radar"
+    title = "Phosphor Radar"
+    description = "Rotating emerald sonar/air-traffic sweep with glowing fading blips"
+
+    def reset(self) -> None:
+        self.canvas = PixelCanvas(self.w, self.h)
+        pw, ph = self.canvas.pw, self.canvas.ph
+        self.cx = pw * 0.5
+        self.cy = ph * 0.5
+        self.radius = max(8.0, min(pw * 0.45, ph * 0.46))
+        self.angle = 0.0
+        # Moving targets: [x, y, vx, vy, brightness]
+        self.blips: List[List[float]] = []
+        for _ in range(10):
+            r = random.uniform(self.radius * 0.18, self.radius * 0.88)
+            a = random.uniform(0.0, math.tau)
+            self.blips.append([
+                self.cx + math.cos(a) * r,
+                self.cy + math.sin(a) * r,
+                random.uniform(-2.2, 2.2),
+                random.uniform(-1.8, 1.8),
+                random.uniform(0.2, 0.9),
+            ])
+
+    def step(self, dt: float) -> None:
+        prev_ang = self.angle
+        self.angle = (self.angle + dt * 1.45) % math.tau
+        for b in self.blips:
+            b[0] += b[2] * dt
+            b[1] += b[3] * dt
+            # Keep inside radar circle
+            dx, dy = b[0] - self.cx, b[1] - self.cy
+            if math.hypot(dx, dy) > self.radius * 0.92:
+                b[2] = -b[2]
+                b[3] = -b[3]
+            # Brighten when the radar sweep beam crosses the blip!
+            bang = math.atan2(dy, dx) % math.tau
+            diff = (self.angle - bang) % math.tau
+            if diff < 0.25:
+                b[4] = 1.0
+            else:
+                b[4] = max(0.05, b[4] - dt * 0.32)
+
+    def render_lines(self) -> List[str]:
+        pw, ph = self.canvas.pw, self.canvas.ph
+        px = self.canvas.pixels
+        cx, cy, rad = self.cx, self.cy, self.radius
+        ang = self.angle
+        atan2 = math.atan2
+        hypot = math.hypot
+        tau = math.tau
+
+        for y in range(ph):
+            prow = px[y]
+            dy = y - cy
+            for x in range(pw):
+                dx = x - cx
+                d = hypot(dx, dy)
+                if d > rad + 1.0:
+                    prow[x] = (2, 7, 5)
+                    continue
+                # Concentric range rings & crosshairs
+                ring = (abs(d - rad) < 0.85) or (abs(d - rad * 0.66) < 0.6) or (abs(d - rad * 0.33) < 0.6)
+                cross = (abs(dx) < 0.6 or abs(dy) < 0.6) and d <= rad
+                # Angular distance behind rotating sweep beam
+                pa = atan2(dy, dx) % tau
+                trail = (ang - pa) % tau
+                sweep = clamp(1.0 - trail / 1.35, 0.0, 1.0) ** 2.2 if trail < 1.35 else 0.0
+                g = int(14 + 215 * sweep)
+                r = int(4 + 45 * (sweep ** 3))
+                b = int(8 + 65 * sweep)
+                if ring:
+                    g = min(255, g + 75)
+                    b = min(255, b + 25)
+                elif cross:
+                    g = min(255, g + 42)
+                prow[x] = (r, g, b)
+
+        # Glowing target blips
+        for bx, by, _, _, bright in self.blips:
+            ix, iy = int(bx), int(by)
+            c: RGB = (int(160 * bright), int(255 * bright), int(140 * bright))
+            for ox, oy in ((0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)):
+                if ox == 0 and oy == 0:
+                    self.canvas.set_px(ix, iy, c)
+                else:
+                    self.canvas.add_px(ix + ox, iy + oy, (c[0] // 2, c[1] // 2, c[2] // 2))
+
+        return self.canvas.to_lines()
+
+
+# =============================================================================
 # Scene Registry & Engine
 # =============================================================================
 
@@ -1889,22 +2520,39 @@ SCENES = [
     NeonRainScene,
     MazeScene,
     ClockScene,
+    TesseractScene,
+    AuroraScene,
+    OceanScene,
+    GalaxyScene,
+    LissajousScene,
+    SynthwaveScene,
+    AntsScene,
+    RadarScene,
 ]
 SCENE_BY_KEY = {cls.key: idx for idx, cls in enumerate(SCENES)}
+
+
+def _picker_layout(cols: int) -> Tuple[int, int]:
+    num_cols = 3 if cols >= 112 else (2 if cols >= 76 else 1)
+    per_col = (len(SCENES) + num_cols - 1) // num_cols
+    return num_cols, per_col
 
 
 def render_scene_picker(selected: int) -> str:
     cols, rows = shutil.get_terminal_size((100, 30))
     total = len(SCENES)
-    num_cols = 2 if cols >= 82 else 1
-    per_col = (total + num_cols - 1) // num_cols
+    num_cols, per_col = _picker_layout(cols)
 
     out = ["\033[H\033[2J"]
     out.append(f" \033[1;36m✦ SCREENSAVER — Choose Scene ({total} available)\033[0m  \033[90m[↑↓←→] Move  [Enter] Select  [Esc/g] Cancel\033[0m\n")
     out.append("\033[90m" + "─" * cols + "\033[0m\n")
 
-    col_w = max(38, (cols - 4) // num_cols)
-    for r in range(per_col):
+    max_rows = min(per_col, max(6, rows - 5))
+    row_of_sel = selected % per_col
+    row_offset = max(0, min(per_col - max_rows, row_of_sel - max_rows // 2))
+
+    col_w = max(34, (cols - 4) // num_cols)
+    for r in range(row_offset, min(per_col, row_offset + max_rows)):
         line = " "
         for c in range(num_cols):
             idx = c * per_col + r
@@ -2055,8 +2703,7 @@ def main() -> int:
                     break
                 if picker_open:
                     cols_now, _ = shutil.get_terminal_size((100, 30))
-                    n_cols = 2 if cols_now >= 82 else 1
-                    per_col = (len(SCENES) + n_cols - 1) // n_cols
+                    _, per_col = _picker_layout(cols_now)
                     if key in ("q", "Q", "\x03"):
                         running = False
                         break
