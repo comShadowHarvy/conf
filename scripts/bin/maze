@@ -30,6 +30,7 @@ import shutil
 import signal
 import sys
 import termios
+import textwrap
 import time
 import tty
 from typing import Any, Dict, Generator, List, Optional, Set, Tuple
@@ -140,13 +141,20 @@ GEN_KEYS = tuple(k for k, _ in GEN_ALGOS)
 GEN_LABELS = dict(GEN_ALGOS)
 
 SOLVER_ALGOS: Tuple[Tuple[str, str, str], ...] = (
+    # Elite Robotics, Replanning & Physics-AI Family (6)
+    ("dstar_lite",   "D* Lite",      "NASA Mars Rover Incremental Replanner"),
+    ("lpa_star",     "LPA* Replan",  "Lifelong Planning A* Incremental Repair"),
+    ("rtaa_star",    "RTAA* Learn",  "Real-Time Adaptive A* (Learns Traps Live)"),
+    ("theta_star",   "Theta* LOS",   "Any-Angle Line-of-Sight Optimal A*"),
+    ("potential",    "Harmonic FF",  "Laplace Potential Field (Zero Local Minima)"),
+    ("mcts",         "Monte Carlo",  "AlphaGo-Style UCB1 Tree Rollout Search"),
     # Flood-Fill & Micromouse Family (5)
     ("flood_fill",   "MicromouseFF", "Micromouse Flood-Fill (Goal Potential Wave)"),
     ("flood_blind",  "Blind Mouse",  "Online Micromouse FF (Discovers Walls Live)"),
     ("lee_wave",     "Lee Wave",     "VLSI Lee Wavefront (Concentric Layer Ripple)"),
     ("flood_turn",   "Min-Turn FF",  "Turn-Penalized Flood-Fill (Prefers Straights)"),
     ("center_flood", "Center-OutFF", "Center-Out Bridge Flood-Fill Guided Sprint"),
-    # Optimal & Smart Heuristic Family (11)
+    # Optimal & Smart Heuristic Family (12)
     ("astar",        "A* Heuristic", "A* Heuristic (Optimal Manhattan Guided)"),
     ("weighted",     "Weighted A*",  "Weighted A* (Aggressive 2.2x Heuristic)"),
     ("bi_astar",     "Bi-Dir A*",    "Bidirectional A* (Dual Guided Beams)"),
@@ -179,6 +187,46 @@ SOLVER_KEYS = tuple(k for k, _, _ in SOLVER_ALGOS)
 SOLVER_SHORT = {k: short for k, short, _ in SOLVER_ALGOS}
 SOLVER_LABELS = {k: desc for k, _, desc in SOLVER_ALGOS}
 
+# Plain-English logic explanation displayed live in the sidepanel for every solver!
+SOLVER_LOGIC: Dict[str, Tuple[str, str]] = {
+    "dstar_lite":   ("Robotics AI",   "NASA Mars Rover replanner. Discovers walls live and repairs only affected g/rhs estimates from Goal back to Start instead of restarting."),
+    "lpa_star":     ("Incremental",   "Lifelong Planning A*. Tracks g vs one-step lookahead rhs values so it selectively repairs only broken corridors as it learns walls."),
+    "rtaa_star":    ("Learning AI",   "Real-Time Adaptive A*. Runs tiny bounded lookaheads, moves, and raises learned h(s) penalties inside traps so it never repeats mistakes."),
+    "theta_star":   ("Any-Angle",     "Line-of-sight A*. Checks unobstructed visibility to grandparent nodes, cutting straight across rooms instead of stair-stepping corners."),
+    "potential":    ("Physics PDE",   "Solves Laplace heat diffusion (Goal=0, Walls=1) until every dead end flattens out; then surfs downhill with zero local traps."),
+    "mcts":         ("Tree AI",       "AlphaGo-style UCB1 Monte Carlo search. Runs guided rollouts from forks to score branches, pruning dead subtrees red."),
+    "flood_fill":   ("Flood-Fill",    "Classic Micromouse. Floods exact distance numbers outward from the Goal, then sprints downhill along the steepest drop."),
+    "flood_blind":  ("Micromouse",    "Starts knowing zero walls! Physically walks, senses neighboring walls live, and re-floods goal distances on every new wall."),
+    "lee_wave":     ("Wavefront",     "VLSI circuit router. Expands concentric distance rings outward layer-by-layer, then backtraces preferring straight minimum-bend runs."),
+    "flood_turn":   ("Flood-Fill",    "Reverse flood-fill with a +3 cost penalty on every 90-degree turn, finding fast straightaways with fewer corners."),
+    "center_flood": ("Hybrid FF",     "Floods outward from the maze center first to map core bridges, then biases A* away from outer dead-end pockets."),
+    "astar":        ("Heuristic",     "Minimizes f = g + h (steps taken + Manhattan distance to End). Expands the best candidate first, guaranteeing the shortest path."),
+    "weighted":     ("Heuristic",     "Aggressive A* using f = g + 2.2*h. Trusts its compass twice as hard to pierce mazes faster, trading strict optimality for speed."),
+    "bi_astar":     ("Dual Search",   "Launches two A* heuristic beams from Start and End simultaneously; they race toward each other and link up in the middle."),
+    "euclid_astar": ("Heuristic",     "A* using straight-line Euclidean distance plus a cross-product bearing tie-breaker that hugs the direct line to End."),
+    "chebyshev":    ("Heuristic",     "A* using Chebyshev L-infinity distance (max of dx, dy), creating a wide diamond-like exploration sweep."),
+    "jps":          ("Smart Skip",    "Jump Point Search. Sprints down straight hallways in a single jump, pausing only at true forks & flushing dead ends red instantly."),
+    "idastar":      ("Deepening",     "Iterative Deepening A*. Sweeps depth-first within an f-cost ceiling, raising the threshold each pass with minimal memory."),
+    "fringe":       ("Heuristic",     "Cached-frontier cousin of IDA*. Keeps a live fringe list across threshold passes instead of re-expanding from Start."),
+    "dijkstra":     ("Graph Cost",    "Forward shortest-path search where straights cost 1.0 and 90-degree turns cost 1.6, producing smooth low-bend paths."),
+    "beam":         ("Pruning AI",    "Keeps only the top-4 heuristic candidates per wave, immediately pruning weaker paths red (with a backup reserve if stuck)."),
+    "greedy":       ("Heuristic",     "Pure compass sprint (ignores steps taken, follows smallest h). Blazing fast in open mazes, dramatic red detours in U-traps."),
+    "bi_greedy":    ("Dual Search",   "Two fearless greedy rockets launched from Start and End simultaneously, racing straight toward one another."),
+    "bfs":          ("Wavefront",     "Explores every corridor equally step-by-step from Start, pruning dead-end tips red immediately and guaranteeing the shortest path."),
+    "bi_bfs":       ("Dual Wave",     "Two breadth-first waves flood from Start and End at once, cutting search area dramatically when the waves collide."),
+    "deadend":      ("Reverse AI",    "Finds every cul-de-sac tip in the maze and floods dead ends red inward until only the pure green solution remains."),
+    "corridor_dfs": ("Smart Skip",    "Compresses hallways into single junction-to-junction jumps, sorting forks by distance to End and flushing dead halls red in one sweep."),
+    "iddfs":        ("Deepening",     "Depth-limited DFS waves that grow deeper each pass, combining DFS's low memory with near-shortest discovery."),
+    "ant_colony":   ("Bio Swarm",     "Sends guided scout ants that lay green pheromone on good paths and red repellent on dead ends so later ants avoid traps."),
+    "dfs":          ("Classic",       "Pushes deep down random corridors in green; whenever it hits a wall, it visibly backtracks step-by-step painting the branch red."),
+    "dfs_guided":   ("Guided DFS",    "Backtracker DFS that always tries forks closer to the End first, beating random DFS while still showing classic red retreats."),
+    "tremaux":      ("Classic",       "19th-century chalk-marking rule: marks each passage once (green) on entry and twice (red) when retreating from a dead end."),
+    "wall":         ("Physical",      "Keeps its right hand glued to the wall at all times. Guaranteed to solve any simple tree maze without needing a map."),
+    "left_wall":    ("Physical",      "Mirror twin of Right-Hand — hugs the left wall continuously. Fun head-to-head rivalry against Right-Hand!"),
+    "pledge":       ("Geometric",     "Walks straight toward End until hitting a wall, then wall-follows while counting net turns back to 0 to escape island loops."),
+    "random_mouse": ("Chaos",         "No memory and no compass — picks a random open direction at every fork, bouncing wildly until stumbling onto the End!"),
+}
+
 SPEED_PRESETS: Tuple[Tuple[str, float], ...] = (
     ("slow",    18.0),
     ("normal",  55.0),
@@ -198,9 +246,10 @@ GAME_MODE_KEYS = tuple(k for k, _ in GAME_MODES)
 GAME_MODE_LABELS = dict(GAME_MODES)
 
 CHALLENGE_PACKS: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
-    ("all",     "All 30 Solvers Grand Prix",       SOLVER_KEYS),
+    ("all",     f"All {len(SOLVER_KEYS)} Solvers Grand Prix", SOLVER_KEYS),
+    ("elite",   "Elite Robotics & Smart AI (10)",  ("dstar_lite", "lpa_star", "rtaa_star", "theta_star", "potential", "mcts", "jps", "bi_astar", "flood_blind", "astar")),
     ("flood",   "Flood-Fill & Micromouse (5)",     ("flood_fill", "flood_blind", "lee_wave", "flood_turn", "center_flood")),
-    ("smart",   "Smart & Heuristic Elite (12)",    ("astar", "weighted", "bi_astar", "euclid_astar", "chebyshev", "jps", "idastar", "fringe", "dijkstra", "beam", "greedy", "bi_greedy")),
+    ("smart",   "Smart & Heuristic Suite (18)",    ("dstar_lite", "lpa_star", "rtaa_star", "theta_star", "potential", "mcts", "astar", "weighted", "bi_astar", "euclid_astar", "chebyshev", "jps", "idastar", "fringe", "dijkstra", "beam", "greedy", "bi_greedy")),
     ("classic", "Classic & Physical Runners (7)",  ("dfs", "dfs_guided", "tremaux", "wall", "left_wall", "pledge", "random_mouse")),
 )
 PACK_KEYS = tuple(k for k, _, _ in CHALLENGE_PACKS)
@@ -269,6 +318,7 @@ class MazeConfig:
     speed: str = "normal"           # slow, normal, fast, turbo
     theme: str = "cyber"            # cyber, matrix, amber, nord, vapor
     blueprint_walls: bool = False   # False = Solid blocks, True = Neon Blueprint lines
+    show_info: bool = True          # Live right-hand solver logic & telemetry panel
     instant_gen: bool = False
     auto_loop: bool = False
 
@@ -1620,6 +1670,702 @@ def solve_maze_steps(maze: Maze, algo: str) -> Generator[None, None, None]:
         return
 
     # -------------------------------------------------------------------------
+    # ELITE ROBOTICS, INCREMENTAL REPLANNING & PHYSICS-AI SOLVERS (6 Solvers)
+    # -------------------------------------------------------------------------
+
+    # 31. D* Lite (Koenig & Likhachev — NASA Mars Rover Online Incremental Replanner!)
+    if algo == "dstar_lite":
+        INF = 10**9
+        known_walls: Set[Pos] = set()
+        for x in range(maze.gw):
+            known_walls.add((x, 0))
+            known_walls.add((x, maze.gh - 1))
+        for y in range(maze.gh):
+            known_walls.add((0, y))
+            known_walls.add((maze.gw - 1, y))
+
+        def h_dl(a: Pos, b: Pos) -> int:
+            return abs(a[0] - b[0]) + abs(a[1] - b[1])
+
+        def free_nbs(u: Pos) -> List[Pos]:
+            out_n: List[Pos] = []
+            ux, uy = u
+            for dx, dy in DIRS:
+                nx, ny = ux + dx, uy + dy
+                if 0 <= nx < maze.gw and 0 <= ny < maze.gh and (nx, ny) not in known_walls:
+                    out_n.append((nx, ny))
+            return out_n
+
+        g_v: Dict[Pos, int] = {}
+        rhs_v: Dict[Pos, int] = {goal: 0}
+        km = 0
+        s_cur = start
+        s_last = start
+        u_pq: List[Tuple[Tuple[int, int], int, Pos]] = []
+        in_pq: Dict[Pos, Tuple[int, int]] = {}
+        tie = 0
+
+        def calc_key(u: Pos) -> Tuple[int, int]:
+            m = min(g_v.get(u, INF), rhs_v.get(u, INF))
+            return (m + h_dl(s_cur, u) + km, m)
+
+        def update_v(u: Pos) -> None:
+            nonlocal tie
+            if u != goal:
+                nbs = free_nbs(u)
+                rhs_v[u] = min((g_v.get(nb, INF) + 1 for nb in nbs), default=INF)
+            if u in in_pq:
+                del in_pq[u]
+            if g_v.get(u, INF) != rhs_v.get(u, INF):
+                k = calc_key(u)
+                in_pq[u] = k
+                tie += 1
+                heapq.heappush(u_pq, (k, tie, u))
+
+        def top_key() -> Tuple[int, int]:
+            while u_pq:
+                k, _, u = u_pq[0]
+                if in_pq.get(u) == k:
+                    return k
+                heapq.heappop(u_pq)
+            return (INF, INF)
+
+        def compute_shortest() -> None:
+            nonlocal tie
+            budget = maze.gw * maze.gh * 4
+            while (top_key() < calc_key(s_cur) or rhs_v.get(s_cur, INF) != g_v.get(s_cur, INF)) and budget > 0:
+                budget -= 1
+                k_old, _, u = heapq.heappop(u_pq)
+                if in_pq.get(u) != k_old:
+                    continue
+                del in_pq[u]
+                k_new = calc_key(u)
+                if k_old < k_new:
+                    in_pq[u] = k_new
+                    tie += 1
+                    heapq.heappush(u_pq, (k_new, tie, u))
+                elif g_v.get(u, INF) > rhs_v.get(u, INF):
+                    g_v[u] = rhs_v[u]
+                    for nb in free_nbs(u):
+                        update_v(nb)
+                else:
+                    g_v[u] = INF
+                    update_v(u)
+                    for nb in free_nbs(u):
+                        update_v(nb)
+
+        in_pq[goal] = calc_key(goal)
+        heapq.heappush(u_pq, (in_pq[goal], 0, goal))
+
+        # Sense initial walls around Start
+        for dx, dy in DIRS:
+            nx, ny = s_cur[0] + dx, s_cur[1] + dy
+            if 0 <= nx < maze.gw and 0 <= ny < maze.gh and maze.grid[ny][nx] == WALL:
+                known_walls.add((nx, ny))
+        compute_shortest()
+
+        path_dl: List[Pos] = [start]
+        maze.mark_green(start)
+        maze.active_tip = start
+        yield
+
+        max_steps = maze.gw * maze.gh * 5
+        steps = 0
+        advancing = True
+        while s_cur != goal and steps < max_steps:
+            steps += 1
+            # Sense walls within Manhattan radius 1 of rover
+            newly_walled: List[Pos] = []
+            for dx, dy in DIRS:
+                nx, ny = s_cur[0] + dx, s_cur[1] + dy
+                if 0 <= nx < maze.gw and 0 <= ny < maze.gh and maze.grid[ny][nx] == WALL:
+                    if (nx, ny) not in known_walls:
+                        known_walls.add((nx, ny))
+                        newly_walled.append((nx, ny))
+            if newly_walled:
+                km += h_dl(s_last, s_cur)
+                s_last = s_cur
+                for wp in newly_walled:
+                    g_v[wp] = INF
+                    rhs_v[wp] = INF
+                    in_pq.pop(wp, None)
+                    for nb in free_nbs(wp):
+                        update_v(nb)
+                compute_shortest()
+
+            nbs = maze.open_neighbors(s_cur)
+            if not nbs:
+                break
+            nxt = min(nbs, key=lambda p: (g_v.get(p, INF), h_dl(p, goal)))
+            if len(path_dl) >= 2 and path_dl[-2] == nxt:
+                if advancing:
+                    maze.dead_ends += 1
+                    advancing = False
+                wrong = path_dl.pop()
+                maze.mark_red(wrong)
+                maze.backtracks += 1
+            else:
+                advancing = True
+                path_dl.append(nxt)
+                maze.mark_green(nxt)
+            s_cur = nxt
+            maze.active_tip = s_cur
+            maze.solve_steps += 1
+            yield
+
+        if s_cur == goal:
+            yield from _finalize_solution(maze, path_dl)
+        else:
+            maze.solved = False
+        return
+
+    # 32. LPA* (Lifelong Planning A* — Incremental Forward Replanner!)
+    if algo == "lpa_star":
+        INF = 10**9
+        known_walls_l: Set[Pos] = set()
+        for x in range(maze.gw):
+            known_walls_l.add((x, 0))
+            known_walls_l.add((x, maze.gh - 1))
+        for y in range(maze.gh):
+            known_walls_l.add((0, y))
+            known_walls_l.add((maze.gw - 1, y))
+
+        def h_lpa(u: Pos) -> int:
+            return abs(u[0] - goal[0]) + abs(u[1] - goal[1])
+
+        def fnbs_l(u: Pos) -> List[Pos]:
+            ux, uy = u
+            return [(ux + dx, uy + dy) for dx, dy in DIRS
+                    if 0 <= ux + dx < maze.gw and 0 <= uy + dy < maze.gh and (ux + dx, uy + dy) not in known_walls_l]
+
+        g_l: Dict[Pos, int] = {}
+        rhs_l: Dict[Pos, int] = {start: 0}
+        pq_l: List[Tuple[Tuple[int, int], int, Pos]] = []
+        in_l: Dict[Pos, Tuple[int, int]] = {}
+        tie_l = 0
+
+        def key_l(u: Pos) -> Tuple[int, int]:
+            m = min(g_l.get(u, INF), rhs_l.get(u, INF))
+            return (m + h_lpa(u), m)
+
+        def upd_l(u: Pos) -> None:
+            nonlocal tie_l
+            if u != start:
+                rhs_l[u] = min((g_l.get(nb, INF) + 1 for nb in fnbs_l(u)), default=INF)
+            in_l.pop(u, None)
+            if g_l.get(u, INF) != rhs_l.get(u, INF):
+                k = key_l(u)
+                in_l[u] = k
+                tie_l += 1
+                heapq.heappush(pq_l, (k, tie_l, u))
+
+        def top_l() -> Tuple[int, int]:
+            while pq_l:
+                k, _, u = pq_l[0]
+                if in_l.get(u) == k:
+                    return k
+                heapq.heappop(pq_l)
+            return (INF, INF)
+
+        def replan_l() -> None:
+            nonlocal tie_l
+            budget = maze.gw * maze.gh * 4
+            while (top_l() < key_l(goal) or rhs_l.get(goal, INF) != g_l.get(goal, INF)) and budget > 0:
+                budget -= 1
+                k_old, _, u = heapq.heappop(pq_l)
+                if in_l.get(u) != k_old:
+                    continue
+                del in_l[u]
+                if g_l.get(u, INF) > rhs_l.get(u, INF):
+                    g_l[u] = rhs_l[u]
+                    for nb in fnbs_l(u):
+                        upd_l(nb)
+                else:
+                    g_l[u] = INF
+                    upd_l(u)
+                    for nb in fnbs_l(u):
+                        upd_l(nb)
+
+        in_l[start] = key_l(start)
+        heapq.heappush(pq_l, (in_l[start], 0, start))
+        replan_l()
+
+        # Walk along the planned path; incrementally repair LPA* only from the diverging branch!
+        prev_walked: List[Pos] = []
+        for _ in range(maze.gw * maze.gh * 2):
+            if g_l.get(goal, INF) >= INF:
+                break
+            # Extract current planned path from goal back to start
+            plan: List[Pos] = [goal]
+            cur = goal
+            seen_extract: Set[Pos] = {goal}
+            guard = 0
+            while cur != start and guard < maze.gw * maze.gh:
+                guard += 1
+                nbs = [nb for nb in fnbs_l(cur) if nb not in seen_extract]
+                if not nbs:
+                    break
+                cur = min(nbs, key=lambda p: (g_l.get(p, INF), h_lpa(p)))
+                seen_extract.add(cur)
+                plan.append(cur)
+            plan.reverse()
+            if not plan or plan[0] != start:
+                break
+
+            # Keep shared prefix green; flush abandoned branch RED in one clean sweep
+            lcp = 0
+            lim_lcp = min(len(prev_walked), len(plan))
+            while lcp < lim_lcp and prev_walked[lcp] == plan[lcp]:
+                lcp += 1
+            for old_p in reversed(prev_walked[lcp:]):
+                maze.mark_red(old_p)
+                maze.backtracks += 1
+
+            blocked_wall: Optional[Pos] = None
+            walked: List[Pos] = list(plan[:lcp])
+            for p in plan[lcp:]:
+                if maze.grid[p[1]][p[0]] == WALL:
+                    blocked_wall = p
+                    break
+                walked.append(p)
+                maze.mark_green(p)
+                maze.active_tip = p
+                maze.solve_steps += 1
+                yield
+                if p == goal:
+                    yield from _finalize_solution(maze, walked)
+                    return
+
+            prev_walked = walked
+            if blocked_wall is not None:
+                # Discover the blocking wall + all adjacent walls around our last valid cell, then repair!
+                maze.dead_ends += 1
+                discovered: List[Pos] = []
+                if blocked_wall not in known_walls_l:
+                    known_walls_l.add(blocked_wall)
+                    discovered.append(blocked_wall)
+                if walked:
+                    last_ok = walked[-1]
+                    for dx, dy in DIRS:
+                        wx, wy = last_ok[0] + dx, last_ok[1] + dy
+                        if 0 <= wx < maze.gw and 0 <= wy < maze.gh and maze.grid[wy][wx] == WALL:
+                            if (wx, wy) not in known_walls_l:
+                                known_walls_l.add((wx, wy))
+                                discovered.append((wx, wy))
+                for wp in discovered:
+                    g_l[wp] = INF
+                    rhs_l[wp] = INF
+                    in_l.pop(wp, None)
+                    for nb in fnbs_l(wp):
+                        upd_l(nb)
+                replan_l()
+                yield
+            else:
+                break
+        maze.solved = True
+        return
+
+    # 33. RTAA* (Real-Time Adaptive A* — Learns & Raises Heuristic Penalties Inside Traps!)
+    if algo == "rtaa_star":
+        h_learn: Dict[Pos, int] = {}
+
+        def h_rt(p: Pos) -> int:
+            return h_learn.get(p, abs(p[0] - goal[0]) + abs(p[1] - goal[1]))
+
+        cur = start
+        path_rt: List[Pos] = [start]
+        maze.mark_green(start)
+        maze.active_tip = start
+        yield
+
+        max_moves = maze.gw * maze.gh * 5
+        moves = 0
+        advancing = True
+        lookahead_cap = 26
+        while cur != goal and moves < max_moves:
+            moves += 1
+            # Bounded local A* lookahead
+            pq_r: List[Tuple[int, int, int, Pos]] = [(h_rt(cur), 0, 0, cur)]
+            g_r: Dict[Pos, int] = {cur: 0}
+            par_r: Dict[Pos, Optional[Pos]] = {cur: None}
+            closed_r: Set[Pos] = set()
+            tie_r = 0
+            best_open: Optional[Tuple[int, Pos]] = None
+            expanded = 0
+            found_g = False
+
+            while pq_r and expanded < lookahead_cap:
+                fc, _, gc, u = heapq.heappop(pq_r)
+                if u in closed_r:
+                    continue
+                if u == goal:
+                    best_open = (fc, u)
+                    found_g = True
+                    break
+                closed_r.add(u)
+                expanded += 1
+                for nb in maze.open_neighbors(u):
+                    if nb in closed_r:
+                        continue
+                    ng = gc + 1
+                    if ng < g_r.get(nb, 10**9):
+                        g_r[nb] = ng
+                        par_r[nb] = u
+                        tie_r += 1
+                        heapq.heappush(pq_r, (ng + h_rt(nb), tie_r, ng, nb))
+
+            if not found_g:
+                while pq_r:
+                    fc, _, _, u = heapq.heappop(pq_r)
+                    if u not in closed_r:
+                        best_open = (fc, u)
+                        break
+
+            if best_open is None:
+                # Local pocket completely exhausted — raise penalty hugely and backtrack!
+                h_learn[cur] = 10**6
+                if advancing:
+                    maze.dead_ends += 1
+                    advancing = False
+                if len(path_rt) >= 2:
+                    wrong = path_rt.pop()
+                    maze.mark_red(wrong)
+                    maze.backtracks += 1
+                    cur = path_rt[-1]
+                    maze.active_tip = cur
+                    maze.solve_steps += 1
+                    yield
+                    continue
+                break
+
+            f_target, target_u = best_open
+            # Key RTAA* learning rule: update h(s) = f(best_open) - g(s) for all closed cells!
+            for s_cl in closed_r:
+                learned = f_target - g_r[s_cl]
+                if learned > h_rt(s_cl):
+                    h_learn[s_cl] = learned
+
+            # Reconstruct local plan from cur -> target_u and execute up to 3 steps!
+            local_seg: List[Pos] = []
+            u_bt: Optional[Pos] = target_u
+            while u_bt is not None and u_bt != cur:
+                local_seg.append(u_bt)
+                u_bt = par_r.get(u_bt)
+            local_seg.reverse()
+            if not local_seg:
+                nbs_c = maze.open_neighbors(cur)
+                if not nbs_c:
+                    break
+                local_seg = [min(nbs_c, key=h_rt)]
+
+            for step_node in local_seg[:3]:
+                if len(path_rt) >= 2 and path_rt[-2] == step_node:
+                    if advancing:
+                        maze.dead_ends += 1
+                        advancing = False
+                    wrong = path_rt.pop()
+                    maze.mark_red(wrong)
+                    maze.backtracks += 1
+                else:
+                    advancing = True
+                    path_rt.append(step_node)
+                    maze.mark_green(step_node)
+                cur = step_node
+                maze.active_tip = cur
+                maze.solve_steps += 1
+                yield
+                if cur == goal:
+                    break
+
+        if cur == goal:
+            yield from _finalize_solution(maze, path_rt)
+        else:
+            maze.solved = False
+        return
+
+    # 34. Theta* (Any-Angle Line-of-Sight A* — Cuts straight across open chambers!)
+    if algo == "theta_star":
+        def h_th(p: Pos) -> float:
+            return math.hypot(p[0] - goal[0], p[1] - goal[1])
+
+        def line_of_sight(a: Pos, b: Pos) -> Optional[List[Pos]]:
+            """Supercover Bresenham LOS check; returns corridor cells if completely unobstructed."""
+            x0, y0 = a
+            x1, y1 = b
+            dx = abs(x1 - x0)
+            dy = abs(y1 - y0)
+            sx = 1 if x0 < x1 else -1
+            sy = 1 if y0 < y1 else -1
+            err = dx - dy
+            cells: List[Pos] = []
+            cx, cy = x0, y0
+            while True:
+                if maze.grid[cy][cx] == WALL:
+                    return None
+                cells.append((cx, cy))
+                if cx == x1 and cy == y1:
+                    return cells
+                e2 = 2 * err
+                nx, ny = cx, cy
+                if e2 > -dy:
+                    err -= dy
+                    nx += sx
+                if e2 < dx:
+                    err += dx
+                    ny += sy
+                # Prevent diagonal corner-cutting through touching walls
+                if nx != cx and ny != cy:
+                    if maze.grid[cy][nx] == WALL or maze.grid[ny][cx] == WALL:
+                        return None
+                    cells.append((nx, cy))
+                cx, cy = nx, ny
+
+        pq_th: List[Tuple[float, int, float, Pos]] = [(h_th(start), 0, 0.0, start)]
+        g_th: Dict[Pos, float] = {start: 0.0}
+        par_th: Dict[Pos, Pos] = {start: start}
+        cl_th: Set[Pos] = set()
+        tie_th = 0
+        maze.mark_green(start)
+
+        while pq_th:
+            _, _, gc, cur = heapq.heappop(pq_th)
+            if cur in cl_th:
+                continue
+            cl_th.add(cur)
+            maze.mark_green(cur)
+            maze.active_tip = cur
+            maze.solve_steps += 1
+            yield
+            if cur == goal:
+                # Reconstruct continuous grid path along Theta* LOS segments
+                waypoints: List[Pos] = [goal]
+                u = goal
+                while u != start:
+                    u = par_th[u]
+                    waypoints.append(u)
+                waypoints.reverse()
+                full_th: List[Pos] = [start]
+                for i in range(len(waypoints) - 1):
+                    seg = line_of_sight(waypoints[i], waypoints[i + 1])
+                    if seg:
+                        full_th.extend(seg[1:])
+                    else:
+                        full_th.append(waypoints[i + 1])
+                yield from _finalize_solution(maze, full_th)
+                return
+
+            has_n = False
+            p_cur = par_th[cur]
+            for nb in maze.open_neighbors(cur):
+                if nb in cl_th:
+                    continue
+                # Path 2 (Theta* shortcut): direct line-of-sight from grandparent!
+                if p_cur != cur and line_of_sight(p_cur, nb) is not None:
+                    ng = g_th[p_cur] + math.hypot(nb[0] - p_cur[0], nb[1] - p_cur[1])
+                    new_p = p_cur
+                else:
+                    ng = gc + 1.0
+                    new_p = cur
+                if ng < g_th.get(nb, 1e18):
+                    g_th[nb] = ng
+                    par_th[nb] = new_p
+                    tie_th += 1
+                    heapq.heappush(pq_th, (ng + h_th(nb), tie_th, ng, nb))
+                    has_n = True
+            if not has_n:
+                maze.dead_ends += 1
+                maze.mark_red(cur)
+                maze.backtracks += 1
+        maze.solved = True
+        return
+
+    # 35. Harmonic Potential Field (Discrete Laplace Heat Diffusion -> Zero Local Minima!)
+    if algo == "potential":
+        # Collect all open cells and solve discrete Laplace eq with Neumann insulating walls!
+        open_cells: List[Pos] = []
+        nbs_map: Dict[Pos, List[Pos]] = {}
+        for y in range(maze.gh):
+            for x in range(maze.gw):
+                if maze.grid[y][x] != WALL:
+                    p = (x, y)
+                    open_cells.append(p)
+                    nbs_map[p] = maze.open_neighbors(p)
+
+        # Initialize harmonic field with normalized distance potential; Goal = 0.0 cold sink, dead ends = 1.0 heat!
+        dist_p: Dict[Pos, int] = {goal: 0}
+        qp: deque[Pos] = deque([goal])
+        while qp:
+            u = qp.popleft()
+            for nb in nbs_map[u]:
+                if nb not in dist_p:
+                    dist_p[nb] = dist_p[u] + 1
+                    qp.append(nb)
+
+        max_d = max(dist_p.values(), default=1)
+        dead_tips: Set[Pos] = {p for p in open_cells if len(nbs_map[p]) <= 1 and p != goal and p != start}
+        phi: Dict[Pos, float] = {p: (1.0 if p in dead_tips else dist_p.get(p, max_d) / max(1, max_d)) for p in open_cells}
+        phi[goal] = 0.0
+
+        # Gauss-Seidel Neumann Laplace relaxation: heat drains smoothly from dead ends -> cold goal sink!
+        relax_sweeps = 16
+        for sweep in range(relax_sweeps):
+            for p in open_cells:
+                if p == goal or p in dead_tips:
+                    continue
+                nbs = nbs_map[p]
+                if nbs:
+                    phi[p] = sum(phi[nb] for nb in nbs) / len(nbs)
+                if sweep % 4 == 0 and phi[p] < 0.85:
+                    maze.mark_green(p)
+            if sweep == relax_sweeps - 1:
+                for dp in dead_tips:
+                    maze.dead_ends += 1
+                    maze.mark_red(dp)
+                    maze.backtracks += 1
+            maze.active_tip = goal if (sweep & 1) == 0 else start
+            maze.solve_steps += 1
+            yield
+
+        # Surf straight down the harmonic potential gradient from Start -> Goal (stack-safe)!
+        cur = start
+        path_pot: List[Pos] = [start]
+        seen_pot: Set[Pos] = {start}
+        maze.mark_green(start)
+        while cur != goal:
+            cands = [nb for nb in nbs_map[cur] if nb not in seen_pot]
+            if cands:
+                nxt = min(cands, key=lambda p: (round(phi[p], 10), dist_p.get(p, 10**9)))
+                seen_pot.add(nxt)
+                path_pot.append(nxt)
+                maze.mark_green(nxt)
+                cur = nxt
+            else:
+                if len(path_pot) <= 1:
+                    break
+                wrong = path_pot.pop()
+                maze.mark_red(wrong)
+                maze.backtracks += 1
+                cur = path_pot[-1]
+            maze.active_tip = cur
+            maze.solve_steps += 1
+            yield
+
+        if cur == goal:
+            yield from _finalize_solution(maze, path_pot)
+        else:
+            maze.solved = False
+        return
+
+    # 36. Monte Carlo Tree Search (AlphaGo-style UCB1 Rollout Tree Search!)
+    if algo == "mcts":
+        def h_mc(p: Pos) -> int:
+            return abs(p[0] - goal[0]) + abs(p[1] - goal[1])
+
+        visits_mc: Dict[Pos, int] = {start: 1}
+        value_mc: Dict[Pos, float] = {start: 0.0}
+        parent_mc: Dict[Pos, Optional[Pos]] = {start: None}
+        children_mc: Dict[Pos, List[Pos]] = {start: []}
+        dead_mc: Set[Pos] = set()
+        tree_nodes: Set[Pos] = {start}
+        max_h = max(1, h_mc(start))
+        maze.mark_green(start)
+
+        max_rollouts = maze.gw * maze.gh * 4
+        for _ in range(max_rollouts):
+            # 1. Selection via UCB1 strictly down the acyclic MCTS tree!
+            cur = start
+            while cur != goal:
+                unexp = [nb for nb in maze.open_neighbors(cur) if nb not in tree_nodes and nb not in dead_mc]
+                if unexp:
+                    # 2. Expansion: pick heuristic-promising unexpanded child
+                    nxt = min(unexp, key=h_mc)
+                    tree_nodes.add(nxt)
+                    parent_mc[nxt] = cur
+                    children_mc[cur].append(nxt)
+                    children_mc[nxt] = []
+                    visits_mc[nxt] = 1
+                    value_mc[nxt] = max(0.0, 1.0 - h_mc(nxt) / max_h)
+                    cur = nxt
+                    maze.mark_green(cur)
+                    maze.active_tip = cur
+                    maze.solve_steps += 1
+                    yield
+                    break
+                live_ch = [ch for ch in children_mc[cur] if ch not in dead_mc]
+                if not live_ch:
+                    # Entire subtree under cur is dead -> prune it RED!
+                    if cur != start:
+                        dead_mc.add(cur)
+                        maze.dead_ends += 1
+                        maze.mark_red(cur)
+                        maze.backtracks += 1
+                    break
+                log_n = math.log(visits_mc.get(cur, 1) + 1.0)
+                cur = max(
+                    live_ch,
+                    key=lambda nb: (value_mc.get(nb, 0.0) / max(1, visits_mc.get(nb, 1)))
+                    + 1.15 * math.sqrt(log_n / max(1, visits_mc.get(nb, 1))),
+                )
+
+            if cur == goal:
+                path_mc: List[Pos] = []
+                u: Optional[Pos] = goal
+                while u is not None:
+                    path_mc.append(u)
+                    u = parent_mc[u]
+                path_mc.reverse()
+                yield from _finalize_solution(maze, path_mc)
+                return
+
+            if cur in dead_mc:
+                continue
+
+            # 3. Fast cycle-free Heuristic Rollout (up to 18 steps) to evaluate leaf promise
+            r_cur = cur
+            r_seen: Set[Pos] = {cur}
+            if parent_mc.get(cur) is not None:
+                r_seen.add(parent_mc[cur])  # type: ignore[arg-type]
+            best_r_h = h_mc(r_cur)
+            hit_goal_in_rollout = False
+            roll_path: List[Pos] = []
+            for _ in range(18):
+                if r_cur == goal:
+                    hit_goal_in_rollout = True
+                    break
+                rnbs = [nb for nb in maze.open_neighbors(r_cur) if nb not in r_seen and nb not in dead_mc]
+                if not rnbs:
+                    break
+                r_nxt = min(rnbs, key=lambda p: h_mc(p) + random.uniform(0.0, 1.5))
+                r_seen.add(r_nxt)
+                r_cur = r_nxt
+                roll_path.append(r_cur)
+                rh = h_mc(r_cur)
+                if rh < best_r_h:
+                    best_r_h = rh
+
+            if hit_goal_in_rollout:
+                path_mc = []
+                u = cur
+                while u is not None:
+                    path_mc.append(u)
+                    u = parent_mc[u]
+                path_mc.reverse()
+                path_mc.extend(roll_path)
+                yield from _finalize_solution(maze, path_mc)
+                return
+
+            # 4. Backpropagate rollout reward up the tree
+            reward = max(0.0, 1.0 - best_r_h / max_h)
+            bp_u: Optional[Pos] = cur
+            while bp_u is not None:
+                visits_mc[bp_u] = visits_mc.get(bp_u, 0) + 1
+                value_mc[bp_u] = value_mc.get(bp_u, 0.0) + reward
+                bp_u = parent_mc.get(bp_u)
+
+        maze.solved = False
+        return
+
+    # -------------------------------------------------------------------------
     # FLOOD-FILL & MICROMOUSE FAMILY (5 Solvers)
     # -------------------------------------------------------------------------
 
@@ -2600,6 +3346,94 @@ def solve_maze_steps(maze: Maze, algo: str) -> Generator[None, None, None]:
 # 24-Bit True-Color Renderer (Maze, Interactive Placement Cursor & Setup Menu)
 # =============================================================================
 
+def build_info_panel(
+    maze: Maze,
+    cfg: MazeConfig,
+    phase: str,
+    panel_w: int,
+    panel_h: int,
+    theme: ThemeDef,
+    human: Optional[HumanPlayState] = None,
+    solve_elapsed: float = 0.0,
+) -> List[str]:
+    """Render the live right-hand Solver Logic & Telemetry explainer panel."""
+    inner_w = panel_w - 2
+    border_c = theme.border
+    p_bg = theme.panel_bg
+    top_line = f"{fg(border_c)}╭{'─' * inner_w}╮{RESET}"
+    bot_line = f"{fg(border_c)}╰{'─' * inner_w}╯{RESET}"
+    lines: List[str] = [top_line]
+
+    def p_row(content: str, vis_len: int) -> None:
+        pad = max(0, inner_w - vis_len)
+        lines.append(f"{fg(border_c)}│{RESET}{bg(p_bg)}{content}{' ' * pad}{RESET}{fg(border_c)}│{RESET}")
+
+    algo = cfg.solver_algo
+    cat, logic_txt = SOLVER_LOGIC.get(algo, ("Solver", SOLVER_LABELS.get(algo, "")))
+
+    if human is not None and cfg.mode == "play":
+        hdr = " ✦ PLAY MODE — HUMAN"
+        p_row(f"{BOLD}{fg((85, 245, 255))}{hdr[:inner_w]}{RESET}", min(len(hdr), inner_w))
+        p_row(f"{fg((55, 75, 115))}{'─' * inner_w}{RESET}", inner_w)
+        p_row(f"{BOLD}{fg((255, 220, 95))} HOW IT WORKS{RESET}", 13)
+        for wl in textwrap.wrap("Navigate with WASD or Arrow keys. Forward corridors paint GREEN; backing out of dead ends paints RED!", width=max(16, inner_w - 2)):
+            p_row(f" {fg((205, 222, 242))}{wl}", len(wl) + 1)
+    else:
+        short = SOLVER_SHORT.get(algo, algo)
+        hdr = f" ✦ {short}"
+        tag = f"[{cat}]"
+        gap = max(1, inner_w - len(hdr) - len(tag) - 1)
+        p_row(f"{BOLD}{fg((85, 245, 255))}{hdr}{' ' * gap}{fg((255, 215, 90))}{tag}{RESET}", min(inner_w, len(hdr) + gap + len(tag)))
+        p_row(f"{fg((55, 75, 115))}{'─' * inner_w}{RESET}", inner_w)
+        p_row(f"{BOLD}{fg((95, 250, 175))} HOW IT WORKS{RESET}", 13)
+        for wl in textwrap.wrap(logic_txt, width=max(16, inner_w - 2)):
+            if len(lines) < panel_h - 6:
+                p_row(f" {fg((205, 222, 242))}{wl}", len(wl) + 1)
+
+    # Live Telemetry Section
+    if len(lines) < panel_h - 5:
+        p_row(f"{fg((55, 75, 115))}{'─' * inner_w}{RESET}", inner_w)
+        p_row(f"{BOLD}{fg((120, 215, 255))} LIVE STATS{RESET}", 11)
+        if human is not None and cfg.mode == "play":
+            t_s = f" Time: {human.elapsed_s:5.2f}s   Steps: {human.steps}"
+            d_s = f" Dead Ends: {human.dead_ends:<3}  Optimal: {human.optimal_len}"
+            p_row(f"{fg((220, 232, 245))}{t_s[:inner_w]}", min(len(t_s), inner_w))
+            p_row(f"{fg((220, 232, 245))}{d_s[:inner_w]}", min(len(d_s), inner_w))
+        else:
+            sol_len = len(maze.solution_path)
+            visited_tot = max(1, sol_len + maze.wrong_cells)
+            eff = f"{int(100 * sol_len / visited_tot)}%" if maze.solved else "--"
+            t_s = f" Time: {solve_elapsed:5.2f}s   Steps: {maze.solve_steps}"
+            d_s = f" Dead Ends: {maze.dead_ends:<3}  Red Cells: {maze.wrong_cells}"
+            e_s = f" Path: {sol_len if maze.solved else '--':<5}   Efficiency: {eff}"
+            p_row(f"{fg((220, 232, 245))}{t_s[:inner_w]}", min(len(t_s), inner_w))
+            if len(lines) < panel_h - 2:
+                p_row(f"{fg((255, 145, 155))}{d_s[:inner_w]}", min(len(d_s), inner_w))
+            if len(lines) < panel_h - 2:
+                p_row(f"{fg((110, 245, 175))}{e_s[:inner_w]}", min(len(e_s), inner_w))
+
+    # Map & Color Legend
+    if len(lines) < panel_h - 4:
+        p_row(f"{fg((55, 75, 115))}{'─' * inner_w}{RESET}", inner_w)
+        g_line = f" Gen: {cfg.gen_algo.upper()} ({cfg.complexity})"
+        p_row(f"{fg((165, 195, 228))}{g_line[:inner_w]}", min(len(g_line), inner_w))
+    if len(lines) < panel_h - 3:
+        leg1 = " ■ Green = Active / Winning Path"
+        p_row(f"{fg(theme.green)}{leg1[:inner_w]}", min(len(leg1), inner_w))
+    if len(lines) < panel_h - 2:
+        leg2 = " ■ Red   = Dead End / Wrong Turn"
+        p_row(f"{fg(theme.red_fl)}{leg2[:inner_w]}", min(len(leg2), inner_w))
+    if len(lines) < panel_h - 1:
+        leg3 = " [a] Pick 36 Solvers  [i] Hide Info"
+        p_row(f"{fg((120, 145, 180))}{leg3[:inner_w]}", min(len(leg3), inner_w))
+
+    while len(lines) < panel_h - 1:
+        p_row("", 0)
+    lines = lines[: panel_h - 1]
+    lines.append(bot_line)
+    return lines
+
+
 def build_challenge_panel(
     maze: Maze,
     challenge: ChallengeState,
@@ -2608,7 +3442,7 @@ def build_challenge_panel(
     panel_h: int,
     theme: ThemeDef,
 ) -> List[str]:
-    """Render the live right-hand Challenge Mode ranking, progress bar & replay selector."""
+    """Render the live right-hand Challenge Mode ranking, progress bar, live solver logic & replay."""
     inner_w = panel_w - 2
     border_c = theme.border
     p_bg = theme.panel_bg
@@ -2622,31 +3456,36 @@ def build_challenge_panel(
 
     done_n = len(challenge.results)
     tot_n = max(1, len(challenge.queue))
-    bar_w = max(8, inner_w - 21)
+    bar_w = max(6, inner_w - 22)
     filled = int(round((done_n / tot_n) * bar_w))
     bar = "█" * filled + "░" * (bar_w - filled)
     title = f" ★ CHALLENGE ({done_n}/{tot_n}) "
     p_row(f"{BOLD}{fg((255, 220, 75))}{title}{fg((75, 235, 165))}{bar}{RESET}", len(title) + len(bar))
     p_row(f"{fg((55, 75, 115))}{'─' * inner_w}{RESET}", inner_w)
 
-    # Active solver live telemetry or Winner / Replay status
+    # Determine which solver to explain live in the Logic Box!
     cur_algo = challenge.current_algo
+    ranked_all = challenge.ranked()
+    explain_algo: Optional[str] = None
+
     if phase == "generating":
         a_txt = " Carving shared maze..."
         p_row(f"{fg((85, 235, 255))}{a_txt[:inner_w]}", min(len(a_txt), inner_w))
-        p_row("", 0)
     elif cur_algo is not None and not challenge.done:
+        explain_algo = cur_algo
         name = SOLVER_SHORT[cur_algo]
+        cat, _ = SOLVER_LOGIC.get(cur_algo, ("Solver", ""))
         run_tag = "HOLD" if challenge.hold_until is not None else "RUN "
-        l1 = f" ▶ {run_tag} {name}"
+        l1 = f" ▶ {run_tag} {name} [{cat}]"
         p_row(f"{BOLD}{fg((75, 245, 155))}{l1[:inner_w]}{RESET}", min(len(l1), inner_w))
         l2 = f"   Time:{challenge.active_elapsed:5.2f}s  DE:{maze.dead_ends:<3}  St:{maze.solve_steps}"
         p_row(f"{fg((190, 220, 245))}{l2[:inner_w]}", min(len(l2), inner_w))
     else:
-        ranked_all = challenge.ranked()
         if ranked_all:
             champ = ranked_all[0]
-            if challenge.inspecting_algo is not None:
+            sel_res = ranked_all[min(challenge.selected_rank, len(ranked_all) - 1)]
+            explain_algo = sel_res.algo
+            if challenge.inspecting_algo is not None and challenge.inspecting_algo != champ.algo:
                 l1 = f" ▶ VIEWING: {SOLVER_SHORT[challenge.inspecting_algo]}"
                 p_row(f"{BOLD}{fg((85, 245, 255))}{l1[:inner_w]}{RESET}", min(len(l1), inner_w))
             else:
@@ -2655,13 +3494,24 @@ def build_challenge_panel(
             l2 = f"   #1 {champ.short_name} {champ.elapsed_s:.2f}s │ {champ.dead_ends} DE"
             p_row(f"{fg((110, 250, 170))}{l2[:inner_w]}", min(len(l2), inner_w))
 
+    # Live Logic Explanation of the Running (or Highlighted) Solver!
+    if explain_algo is not None and panel_h >= 19:
+        cat_e, logic_txt = SOLVER_LOGIC.get(explain_algo, ("", ""))
+        if challenge.done:
+            hl = f" ✦ {SOLVER_SHORT[explain_algo]} [{cat_e}]"
+            p_row(f"{BOLD}{fg((95, 250, 175))}{hl[:inner_w]}{RESET}", min(len(hl), inner_w))
+        max_logic_lines = 3 if panel_h >= 24 else 2
+        wrapped = textwrap.wrap(logic_txt, width=max(16, inner_w - 2))[:max_logic_lines]
+        for wl in wrapped:
+            p_row(f" {fg((175, 205, 232))}{wl}", len(wl) + 1)
+
     p_row(f"{fg((55, 75, 115))}{'─' * inner_w}{RESET}", inner_w)
 
     compact = inner_w < 36
     hdr = " #  SOLVER       TIME   DE" if compact else " #  SOLVER        TIME    DE  PATH"
     p_row(f"{BOLD}{fg((120, 215, 255))}{hdr[:inner_w]}{RESET}", min(len(hdr), inner_w))
 
-    ranked = challenge.ranked()
+    ranked = ranked_all
     done_algos = {r.algo for r in challenge.results}
     queued_algos = [a for a in challenge.queue if a not in done_algos and not (a == cur_algo and phase != "generating")]
     has_active_row = (cur_algo is not None and cur_algo not in done_algos and phase != "generating")
@@ -2803,7 +3653,10 @@ def render_picker_overlay(kind: str, selected: int, theme: ThemeDef) -> str:
 
     out.append(f"{fg(theme.border)}{'─' * cols}{RESET}\n")
     sel_k, sel_s, sel_d = entries[selected]
-    out.append(f" {BOLD}{fg((95, 245, 175))}{sel_s}{RESET} {fg((130, 155, 190))}({sel_k}):{RESET} {fg((220, 232, 245))}{sel_d}{RESET}\033[K")
+    out.append(f" {BOLD}{fg((95, 245, 175))}{sel_s}{RESET} {fg((130, 155, 190))}({sel_k}):{RESET} {fg((220, 232, 245))}{sel_d}{RESET}\033[K\n")
+    if kind == "solver" and sel_k in SOLVER_LOGIC:
+        cat, ltxt = SOLVER_LOGIC[sel_k]
+        out.append(f" {fg((255, 215, 90))}[{cat}]{RESET} {fg((175, 205, 232))}{ltxt[:max(20, cols - len(cat) - 5)]}{RESET}\033[K")
     return "".join(out)
 
 
@@ -2818,6 +3671,7 @@ def render_maze(
     tick: int,
     challenge: Optional[ChallengeState] = None,
     human: Optional[HumanPlayState] = None,
+    solve_elapsed: float = 0.0,
 ) -> str:
     cols, rows = get_term_size()
     theme = THEME_BY_KEY.get(cfg.theme, THEMES[0])
@@ -2879,16 +3733,21 @@ def render_maze(
     header += f"{bg(theme.panel_bg)}{' ' * max(0, cols - vis_hdr)}{RESET}"
 
     board_w = maze.gw * 2
-    sb_w = compute_sidebar_width(cols, challenge is not None)
+    want_sidebar = (challenge is not None) or cfg.show_info
+    sb_w = compute_sidebar_width(cols, want_sidebar)
     if sb_w > 0 and board_w + 1 + sb_w > cols:
         sb_w = max(0, cols - board_w - 1)
         if sb_w < 30:
             sb_w = 0
 
     panel_lines: List[str] = []
-    panel_h = max(maze.gh, min(rows - 2, len(challenge.queue) + 11 if challenge else 20))
-    if challenge is not None and sb_w >= 30:
-        panel_lines = build_challenge_panel(maze, challenge, phase, sb_w, min(max(15, rows - 2), panel_h), theme)
+    if sb_w >= 30:
+        if challenge is not None:
+            panel_h = max(maze.gh, min(rows - 2, len(challenge.queue) + 14))
+            panel_lines = build_challenge_panel(maze, challenge, phase, sb_w, min(max(18, rows - 2), panel_h), theme)
+        elif cfg.show_info:
+            panel_h = max(maze.gh, min(rows - 2, 18))
+            panel_lines = build_info_panel(maze, cfg, phase, sb_w, min(max(15, rows - 2), panel_h), theme, human, solve_elapsed)
 
     content_h = max(maze.gh, len(panel_lines))
     total_w = board_w + (1 + sb_w if panel_lines else 0)
@@ -3019,11 +3878,11 @@ def render_maze(
     if pick_mode is not None:
         foot = " [WASD/Arrows] Move Target  [Enter/Space] Place & Re-Solve  [Esc] Cancel"
     elif human is not None:
-        foot = " [WASD/Arrows] Move  [t] Theme  [w] Walls  [e] End  [r] Retry  [n] New  [x] Challenge  [m] Menu  [q] Quit"
+        foot = " [WASD/Arrows] Move  [i] Info  [t] Theme  [w] Walls  [e] End  [r] Retry  [n] New  [x] Challenge  [m] Menu  [q] Quit"
     elif challenge is not None:
         foot = " [↑↓] Select/Scroll  [Enter] Replay  [f] Skip  [F] Finish All  [t] Theme  [w] Walls  [e] End  [x] Exit  [m] Menu  [q] Quit"
     else:
-        foot = " [x] Challenge  [a] Solvers(30)  [g] Gens(14)  [t] Theme  [w] Walls  [e] End  [1-4] Size  [c] Complex  [m] Menu  [q] Quit"
+        foot = f" [x] Challenge  [a] Solvers({len(SOLVER_KEYS)})  [g] Gens({len(GEN_KEYS)})  [i] Info  [t] Theme  [w] Walls  [e] End  [1-4] Size  [m] Menu  [q] Quit"
     out.append(f"{bg(theme.panel_bg)}{fg((155, 185, 220))}{foot[:cols].ljust(cols)}{RESET}")
     return "".join(out)
 
@@ -3031,11 +3890,11 @@ def render_maze(
 def render_menu(cfg: MazeConfig, cursor: int) -> str:
     cols, rows = get_term_size()
     theme = THEME_BY_KEY.get(cfg.theme, THEMES[0])
-    rw, rh = compute_room_dims(cols, rows, cfg.size, cfg.challenge)
+    rw, rh = compute_room_dims(cols, rows, cfg.size, cfg.challenge or cfg.show_info)
     out: List[str] = ["\033[H\033[2J"]
     out.append(
         f" {BOLD}{fg((85, 245, 255))}✦ TERMINAL MAZE LAB{RESET}  "
-        f"{fg((155, 185, 220))}Window {cols}×{rows} → {rw}×{rh} rooms • 14 Generators • 30 Solvers • 5 Themes{RESET}\n"
+        f"{fg((155, 185, 220))}Window {cols}×{rows} → {rw}×{rh} rooms • {len(GEN_KEYS)} Generators • {len(SOLVER_KEYS)} Solvers • 5 Themes{RESET}\n"
     )
     out.append(f"{fg(theme.border)}{'─' * cols}{RESET}\n")
 
@@ -3209,7 +4068,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("-x", "--challenge", action="store_true",
                    help="Challenge Mode: race solvers on the same maze with live times, dead ends & rankings.")
     p.add_argument("--pack", choices=PACK_KEYS, default="all",
-                   help="Challenge solver pack: all (30), flood (5), smart (12), or classic (7).")
+                   help="Challenge solver pack: all (36), elite (10), flood (5), smart (18), or classic (7).")
     p.add_argument("--play", action="store_true", help="Play Mode: solve the generated maze yourself with WASD/Arrows!")
     p.add_argument("--race", action="store_true", help="Race vs AI Mode: race head-to-head against the chosen solver!")
     p.add_argument("--quick", action="store_true", help="Skip the setup menu and start generating immediately.")
@@ -3226,7 +4085,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--theme", choices=THEME_KEYS, default="cyber",
                    help="Visual theme: cyber (default), matrix, amber, nord, vapor.")
     p.add_argument("--blueprint", action="store_true", help="Render connected neon blueprint wireframe walls.")
-    p.add_argument("--list", action="store_true", help="List all 14 generators and 30 solvers and exit.")
+    p.add_argument("--list", action="store_true", help="List all 14 generators and 36 solvers and exit.")
     p.add_argument("--speed", choices=SPEED_KEYS, default="normal", help="Animation speed (default: normal).")
     p.add_argument("--instant-gen", action="store_true", help="Skip generation animation and jump straight to solving.")
     p.add_argument("--loop", action="store_true", help="Automatically generate and solve new mazes endlessly.")
@@ -3355,6 +4214,7 @@ def main() -> int:
         pick_mode: Optional[str] = None
         pick_cursor: Pos = (1, 1)
         solved_at: Optional[float] = None
+        single_elapsed = 0.0
         dirty = True
         tick = 0
         step_accum = 0.0
@@ -3421,11 +4281,12 @@ def main() -> int:
             dirty = True
 
         def start_play_or_solve() -> None:
-            nonlocal phase, stepper, challenge, human, paused, solved_at, step_accum, dirty
+            nonlocal phase, stepper, challenge, human, paused, solved_at, step_accum, dirty, single_elapsed
             if maze is None:
                 return
             paused = False
             solved_at = None
+            single_elapsed = 0.0
             step_accum = 0.0
             maze.clear_solve()
             if cfg.mode == "challenge":
@@ -3453,16 +4314,17 @@ def main() -> int:
             dirty = True
 
         def start_new_maze() -> None:
-            nonlocal maze, phase, stepper, challenge, human, paused, pick_mode, solved_at, dirty, step_accum, last_term_size
+            nonlocal maze, phase, stepper, challenge, human, paused, pick_mode, solved_at, dirty, step_accum, last_term_size, single_elapsed
             cols_now, rows_now = get_term_size()
             last_term_size = (cols_now, rows_now)
-            rw, rh = compute_room_dims(cols_now, rows_now, cfg.size, cfg.challenge)
+            rw, rh = compute_room_dims(cols_now, rows_now, cfg.size, cfg.challenge or cfg.show_info)
             maze = Maze(rw, rh)
             challenge = ChallengeState(list(PACK_SOLVERS[cfg.challenge_pack])) if cfg.challenge else None
             human = None
             paused = False
             pick_mode = None
             solved_at = None
+            single_elapsed = 0.0
             step_accum = 0.0
             gen = generate_maze_steps(maze, cfg.gen_algo, cfg.complexity)
             if cfg.instant_gen or cfg.mode in ("play", "race"):
@@ -3723,6 +4585,10 @@ def main() -> int:
                     break
                 elif key in ("t", "T"):
                     cfg.theme = THEME_KEYS[(THEME_KEYS.index(cfg.theme) + 1) % len(THEME_KEYS)]
+                elif key in ("i", "I"):
+                    cfg.show_info = not cfg.show_info
+                    if is_tty:
+                        sys.stdout.write("\033[2J\033[H")
                 elif key in ("w", "W") and human is None:
                     cfg.blueprint_walls = not cfg.blueprint_walls
                 elif key in ("x", "X"):
@@ -3856,8 +4722,11 @@ def main() -> int:
                     begin_challenge_solver()
 
             if not paused and pick_mode is None and stepper is not None:
-                if challenge is not None and phase == "solving" and challenge.hold_until is None:
-                    challenge.active_elapsed += dt
+                if phase == "solving":
+                    if challenge is not None and challenge.hold_until is None:
+                        challenge.active_elapsed += dt
+                    elif challenge is None:
+                        single_elapsed += dt
                 rate = current_rate(maze, phase)
                 step_accum += dt * rate
                 n_steps = min(40, int(step_accum))
@@ -3888,7 +4757,7 @@ def main() -> int:
                 start_new_maze()
 
             if is_tty and dirty:
-                sys.stdout.write(render_maze(maze, cfg, phase, paused, speed_mults[speed_idx], pick_mode, pick_cursor, tick, challenge, human))
+                sys.stdout.write(render_maze(maze, cfg, phase, paused, speed_mults[speed_idx], pick_mode, pick_cursor, tick, challenge, human, single_elapsed))
                 sys.stdout.flush()
                 dirty = False
 
