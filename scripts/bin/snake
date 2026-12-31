@@ -1,0 +1,2094 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+"""
+snake — Neon Snake Arena (Powerups, Up to 9 AI Snakes, 20 AI Brains & AI Spectator Mode)
+
+Play against up to 9 AI snakes controlled by 20 distinct AI personalities, collect
+9 game-changing powerups, or launch a full AI-only spectator tournament to watch.
+
+Runs via `uv run --script` (zero external dependencies; pure Python 3.11+ stdlib).
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import deque
+from dataclasses import dataclass, field
+import math
+import os
+import random
+import select
+import shutil
+import signal
+import sys
+import termios
+import time
+import tty
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+
+
+# =============================================================================
+# Core Types, Colors & ANSI Helpers
+# =============================================================================
+
+Pos = Tuple[int, int]
+Dir = Tuple[int, int]
+RGB = Tuple[int, int, int]
+
+UP: Dir = (0, -1)
+DOWN: Dir = (0, 1)
+LEFT: Dir = (-1, 0)
+RIGHT: Dir = (1, 0)
+ALL_DIRS: Tuple[Dir, ...] = (UP, RIGHT, DOWN, LEFT)
+OPPOSITE: Dict[Dir, Dir] = {UP: DOWN, DOWN: UP, LEFT: RIGHT, RIGHT: LEFT}
+DIR_GLYPH: Dict[Dir, str] = {UP: "▲ ", DOWN: "▼ ", LEFT: "◄ ", RIGHT: "► "}
+
+RESET = "\033[0m"
+BOLD = "\033[1m"
+DIM = "\033[2m"
+
+
+def fg(c: RGB) -> str:
+    return f"\033[38;2;{c[0]};{c[1]};{c[2]}m"
+
+
+def bg(c: RGB) -> str:
+    return f"\033[48;2;{c[0]};{c[1]};{c[2]}m"
+
+
+def blend(a: RGB, b: RGB, t: float) -> RGB:
+    t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+    return (
+        int(a[0] + (b[0] - a[0]) * t),
+        int(a[1] + (b[1] - a[1]) * t),
+        int(a[2] + (b[2] - a[2]) * t),
+    )
+
+
+def scale_rgb(c: RGB, f: float) -> RGB:
+    return (
+        max(0, min(255, int(c[0] * f))),
+        max(0, min(255, int(c[1] * f))),
+        max(0, min(255, int(c[2] * f))),
+    )
+
+
+# 10 high-contrast neon snake palettes: Slot 0 = Human (or Bot 1 in Watch mode), Slots 1..9 = AI
+SNAKE_PALETTES: Tuple[Tuple[str, RGB, RGB], ...] = (
+    ("Emerald",  (70, 255, 165),  (16, 130, 82)),   # Human default
+    ("Cyan",     (55, 235, 255),  (18, 105, 155)),
+    ("Magenta",  (255, 75, 205),  (145, 26, 110)),
+    ("Gold",     (255, 215, 55),  (155, 105, 16)),
+    ("Violet",   (175, 105, 255), (84, 38, 158)),
+    ("Coral",    (255, 120, 65),  (155, 52, 24)),
+    ("Sky",      (95, 175, 255),  (32, 78, 165)),
+    ("Lime",     (180, 255, 60),  (82, 138, 22)),
+    ("Crimson",  (255, 65, 95),   (148, 22, 42)),
+    ("Pearl",    (225, 235, 255), (112, 126, 160)),
+)
+
+
+# =============================================================================
+# Powerup Definitions (9 Distinct Game-Changing Powerups)
+# =============================================================================
+
+@dataclass(frozen=True)
+class PowerupDef:
+    key: str
+    name: str
+    glyph: str
+    badge: str
+    color: RGB
+    duration: int  # ticks (0 = instant effect)
+    desc: str
+
+
+POWERUPS: Tuple[PowerupDef, ...] = (
+    PowerupDef("turbo",  "Turbo",     "»»", "»", (255, 215, 45),  44, "2x movement speed & +5 bonus on eat"),
+    PowerupDef("shield", "Shield",    "◈ ", "◈", (75, 245, 255),  95, "Absorbs 1 fatal wall or snake crash"),
+    PowerupDef("ghost",  "Ghost",     "◌ ", "◌", (195, 125, 255), 52, "Phase through snakes & wrap walls"),
+    PowerupDef("magnet", "Magnet",    "◎ ", "◎", (255, 85, 215),  60, "Pulls nearby apples & loot toward you"),
+    PowerupDef("freeze", "Frost",     "✻ ", "✻", (125, 215, 255), 42, "Slows all rival snakes to half speed"),
+    PowerupDef("double", "2x Score",  "2×", "×", (255, 235, 95),  70, "Doubles all food & kill points"),
+    PowerupDef("shrink", "Trim",      "✂ ", "✂", (95, 255, 185),   0, "Instant: trims 40% tail, keeps score"),
+    PowerupDef("bomb",   "Shockwave", "✹ ", "✹", (255, 85, 95),    0, "Instant: blasts rival tails into loot"),
+    PowerupDef("feast",  "Feast",     "✦ ", "✦", (255, 185, 95),   0, "Instant: rains golden fruit on board"),
+)
+POWERUP_BY_KEY: Dict[str, PowerupDef] = {p.key: p for p in POWERUPS}
+
+
+# =============================================================================
+# Entity Data Models
+# =============================================================================
+
+@dataclass
+class FoodItem:
+    pos: Pos
+    kind: str       # "apple", "golden", "loot"
+    points: int
+    growth: int
+    color: RGB
+    ttl: int = 0    # 0 = permanent
+
+
+@dataclass
+class PowerupItem:
+    pos: Pos
+    pdef: PowerupDef
+    ttl: int = 180
+
+
+@dataclass
+class Particle:
+    pos: Pos
+    glyph: str
+    color: RGB
+    ttl: int
+
+
+@dataclass
+class Snake:
+    sid: int
+    name: str
+    is_human: bool
+    ai_key: str
+    head_col: RGB
+    tail_col: RGB
+    body: deque[Pos]
+    direction: Dir
+    grow_pending: int = 0
+    alive: bool = True
+    score: int = 0
+    kills: int = 0
+    eats: int = 0
+    peak_len: int = 4
+    survived_ticks: int = 0
+    effects: Dict[str, int] = field(default_factory=dict)
+    input_queue: deque[Dir] = field(default_factory=lambda: deque(maxlen=2))
+    ai_state: Dict[str, Any] = field(default_factory=dict)
+    respawn_cd: int = 0
+
+    @property
+    def head(self) -> Pos:
+        return self.body[0]
+
+    def has(self, effect: str) -> bool:
+        return self.effects.get(effect, 0) > 0
+
+    def queue_dir(self, d: Dir) -> None:
+        last_dir = self.input_queue[-1] if self.input_queue else self.direction
+        if d != last_dir and d != OPPOSITE[last_dir]:
+            self.input_queue.append(d)
+
+
+# =============================================================================
+# Arena State & Fast Spatial Utilities for AI
+# =============================================================================
+
+class Arena:
+    def __init__(
+        self,
+        w: int,
+        h: int,
+        wrap: bool = False,
+        powerup_mode: str = "normal",
+        game_mode: str = "elimination",
+    ) -> None:
+        self.w = max(18, w)
+        self.h = max(12, h)
+        self.wrap = wrap
+        self.powerup_mode = powerup_mode  # "normal", "chaos", "off"
+        self.game_mode = game_mode        # "elimination", "endless"
+        self.snakes: List[Snake] = []
+        self.foods: Dict[Pos, FoodItem] = {}
+        self.powerups: Dict[Pos, PowerupItem] = {}
+        self.particles: List[Particle] = []
+        self.events: deque[Tuple[str, RGB]] = deque(maxlen=5)
+        self.tick_num = 0
+        self.round_over = False
+        self.winner: Optional[Snake] = None
+        self.endless_limit = 600  # ~60s at 10 tps in endless mode
+
+        # Per-tick AI caches
+        self._occ_all: Set[Pos] = set()
+        self._occ_no_tails: Set[Pos] = set()
+        self._voronoi_owner: Optional[Dict[Pos, int]] = None
+        self._voronoi_counts: Dict[int, int] = {}
+
+    def log(self, text: str, col: RGB = (180, 210, 240)) -> None:
+        self.events.appendleft((text, col))
+
+    def step_pos(self, pos: Pos, d: Dir, allow_wrap: bool = False) -> Optional[Pos]:
+        nx = pos[0] + d[0]
+        ny = pos[1] + d[1]
+        if self.wrap or allow_wrap:
+            return (nx % self.w, ny % self.h)
+        if 0 <= nx < self.w and 0 <= ny < self.h:
+            return (nx, ny)
+        return None
+
+    def dist(self, a: Pos, b: Pos) -> int:
+        dx = abs(a[0] - b[0])
+        dy = abs(a[1] - b[1])
+        if self.wrap:
+            dx = min(dx, self.w - dx)
+            dy = min(dy, self.h - dy)
+        return dx + dy
+
+    def rebuild_caches(self) -> None:
+        occ_all: Set[Pos] = set()
+        occ_no_tails: Set[Pos] = set()
+        for s in self.snakes:
+            if not s.alive:
+                continue
+            for idx, seg in enumerate(s.body):
+                occ_all.add(seg)
+                if idx < len(s.body) - 1 or s.grow_pending > 0:
+                    occ_no_tails.add(seg)
+        self._occ_all = occ_all
+        self._occ_no_tails = occ_no_tails
+        self._voronoi_owner = None
+        self._voronoi_counts = {}
+
+    def is_safe_cell(self, snake: Snake, pos: Optional[Pos]) -> bool:
+        if pos is None:
+            return False
+        if snake.has("ghost"):
+            return True
+        if pos in self._occ_no_tails:
+            return False
+        return True
+
+    def safe_dirs(self, snake: Snake) -> List[Tuple[Dir, Pos]]:
+        out: List[Tuple[Dir, Pos]] = []
+        allow_wrap = snake.has("ghost")
+        opp = OPPOSITE[snake.direction]
+        for d in ALL_DIRS:
+            if d == opp and len(snake.body) > 1:
+                continue
+            np = self.step_pos(snake.head, d, allow_wrap=allow_wrap)
+            if self.is_safe_cell(snake, np):
+                assert np is not None
+                out.append((d, np))
+        return out
+
+    def enemy_next_cells(self, me: Snake) -> Set[Pos]:
+        danger: Set[Pos] = set()
+        for s in self.snakes:
+            if s.sid == me.sid or not s.alive:
+                continue
+            for d in ALL_DIRS:
+                if d == OPPOSITE[s.direction] and len(s.body) > 1:
+                    continue
+                np = self.step_pos(s.head, d, allow_wrap=s.has("ghost"))
+                if np is not None:
+                    danger.add(np)
+        return danger
+
+    def flood_area(self, snake: Snake, start: Pos, limit: int = 130) -> int:
+        if snake.has("ghost"):
+            return limit
+        visited: Set[Pos] = {start}
+        q: deque[Pos] = deque([start])
+        occ = self._occ_no_tails
+        w, h, wrap = self.w, self.h, self.wrap
+        count = 0
+        while q and count < limit:
+            cx, cy = q.popleft()
+            count += 1
+            for dx, dy in ALL_DIRS:
+                nx, ny = cx + dx, cy + dy
+                if wrap:
+                    nx %= w
+                    ny %= h
+                elif not (0 <= nx < w and 0 <= ny < h):
+                    continue
+                np = (nx, ny)
+                if np not in visited and np not in occ:
+                    visited.add(np)
+                    q.append(np)
+        return count
+
+    def bfs_first_dir(
+        self,
+        snake: Snake,
+        targets: Set[Pos],
+        max_nodes: int = 240,
+        avoid: Optional[Set[Pos]] = None,
+    ) -> Optional[Tuple[Dir, int]]:
+        if not targets:
+            return None
+        allow_wrap = snake.has("ghost")
+        ghost = snake.has("ghost")
+        occ = self._occ_no_tails
+        opp = OPPOSITE[snake.direction]
+        w, h, wrap = self.w, self.h, self.wrap or allow_wrap
+
+        q: deque[Tuple[Pos, Dir, int]] = deque()
+        visited: Set[Pos] = {snake.head}
+        for d in ALL_DIRS:
+            if d == opp and len(snake.body) > 1:
+                continue
+            np = self.step_pos(snake.head, d, allow_wrap=allow_wrap)
+            if np is None:
+                continue
+            if not ghost and np in occ:
+                continue
+            if avoid and np in avoid:
+                continue
+            if np in targets:
+                return (d, 1)
+            visited.add(np)
+            q.append((np, d, 1))
+
+        expanded = 0
+        while q and expanded < max_nodes:
+            (cx, cy), first_d, dist = q.popleft()
+            expanded += 1
+            for dx, dy in ALL_DIRS:
+                nx, ny = cx + dx, cy + dy
+                if wrap:
+                    nx %= w
+                    ny %= h
+                elif not (0 <= nx < w and 0 <= ny < h):
+                    continue
+                np = (nx, ny)
+                if np in visited:
+                    continue
+                if not ghost and np in occ:
+                    continue
+                if np in targets:
+                    return (first_d, dist + 1)
+                visited.add(np)
+                q.append((np, first_d, dist + 1))
+        return None
+
+    def get_voronoi(self) -> Tuple[Dict[Pos, int], Dict[int, int]]:
+        if self._voronoi_owner is not None:
+            return self._voronoi_owner, self._voronoi_counts
+        owner: Dict[Pos, int] = {}
+        dist_map: Dict[Pos, int] = {}
+        counts: Dict[int, int] = {}
+        q: deque[Tuple[Pos, int, int]] = deque()
+        for s in self.snakes:
+            if s.alive:
+                counts[s.sid] = 0
+                owner[s.head] = s.sid
+                dist_map[s.head] = 0
+                q.append((s.head, s.sid, 0))
+
+        occ = self._occ_no_tails
+        w, h, wrap = self.w, self.h, self.wrap
+        expanded = 0
+        limit = min(w * h, 900)
+        while q and expanded < limit:
+            (cx, cy), sid, d = q.popleft()
+            expanded += 1
+            nd = d + 1
+            for dx, dy in ALL_DIRS:
+                nx, ny = cx + dx, cy + dy
+                if wrap:
+                    nx %= w
+                    ny %= h
+                elif not (0 <= nx < w and 0 <= ny < h):
+                    continue
+                np = (nx, ny)
+                if np in occ:
+                    continue
+                if np not in dist_map:
+                    dist_map[np] = nd
+                    owner[np] = sid
+                    counts[sid] = counts.get(sid, 0) + 1
+                    q.append((np, sid, nd))
+                elif dist_map[np] == nd and owner[np] != sid:
+                    # Contested cell
+                    old = owner[np]
+                    if old >= 0:
+                        counts[old] = max(0, counts.get(old, 0) - 1)
+                    owner[np] = -1
+        self._voronoi_owner = owner
+        self._voronoi_counts = counts
+        return owner, counts
+
+    def spawn_food(self, kind: str = "apple", pos: Optional[Pos] = None, color: Optional[RGB] = None) -> None:
+        if pos is None:
+            pos = self._find_free_cell()
+            if pos is None:
+                return
+        if kind == "golden":
+            self.foods[pos] = FoodItem(pos, "golden", 35, 2, (255, 220, 55), ttl=115)
+        elif kind == "loot":
+            self.foods[pos] = FoodItem(pos, "loot", 15, 1, color or (255, 175, 110), ttl=140)
+        else:
+            self.foods[pos] = FoodItem(pos, "apple", 10, 1, (255, 70, 95), ttl=0)
+
+    def spawn_powerup(self) -> None:
+        if self.powerup_mode == "off":
+            return
+        pos = self._find_free_cell()
+        if pos is None:
+            return
+        pdef = random.choice(POWERUPS)
+        self.powerups[pos] = PowerupItem(pos, pdef, ttl=175)
+
+    def _find_free_cell(self, margin: int = 0) -> Optional[Pos]:
+        occ = self._occ_all
+        lo_x = min(margin, self.w // 4)
+        lo_y = min(margin, self.h // 4)
+        for _ in range(90):
+            x = random.randint(lo_x, self.w - 1 - lo_x)
+            y = random.randint(lo_y, self.h - 1 - lo_y)
+            p = (x, y)
+            if p not in occ and p not in self.foods and p not in self.powerups:
+                return p
+        for y in range(self.h):
+            for x in range(self.w):
+                p = (x, y)
+                if p not in occ and p not in self.foods and p not in self.powerups:
+                    return p
+        return None
+
+    def burst(self, pos: Pos, col: RGB, count: int = 4) -> None:
+        glyphs = ("✦ ", "✧ ", "· ", "* ")
+        for dx, dy in random.sample(ALL_DIRS, min(count, 4)):
+            np = self.step_pos(pos, (dx, dy))
+            if np is not None:
+                self.particles.append(Particle(np, random.choice(glyphs), col, ttl=3))
+
+
+# =============================================================================
+# 20 Distinct AI Personalities!
+# =============================================================================
+
+AIFunc = Callable[[Arena, Snake], Dir]
+
+
+@dataclass(frozen=True)
+class AIDef:
+    key: str
+    name: str
+    tag: str
+    desc: str
+    fn: AIFunc
+
+
+def _fallback_safe(arena: Arena, s: Snake, candidates: List[Tuple[Dir, Pos]]) -> Dir:
+    if not candidates:
+        return s.direction
+    best_d = candidates[0][0]
+    best_a = -1
+    for d, np in candidates:
+        area = arena.flood_area(s, np, limit=90)
+        if area > best_a:
+            best_a = area
+            best_d = d
+    return best_d
+
+
+def _nearest_target(arena: Arena, pos: Pos, targets: Set[Pos]) -> Optional[Pos]:
+    if not targets:
+        return None
+    return min(targets, key=lambda t: arena.dist(pos, t))
+
+
+def _all_food_and_pu(arena: Arena, pu_weight: float = 0.75) -> Optional[Pos]:
+    return None
+
+
+# 1. Greedy Chomper
+def ai_greedy(arena: Arena, s: Snake) -> Dir:
+    cands = arena.safe_dirs(s)
+    if not cands:
+        return s.direction
+    targets = set(arena.foods.keys()) | set(arena.powerups.keys())
+    goal = _nearest_target(arena, s.head, targets)
+    if goal is None:
+        return cands[0][0]
+    return min(cands, key=lambda item: arena.dist(item[1], goal))[0]
+
+
+# 2. BFS Pathfinder
+def ai_bfs(arena: Arena, s: Snake) -> Dir:
+    cands = arena.safe_dirs(s)
+    if not cands:
+        return s.direction
+    targets = set(arena.foods.keys()) | set(arena.powerups.keys())
+    danger = arena.enemy_next_cells(s) if not s.has("ghost") and not s.has("shield") else set()
+    res = arena.bfs_first_dir(s, targets, max_nodes=240, avoid=danger)
+    if res is not None:
+        return res[0]
+    res2 = arena.bfs_first_dir(s, targets, max_nodes=200)
+    if res2 is not None:
+        return res2[0]
+    return _fallback_safe(arena, s, cands)
+
+
+# 3. Space Master (Flood-Fill Survivalist)
+def ai_floodfill(arena: Arena, s: Snake) -> Dir:
+    cands = arena.safe_dirs(s)
+    if not cands:
+        return s.direction
+    danger = arena.enemy_next_cells(s) if not s.has("ghost") else set()
+    targets = set(arena.foods.keys()) | set(arena.powerups.keys())
+    goal = _nearest_target(arena, s.head, targets)
+    need = max(len(s.body) + 4, 16)
+    best_d = cands[0][0]
+    best_sc = -1e9
+    for d, np in cands:
+        area = arena.flood_area(s, np, limit=max(110, need * 2))
+        sc = float(min(area, need * 2)) * 2.5
+        if area < need:
+            sc -= 500.0
+        if np in danger and not s.has("shield"):
+            sc -= 140.0
+        if goal is not None:
+            sc -= arena.dist(np, goal) * 2.8
+        if np in arena.powerups:
+            sc += 45.0
+        elif np in arena.foods:
+            sc += arena.foods[np].points * 1.4
+        if sc > best_sc:
+            best_sc = sc
+            best_d = d
+    return best_d
+
+
+# 4. Territorial Voronoi
+def ai_voronoi(arena: Arena, s: Snake) -> Dir:
+    cands = arena.safe_dirs(s)
+    if not cands:
+        return s.direction
+    owner, _ = arena.get_voronoi()
+    danger = arena.enemy_next_cells(s) if not s.has("ghost") else set()
+    targets = set(arena.foods.keys()) | set(arena.powerups.keys())
+    # Prefer food inside cells we control!
+    owned_food = {p for p in targets if owner.get(p) == s.sid}
+    goal = _nearest_target(arena, s.head, owned_food or targets)
+    best_d = cands[0][0]
+    best_sc = -1e9
+    for d, np in cands:
+        area = arena.flood_area(s, np, limit=100)
+        sc = float(area) * 1.6
+        if area < len(s.body) + 2:
+            sc -= 450.0
+        # Reward expanding into contested/enemy boundary space without crashing
+        my_neighbors = 0
+        contested = 0
+        for nd in ALL_DIRS:
+            nb = arena.step_pos(np, nd)
+            if nb is not None:
+                o = owner.get(nb, -2)
+                if o == s.sid:
+                    my_neighbors += 1
+                elif o == -1:
+                    contested += 1
+        sc += my_neighbors * 6.0 + contested * 9.0
+        if np in danger and not s.has("shield"):
+            sc -= 120.0
+        if goal is not None:
+            sc -= arena.dist(np, goal) * 3.4
+        if sc > best_sc:
+            best_sc = sc
+            best_d = d
+    return best_d
+
+
+# 5. Headhunter (Assassin)
+def ai_assassin(arena: Arena, s: Snake) -> Dir:
+    cands = arena.safe_dirs(s)
+    if not cands:
+        return s.direction
+    enemies = [e for e in arena.snakes if e.alive and e.sid != s.sid]
+    loot = {p for p, f in arena.foods.items() if f.kind == "loot"}
+    # Feast on fresh kills nearby first!
+    if loot:
+        near_loot = _nearest_target(arena, s.head, loot)
+        if near_loot is not None and arena.dist(s.head, near_loot) <= 7:
+            res = arena.bfs_first_dir(s, loot, max_nodes=140)
+            if res is not None:
+                return res[0]
+    if enemies:
+        victim = min(enemies, key=lambda e: arena.dist(s.head, e.head))
+        # Aim 2-3 cells ahead of the victim's head to cut them off!
+        intercept: Set[Pos] = set()
+        cur = victim.head
+        for step_k in range(1, 4):
+            nxt = arena.step_pos(cur, victim.direction)
+            if nxt is None:
+                break
+            cur = nxt
+            if step_k >= 2:
+                intercept.add(cur)
+        if intercept:
+            res = arena.bfs_first_dir(s, intercept, max_nodes=180)
+            if res is not None:
+                np = arena.step_pos(s.head, res[0], allow_wrap=s.has("ghost"))
+                if np is not None and arena.flood_area(s, np, limit=50) >= max(8, len(s.body)):
+                    return res[0]
+    return ai_bfs(arena, s)
+
+
+# 6. Path Predictor (Interceptor)
+def ai_interceptor(arena: Arena, s: Snake) -> Dir:
+    cands = arena.safe_dirs(s)
+    if not cands:
+        return s.direction
+    enemies = [e for e in arena.snakes if e.alive and e.sid != s.sid]
+    all_t = set(arena.foods.keys()) | set(arena.powerups.keys())
+    contested: Set[Pos] = set()
+    for e in enemies:
+        ef = _nearest_target(arena, e.head, all_t)
+        if ef is not None:
+            my_d = arena.dist(s.head, ef)
+            en_d = arena.dist(e.head, ef)
+            if my_d <= en_d + 2:
+                contested.add(ef)
+    if contested:
+        res = arena.bfs_first_dir(s, contested, max_nodes=200)
+        if res is not None:
+            return res[0]
+    return ai_bfs(arena, s)
+
+
+# 7. Coiling Trapper
+def ai_trapper(arena: Arena, s: Snake) -> Dir:
+    cands = arena.safe_dirs(s)
+    if not cands:
+        return s.direction
+    enemies = [e for e in arena.snakes if e.alive and e.sid != s.sid]
+    danger = arena.enemy_next_cells(s) if not s.has("ghost") else set()
+    if enemies and len(s.body) >= 7:
+        prey = min(enemies, key=lambda e: arena.dist(s.head, e.head))
+        # Orbit at radius 3 around prey to squeeze their open space!
+        best_d = cands[0][0]
+        best_sc = -1e9
+        for d, np in cands:
+            area = arena.flood_area(s, np, limit=80)
+            if area < len(s.body):
+                continue
+            dist_p = arena.dist(np, prey.head)
+            sc = -abs(dist_p - 3) * 14.0 + area * 0.5
+            # Prefer moving perpendicular/wrapping around prey
+            if d != s.direction:
+                sc += 3.0
+            if np in danger and not s.has("shield"):
+                sc -= 130.0
+            if np in arena.foods:
+                sc += 28.0
+            if sc > best_sc:
+                best_sc = sc
+                best_d = d
+        if best_sc > -1e8:
+            return best_d
+    return ai_floodfill(arena, s)
+
+
+# 8. Vulture (Scavenger)
+def ai_scavenger(arena: Arena, s: Snake) -> Dir:
+    cands = arena.safe_dirs(s)
+    if not cands:
+        return s.direction
+    loot = {p for p, f in arena.foods.items() if f.kind in ("loot", "golden")}
+    danger = arena.enemy_next_cells(s) if not s.has("ghost") else set()
+    if loot:
+        res = arena.bfs_first_dir(s, loot, max_nodes=240, avoid=danger)
+        if res is not None:
+            return res[0]
+    # Hover at safe mid-range near the biggest rival cluster waiting for carnage
+    enemies = [e for e in arena.snakes if e.alive and e.sid != s.sid]
+    if len(enemies) >= 2:
+        # Centroid of two closest fighting enemies
+        e0 = enemies[0]
+        e1 = min(enemies[1:], key=lambda e: arena.dist(e0.head, e.head))
+        mid = ((e0.head[0] + e1.head[0]) // 2, (e0.head[1] + e1.head[1]) // 2)
+        best_d = cands[0][0]
+        best_sc = -1e9
+        for d, np in cands:
+            area = arena.flood_area(s, np, limit=75)
+            sc = area * 1.2 - abs(arena.dist(np, mid) - 6) * 5.0
+            if np in danger:
+                sc -= 140.0
+            if np in arena.foods:
+                sc += 30.0
+            if sc > best_sc:
+                best_sc = sc
+                best_d = d
+        return best_d
+    return ai_bfs(arena, s)
+
+
+# 9. Powerup Fiend
+def ai_powerjunkie(arena: Arena, s: Snake) -> Dir:
+    cands = arena.safe_dirs(s)
+    if not cands:
+        return s.direction
+    if arena.powerups:
+        res = arena.bfs_first_dir(s, set(arena.powerups.keys()), max_nodes=260)
+        if res is not None:
+            return res[0]
+    # When juiced up on combat powerups, go hunting!
+    if s.has("shield") or s.has("ghost") or s.has("turbo"):
+        return ai_assassin(arena, s)
+    return ai_bfs(arena, s)
+
+
+# 10. Perimeter Runner (Wallhugger)
+def ai_wallhugger(arena: Arena, s: Snake) -> Dir:
+    cands = arena.safe_dirs(s)
+    if not cands:
+        return s.direction
+    danger = arena.enemy_next_cells(s) if not s.has("ghost") else set()
+    # Grab very close food, otherwise hug walls!
+    near_food = [p for p in arena.foods if arena.dist(s.head, p) <= 4]
+    if near_food:
+        res = arena.bfs_first_dir(s, set(near_food), max_nodes=80, avoid=danger)
+        if res is not None:
+            return res[0]
+    best_d = cands[0][0]
+    best_sc = -1e9
+    for d, np in cands:
+        wall_d = min(np[0], arena.w - 1 - np[0], np[1], arena.h - 1 - np[1])
+        area = arena.flood_area(s, np, limit=70)
+        sc = -wall_d * 10.0 + min(area, 60) * 1.4
+        if area < len(s.body) + 2:
+            sc -= 350.0
+        if np in danger:
+            sc -= 120.0
+        if d == s.direction:
+            sc += 4.0
+        if sc > best_sc:
+            best_sc = sc
+            best_d = d
+    return best_d
+
+
+# 11. Survivalist (Coward)
+def ai_coward(arena: Arena, s: Snake) -> Dir:
+    cands = arena.safe_dirs(s)
+    if not cands:
+        return s.direction
+    enemies = [e for e in arena.snakes if e.alive and e.sid != s.sid]
+    danger = arena.enemy_next_cells(s) if not s.has("ghost") else set()
+    best_d = cands[0][0]
+    best_sc = -1e9
+    for d, np in cands:
+        area = arena.flood_area(s, np, limit=140)
+        min_en = min((arena.dist(np, e.head) for e in enemies), default=20)
+        sc = float(area) * 3.0 + min(min_en, 14) * 12.0
+        if np in danger and not s.has("shield"):
+            sc -= 260.0
+        if np in arena.powerups and arena.powerups[np].pdef.key in ("shield", "ghost", "freeze", "shrink"):
+            sc += 95.0
+        elif np in arena.foods and min_en >= 4:
+            sc += 18.0
+        if sc > best_sc:
+            best_sc = sc
+            best_d = d
+    return best_d
+
+
+# 12. Bloodlust (Berserker)
+def ai_berserker(arena: Arena, s: Snake) -> Dir:
+    cands = arena.safe_dirs(s)
+    if not cands:
+        return s.direction
+    combat_pu = {p for p, pu in arena.powerups.items() if pu.pdef.key in ("turbo", "bomb", "shield", "ghost")}
+    if combat_pu:
+        res = arena.bfs_first_dir(s, combat_pu, max_nodes=140)
+        if res is not None:
+            return res[0]
+    enemies = [e for e in arena.snakes if e.alive and e.sid != s.sid]
+    if enemies:
+        # Charge at the nearest enemy's nose!
+        target_e = min(enemies, key=lambda e: arena.dist(s.head, e.head))
+        ahead = arena.step_pos(target_e.head, target_e.direction) or target_e.head
+        best_d = min(cands, key=lambda item: arena.dist(item[1], ahead))[0]
+        return best_d
+    return ai_greedy(arena, s)
+
+
+# 13. Ouroboros (Tailchaser)
+def ai_tailchaser(arena: Arena, s: Snake) -> Dir:
+    cands = arena.safe_dirs(s)
+    if not cands:
+        return s.direction
+    danger = arena.enemy_next_cells(s) if not s.has("ghost") else set()
+    tail = s.body[-1]
+    targets = set(arena.foods.keys()) | set(arena.powerups.keys())
+    # Try BFS to food, but verify we keep plenty of space or can see our own tail
+    res = arena.bfs_first_dir(s, targets, max_nodes=180, avoid=danger)
+    if res is not None:
+        np = arena.step_pos(s.head, res[0], allow_wrap=s.has("ghost"))
+        if np is not None and arena.flood_area(s, np, limit=len(s.body) + 14) >= len(s.body) + 4:
+            return res[0]
+    # Otherwise chase our own tail safely!
+    tail_neighbors = {p for d in ALL_DIRS if (p := arena.step_pos(tail, d)) is not None}
+    res_t = arena.bfs_first_dir(s, tail_neighbors, max_nodes=200, avoid=danger)
+    if res_t is not None:
+        return res_t[0]
+    return _fallback_safe(arena, s, cands)
+
+
+# 14. Vortex Weaver (Spiral)
+def ai_spiral(arena: Arena, s: Snake) -> Dir:
+    cands = arena.safe_dirs(s)
+    if not cands:
+        return s.direction
+    cmap = {d: np for d, np in cands}
+    # Snatch adjacent food immediately
+    for d, np in cands:
+        if np in arena.foods or np in arena.powerups:
+            if arena.flood_area(s, np, limit=40) >= len(s.body):
+                return d
+    # Prefer clockwise turns every few steps to coil geometrically
+    step_c = s.ai_state.get("spiral_c", 0) + 1
+    leg = s.ai_state.get("spiral_leg", 4)
+    idx = ALL_DIRS.index(s.direction)
+    cw = ALL_DIRS[(idx + 1) % 4]
+    ccw = ALL_DIRS[(idx - 1) % 4]
+    if step_c >= leg and cw in cmap and arena.flood_area(s, cmap[cw], limit=50) >= len(s.body):
+        s.ai_state["spiral_c"] = 0
+        s.ai_state["spiral_leg"] = (leg % 6) + 2
+        return cw
+    s.ai_state["spiral_c"] = step_c
+    for pref in (s.direction, cw, ccw):
+        if pref in cmap and arena.flood_area(s, cmap[pref], limit=45) >= len(s.body):
+            return pref
+    return _fallback_safe(arena, s, cands)
+
+
+# 15. Sidewinder (Zigzag)
+def ai_zigzag(arena: Arena, s: Snake) -> Dir:
+    cands = arena.safe_dirs(s)
+    if not cands:
+        return s.direction
+    cmap = {d: np for d, np in cands}
+    for d, np in cands:
+        if np in arena.foods or np in arena.powerups:
+            return d
+    flip = s.ai_state.get("zig", 1)
+    idx = ALL_DIRS.index(s.direction)
+    turn = ALL_DIRS[(idx + flip) % 4]
+    if turn in cmap and arena.flood_area(s, cmap[turn], limit=45) >= max(8, len(s.body)):
+        s.ai_state["zig"] = -flip
+        return turn
+    return _fallback_safe(arena, s, cands)
+
+
+# 16. King of the Hill (Center King)
+def ai_centerking(arena: Arena, s: Snake) -> Dir:
+    cands = arena.safe_dirs(s)
+    if not cands:
+        return s.direction
+    center = (arena.w // 2, arena.h // 2)
+    danger = arena.enemy_next_cells(s) if not s.has("ghost") else set()
+    # Grab central food/powerups first
+    central_t = {p for p in (set(arena.foods) | set(arena.powerups)) if arena.dist(p, center) <= min(arena.w, arena.h) // 3}
+    if central_t:
+        res = arena.bfs_first_dir(s, central_t, max_nodes=180, avoid=danger)
+        if res is not None:
+            return res[0]
+    best_d = cands[0][0]
+    best_sc = -1e9
+    for d, np in cands:
+        area = arena.flood_area(s, np, limit=90)
+        sc = -arena.dist(np, center) * 5.0 + min(area, 70) * 1.3
+        if area < len(s.body) + 2:
+            sc -= 400.0
+        if np in danger and not s.has("shield"):
+            sc -= 130.0
+        if sc > best_sc:
+            best_sc = sc
+            best_d = d
+    return best_d
+
+
+# 17. Wildcard (Gambler)
+def ai_gambler(arena: Arena, s: Snake) -> Dir:
+    cands = arena.safe_dirs(s)
+    if not cands:
+        return s.direction
+    # Chases high-value golden fruit & powerups recklessly; 18% wildcard juke!
+    if random.random() < 0.18:
+        return random.choice(cands)[0]
+    jackpots = set(arena.powerups.keys()) | {p for p, f in arena.foods.items() if f.kind in ("golden", "loot")}
+    if jackpots:
+        res = arena.bfs_first_dir(s, jackpots, max_nodes=200)
+        if res is not None:
+            return res[0]
+    return ai_greedy(arena, s)
+
+
+# 18. Shadow (Stalker)
+def ai_stalker(arena: Arena, s: Snake) -> Dir:
+    cands = arena.safe_dirs(s)
+    if not cands:
+        return s.direction
+    enemies = [e for e in arena.snakes if e.alive and e.sid != s.sid]
+    if not enemies:
+        return ai_bfs(arena, s)
+    mark_id = s.ai_state.get("mark")
+    mark = next((e for e in enemies if e.sid == mark_id), None)
+    if mark is None:
+        mark = max(enemies, key=lambda e: e.score)
+        s.ai_state["mark"] = mark.sid
+    # Grab adjacent snacks while shadowing mark's tail
+    for d, np in cands:
+        if np in arena.foods or np in arena.powerups:
+            return d
+    tail = mark.body[-1]
+    danger = arena.enemy_next_cells(s) if not s.has("ghost") else set()
+    res = arena.bfs_first_dir(s, {tail}, max_nodes=180, avoid=danger)
+    if res is not None:
+        return res[0]
+    return ai_floodfill(arena, s)
+
+
+# 19. Grandmaster (Composite Strategist)
+def ai_strategist(arena: Arena, s: Snake) -> Dir:
+    cands = arena.safe_dirs(s)
+    if not cands:
+        return s.direction
+    danger = arena.enemy_next_cells(s) if not s.has("ghost") else set()
+    owner, _ = arena.get_voronoi()
+    targets = set(arena.foods.keys()) | set(arena.powerups.keys())
+    bfs_res = arena.bfs_first_dir(s, targets, max_nodes=240, avoid=danger)
+    bfs_dir = bfs_res[0] if bfs_res else None
+    need = max(len(s.body) + 5, 18)
+
+    best_d = cands[0][0]
+    best_sc = -1e9
+    for d, np in cands:
+        area = arena.flood_area(s, np, limit=max(140, need * 2))
+        sc = float(min(area, need * 2)) * 3.0
+        if area < need:
+            sc -= 650.0 + (need - area) * 20.0
+        if d == bfs_dir:
+            sc += 55.0
+        if np in danger and not s.has("shield") and not s.has("ghost"):
+            sc -= 190.0
+        if owner.get(np) == s.sid:
+            sc += 18.0
+        if np in arena.powerups:
+            p_key = arena.powerups[np].pdef.key
+            sc += 95.0 if p_key in ("shield", "ghost", "freeze", "magnet", "feast") else 65.0
+        elif np in arena.foods:
+            sc += arena.foods[np].points * 2.2
+        # Slight penalty for dead-edge hugging unless wrap is enabled
+        if not arena.wrap:
+            wall_d = min(np[0], arena.w - 1 - np[0], np[1], arena.h - 1 - np[1])
+            if wall_d == 0:
+                sc -= 12.0
+        if sc > best_sc:
+            best_sc = sc
+            best_d = d
+    return best_d
+
+
+# 20. Glitch Bot (Chaos)
+def ai_chaos(arena: Arena, s: Snake) -> Dir:
+    cands = arena.safe_dirs(s)
+    if not cands:
+        return s.direction
+    # Alternates randomly between wild jukes, greedy lunges, and safe dashes
+    mode = s.ai_state.get("chaos_m", 0)
+    if arena.tick_num % 7 == 0:
+        mode = random.randrange(4)
+        s.ai_state["chaos_m"] = mode
+    if mode == 0:
+        return random.choice(cands)[0]
+    if mode == 1:
+        return ai_greedy(arena, s)
+    if mode == 2:
+        return ai_berserker(arena, s)
+    return _fallback_safe(arena, s, cands)
+
+
+AI_REGISTRY: Tuple[AIDef, ...] = (
+    AIDef("greedy",      "Greedy Chomper",  "GREED",  "Pure shortest Manhattan lunge to nearest snack", ai_greedy),
+    AIDef("bfs",         "BFS Pathfinder",  "BFS",    "Exact Breadth-First Search shortest safe path", ai_bfs),
+    AIDef("floodfill",   "Space Master",    "SPACE",  "Flood-fill lookahead refusing tight dead-end traps", ai_floodfill),
+    AIDef("voronoi",     "Voronoi Lord",    "VORON",  "Claims & expands Voronoi territory dominance", ai_voronoi),
+    AIDef("assassin",    "Headhunter",      "KILLR",  "Predicts rival paths to cut them off & eat loot", ai_assassin),
+    AIDef("interceptor", "Path Predictor",  "INTCP",  "Snipes apples & powerups before rivals reach them", ai_interceptor),
+    AIDef("trapper",     "Coiling Trapper", "TRAPR",  "Orbits & tightens coils around nearby rivals", ai_trapper),
+    AIDef("scavenger",   "Vulture",         "SCAVG",  "Shadows crowded fights to harvest fallen loot", ai_scavenger),
+    AIDef("powerjunkie", "Powerup Fiend",   "PWRUP",  "Obsessively hunts powerups then goes berserk", ai_powerjunkie),
+    AIDef("wallhugger",  "Perimeter Run",   "WALLS",  "Hugs the arena edge, swooping in for safe bites", ai_wallhugger),
+    AIDef("coward",      "Survivalist",     "SURVV",  "Avoids all conflict & maximizes open escape room", ai_coward),
+    AIDef("berserker",   "Bloodlust",       "BRSRK",  "Charges rival heads & chases combat powerups", ai_berserker),
+    AIDef("tailchaser",  "Ouroboros",       "TAIL",   "Safe tail-chasing loops whenever space gets tight", ai_tailchaser),
+    AIDef("spiral",      "Vortex Weaver",   "SPIRL",  "Weaves geometric clockwise coils across the map", ai_spiral),
+    AIDef("zigzag",      "Sidewinder",      "ZIGZG",  "Rapid slithering zigzags that dodge interceptors", ai_zigzag),
+    AIDef("centerking",  "King of Hill",    "CENTR",  "Patrols & guards the arena center & powerups", ai_centerking),
+    AIDef("gambler",     "Wildcard",        "GAMBL",  "High-risk jackpot chaser with surprise jukes", ai_gambler),
+    AIDef("stalker",     "Shadow Stalker",  "STALK",  "Locks onto the leader & trails right behind them", ai_stalker),
+    AIDef("strategist",  "Grandmaster",     "GRAND",  "Composite BFS + Flood-Fill + Voronoi + Powerups", ai_strategist),
+    AIDef("chaos",       "Glitch Bot",      "CHAOS",  "Unpredictable mode-shifting wildcard mayhem", ai_chaos),
+)
+AI_BY_KEY: Dict[str, AIDef] = {a.key: a for a in AI_REGISTRY}
+
+AI_PRESETS: Dict[str, Tuple[str, List[str]]] = {
+    "random":     ("Diverse Random (All 20)",  [a.key for a in AI_REGISTRY]),
+    "predators":  ("Apex Predators",           ["strategist", "assassin", "voronoi", "floodfill", "interceptor", "trapper", "berserker", "powerjunkie", "stalker"]),
+    "tacticians": ("Big-Brain Tacticians",     ["strategist", "voronoi", "floodfill", "bfs", "tailchaser", "centerking", "interceptor", "coward", "scavenger"]),
+    "chaos":      ("Chaos Carnival",           ["chaos", "gambler", "berserker", "zigzag", "spiral", "powerjunkie", "assassin", "wallhugger", "greedy"]),
+    "arcade":     ("Classic Arcade Mix",       ["bfs", "greedy", "powerjunkie", "scavenger", "wallhugger", "zigzag", "coward", "centerking", "gambler"]),
+}
+
+
+# =============================================================================
+# Game Engine (Spawning, Powerups, Collisions & Simulation Step)
+# =============================================================================
+
+@dataclass
+class MatchConfig:
+    watch_only: bool = False
+    num_bots: int = 5              # 0..9 in play mode; 2..9 in watch mode
+    ai_preset: str = "random"      # key in AI_PRESETS, single AI key, or "custom"
+    custom_ais: List[str] = field(default_factory=lambda: [a.key for a in AI_REGISTRY[:9]])
+    wrap: bool = False
+    powerup_mode: str = "normal"   # "normal", "chaos", "off"
+    speed_name: str = "normal"     # "chill", "normal", "fast", "insane"
+    game_mode: str = "elimination" # "elimination", "endless"
+    auto_rematch: bool = True      # Auto-restart after podium in watch mode
+    rounds_limit: int = 0          # 0 = unlimited
+
+
+SPEED_TPS: Dict[str, float] = {
+    "chill": 7.5,
+    "normal": 10.5,
+    "fast": 14.0,
+    "insane": 18.5,
+}
+
+
+def resolve_bot_ais(cfg: MatchConfig) -> List[str]:
+    n = max(0, min(9, cfg.num_bots))
+    if n == 0:
+        return []
+    if cfg.ai_preset == "custom":
+        return [cfg.custom_ais[i % len(cfg.custom_ais)] for i in range(n)]
+    if cfg.ai_preset in AI_BY_KEY:
+        return [cfg.ai_preset] * n
+    if cfg.ai_preset in AI_PRESETS:
+        pool = list(AI_PRESETS[cfg.ai_preset][1])
+        random.shuffle(pool)
+        return [pool[i % len(pool)] for i in range(n)]
+    # Comma-separated explicit list
+    parts = [p.strip().lower() for p in cfg.ai_preset.split(",") if p.strip()]
+    valid = [p for p in parts if p in AI_BY_KEY]
+    if not valid:
+        valid = [a.key for a in AI_REGISTRY]
+        random.shuffle(valid)
+    return [valid[i % len(valid)] for i in range(n)]
+
+
+def create_arena(cfg: MatchConfig, grid_w: int, grid_h: int) -> Arena:
+    arena = Arena(grid_w, grid_h, wrap=cfg.wrap, powerup_mode=cfg.powerup_mode, game_mode=cfg.game_mode)
+    bot_ais = resolve_bot_ais(cfg)
+
+    total_snakes = len(bot_ais) + (0 if cfg.watch_only else 1)
+    cx, cy = arena.w * 0.5, arena.h * 0.5
+    rx = max(4.0, arena.w * 0.34)
+    ry = max(3.0, arena.h * 0.34)
+
+    def make_spawn(slot: int, total: int) -> Tuple[deque[Pos], Dir]:
+        ang = (slot / max(1, total)) * math.tau + (0.0 if slot == 0 else 0.15)
+        hx = int(round(cx + math.cos(ang) * rx))
+        hy = int(round(cy + math.sin(ang) * ry))
+        hx = max(4, min(arena.w - 5, hx))
+        hy = max(4, min(arena.h - 5, hy))
+        # Face inward toward arena center
+        dx = cx - hx
+        dy = cy - hy
+        if abs(dx) >= abs(dy):
+            d = RIGHT if dx >= 0 else LEFT
+        else:
+            d = DOWN if dy >= 0 else UP
+        opp = OPPOSITE[d]
+        body: deque[Pos] = deque()
+        for k in range(4):
+            sx = max(0, min(arena.w - 1, hx + opp[0] * k))
+            sy = max(0, min(arena.h - 1, hy + opp[1] * k))
+            body.append((sx, sy))
+        return body, d
+
+    sid = 0
+    if not cfg.watch_only:
+        body, d = make_spawn(0, total_snakes)
+        _, hc, tc = SNAKE_PALETTES[0]
+        arena.snakes.append(Snake(sid, "YOU", True, "human", hc, tc, body, d))
+        sid += 1
+
+    for bi, ai_key in enumerate(bot_ais):
+        slot = sid
+        body, d = make_spawn(slot, total_snakes)
+        pal_idx = (bi + 1) % len(SNAKE_PALETTES)
+        _, hc, tc = SNAKE_PALETTES[pal_idx]
+        aidef = AI_BY_KEY[ai_key]
+        arena.snakes.append(Snake(sid, f"Bot{bi + 1}-{aidef.tag}", False, ai_key, hc, tc, body, d))
+        sid += 1
+
+    arena.rebuild_caches()
+    # Seed initial apples & a starter powerup
+    base_apples = max(4, min(14, total_snakes + 3))
+    for _ in range(base_apples):
+        arena.spawn_food("apple")
+    if cfg.powerup_mode != "off":
+        arena.spawn_powerup()
+        if cfg.powerup_mode == "chaos":
+            arena.spawn_powerup()
+            arena.spawn_powerup()
+
+    arena.log(f"Arena live! {total_snakes} snakes competing.", (95, 235, 255))
+    return arena
+
+
+def _apply_powerup(arena: Arena, s: Snake, pdef: PowerupDef) -> None:
+    arena.burst(s.head, pdef.color, 4)
+    if pdef.key == "shrink":
+        keep = max(4, int(len(s.body) * 0.60))
+        while len(s.body) > keep:
+            s.body.pop()
+        s.score += 25
+        arena.log(f"✂ {s.name} trimmed tail (+25)", pdef.color)
+    elif pdef.key == "bomb":
+        blasted = 0
+        for r in arena.snakes:
+            if not r.alive or r.sid == s.sid:
+                continue
+            if arena.dist(s.head, r.head) <= 10 or any(arena.dist(s.head, seg) <= 7 for seg in r.body):
+                cut = min(3, max(0, len(r.body) - 3))
+                for _ in range(cut):
+                    seg = r.body.pop()
+                    arena.spawn_food("loot", pos=seg, color=r.head_col)
+                    arena.burst(seg, pdef.color, 2)
+                if cut > 0:
+                    blasted += 1
+        s.score += 30 + blasted * 15
+        arena.log(f"✹ {s.name} shockwaved {blasted} rival(s)!", pdef.color)
+    elif pdef.key == "feast":
+        for _ in range(6):
+            arena.spawn_food("golden")
+        s.score += 20
+        arena.log(f"✦ {s.name} summoned a Golden Feast!", pdef.color)
+    elif pdef.key == "freeze":
+        for r in arena.snakes:
+            if r.alive and r.sid != s.sid:
+                r.effects["frozen"] = max(r.effects.get("frozen", 0), pdef.duration)
+        s.score += 15
+        arena.log(f"✻ {s.name} froze all rivals!", pdef.color)
+    else:
+        s.effects[pdef.key] = max(s.effects.get(pdef.key, 0), pdef.duration)
+        s.score += 15
+        arena.log(f"{pdef.badge} {s.name} grabbed {pdef.name}!", pdef.color)
+
+
+def _kill_snake(arena: Arena, victim: Snake, killer: Optional[Snake], reason: str) -> None:
+    victim.alive = False
+    if arena.game_mode == "endless":
+        victim.respawn_cd = 22
+    # Drop juicy glowing loot nuggets along the fallen snake's body!
+    for idx, seg in enumerate(victim.body):
+        if idx % 2 == 0 and seg not in arena.foods and seg not in arena.powerups:
+            arena.spawn_food("loot", pos=seg, color=victim.head_col)
+    arena.burst(victim.head, victim.head_col, 4)
+
+    if killer is not None and killer.sid != victim.sid and killer.alive:
+        killer.kills += 1
+        pts = 60 * (2 if killer.has("double") else 1)
+        killer.score += pts
+        arena.log(f"☠ {killer.name} eliminated {victim.name}! (+{pts})", killer.head_col)
+    else:
+        arena.log(f"☠ {victim.name} {reason}", (255, 115, 125))
+
+
+def _eat_at(arena: Arena, s: Snake, pos: Pos) -> None:
+    if pos in arena.foods:
+        f = arena.foods.pop(pos)
+        mult = 2 if s.has("double") else 1
+        turbo_bonus = 5 if s.has("turbo") else 0
+        s.score += (f.points + turbo_bonus) * mult
+        s.grow_pending += f.growth
+        s.eats += 1
+        arena.burst(pos, f.color, 3)
+    if pos in arena.powerups:
+        pu = arena.powerups.pop(pos)
+        _apply_powerup(arena, s, pu.pdef)
+
+
+def step_arena(arena: Arena) -> None:
+    if arena.round_over:
+        return
+
+    arena.tick_num += 1
+
+    # Decay particles & temporary items
+    arena.particles = [Particle(p.pos, p.glyph, p.color, p.ttl - 1) for p in arena.particles if p.ttl > 1]
+    for p in list(arena.foods.keys()):
+        f = arena.foods[p]
+        if f.ttl > 0:
+            f.ttl -= 1
+            if f.ttl <= 0:
+                del arena.foods[p]
+    for p in list(arena.powerups.keys()):
+        pu = arena.powerups[p]
+        pu.ttl -= 1
+        if pu.ttl <= 0:
+            del arena.powerups[p]
+
+    # Respawn dead snakes in endless mode
+    if arena.game_mode == "endless":
+        arena.rebuild_caches()
+        for s in arena.snakes:
+            if not s.alive:
+                s.respawn_cd -= 1
+                if s.respawn_cd <= 0:
+                    sp = arena._find_free_cell(margin=3)
+                    if sp is not None:
+                        s.body = deque([sp])
+                        s.direction = random.choice(ALL_DIRS)
+                        s.grow_pending = 3
+                        s.alive = True
+                        s.effects = {"shield": 28}
+                        arena.log(f"↻ {s.name} respawned!", s.head_col)
+
+    # Tick active status effects & pull magnetized food
+    for s in arena.snakes:
+        if not s.alive:
+            continue
+        s.survived_ticks += 1
+        for eff in list(s.effects.keys()):
+            s.effects[eff] -= 1
+            if s.effects[eff] <= 0:
+                del s.effects[eff]
+        if s.has("magnet"):
+            hx, hy = s.head
+            for fp in list(arena.foods.keys()):
+                if arena.dist(s.head, fp) <= 7 and fp != s.head:
+                    dx = 0 if fp[0] == hx else (1 if hx > fp[0] else -1)
+                    dy = 0 if fp[1] == hy else (1 if hy > fp[1] else -1)
+                    cand = (fp[0] + dx, fp[1]) if abs(hx - fp[0]) >= abs(hy - fp[1]) else (fp[0], fp[1] + dy)
+                    if 0 <= cand[0] < arena.w and 0 <= cand[1] < arena.h and cand not in arena.foods:
+                        item = arena.foods.pop(fp)
+                        item.pos = cand
+                        arena.foods[cand] = item
+
+    # Determine which snakes move 1 step (or 2 if Turbo; skip odd ticks if Frozen)
+    def run_move_phase(phase: int) -> None:
+        arena.rebuild_caches()
+        movers: List[Tuple[Snake, Optional[Pos]]] = []
+
+        for s in arena.snakes:
+            if not s.alive:
+                continue
+            if phase == 1 and not s.has("turbo"):
+                continue
+            if phase == 0 and s.has("frozen") and (arena.tick_num % 2 == 1):
+                continue
+
+            if s.is_human:
+                if s.input_queue:
+                    nd = s.input_queue.popleft()
+                    if nd != OPPOSITE[s.direction] or len(s.body) == 1:
+                        s.direction = nd
+            else:
+                aidef = AI_BY_KEY[s.ai_key]
+                nd = aidef.fn(arena, s)
+                if nd != OPPOSITE[s.direction] or len(s.body) == 1:
+                    s.direction = nd
+
+            nxt = arena.step_pos(s.head, s.direction, allow_wrap=s.has("ghost"))
+            movers.append((s, nxt))
+
+        if not movers:
+            return
+
+        # Precompute tail-vacated body ownership map for simultaneous collision resolution
+        body_owner: Dict[Pos, Snake] = {}
+        for s in arena.snakes:
+            if not s.alive:
+                continue
+            moving = any(m[0].sid == s.sid for m in movers)
+            segs = list(s.body)
+            if moving and s.grow_pending == 0 and len(segs) > 0:
+                segs = segs[:-1]
+            for seg in segs:
+                body_owner[seg] = s
+
+        # Detect head-on collisions onto the exact same cell
+        dest_counts: Dict[Pos, List[Snake]] = {}
+        for s, nxt in movers:
+            if nxt is not None:
+                dest_counts.setdefault(nxt, []).append(s)
+
+        to_die: List[Tuple[Snake, Optional[Snake], str]] = []
+        moved_ok: List[Tuple[Snake, Pos]] = []
+
+        for s, nxt in movers:
+            if nxt is None:
+                if s.has("shield"):
+                    # Shield bounces snake along a safe turn instead of dying!
+                    s.effects.pop("shield", None)
+                    arena.burst(s.head, (75, 245, 255), 4)
+                    alt = arena.safe_dirs(s)
+                    if alt:
+                        s.direction, nxt = alt[0]
+                        moved_ok.append((s, nxt))
+                        arena.log(f"◈ {s.name}'s shield deflected wall!", (75, 245, 255))
+                        continue
+                to_die.append((s, None, "hit the arena wall"))
+                continue
+
+            if not s.has("ghost"):
+                # Head-on collision with another snake
+                rivals_here = [r for r in dest_counts.get(nxt, []) if r.sid != s.sid and not r.has("ghost")]
+                if rivals_here:
+                    if s.has("shield"):
+                        s.effects.pop("shield", None)
+                        arena.burst(nxt, (75, 245, 255), 4)
+                        moved_ok.append((s, nxt))
+                        arena.log(f"◈ {s.name}'s shield won head-on clash!", (75, 245, 255))
+                        continue
+                    # Longer snake survives head-on if strictly longer by >= 2, else both crash
+                    strongest = max(rivals_here, key=lambda r: len(r.body))
+                    if len(s.body) >= len(strongest.body) + 2:
+                        moved_ok.append((s, nxt))
+                        continue
+                    to_die.append((s, strongest, "head-on collision"))
+                    continue
+
+                # Body collision
+                owner = body_owner.get(nxt)
+                if owner is not None:
+                    if s.has("shield"):
+                        s.effects.pop("shield", None)
+                        arena.burst(nxt, (75, 245, 255), 4)
+                        moved_ok.append((s, nxt))
+                        arena.log(f"◈ {s.name} smashed through with Shield!", (75, 245, 255))
+                        continue
+                    reason = "tangled into itself" if owner.sid == s.sid else f"crashed into {owner.name}"
+                    to_die.append((s, None if owner.sid == s.sid else owner, reason))
+                    continue
+
+            moved_ok.append((s, nxt))
+
+        # Apply movements
+        for s, nxt in moved_ok:
+            s.body.appendleft(nxt)
+            if s.grow_pending > 0:
+                s.grow_pending -= 1
+            else:
+                s.body.pop()
+            if len(s.body) > s.peak_len:
+                s.peak_len = len(s.body)
+            _eat_at(arena, s, nxt)
+
+        # Apply deaths
+        for victim, killer, reason in to_die:
+            if victim.alive:
+                _kill_snake(arena, victim, killer, reason)
+
+    run_move_phase(0)
+    run_move_phase(1)
+
+    # Replenish apples, golden fruits & powerups
+    alive_snakes = [s for s in arena.snakes if s.alive]
+    want_apples = max(4, min(14, len(alive_snakes) + 3))
+    cur_apples = sum(1 for f in arena.foods.values() if f.kind == "apple")
+    while cur_apples < want_apples:
+        arena.spawn_food("apple")
+        cur_apples += 1
+
+    if random.random() < 0.025 and sum(1 for f in arena.foods.values() if f.kind == "golden") < 2:
+        arena.spawn_food("golden")
+
+    if arena.powerup_mode != "off":
+        max_pu = 5 if arena.powerup_mode == "chaos" else 3
+        chance = 0.095 if arena.powerup_mode == "chaos" else 0.036
+        if len(arena.powerups) < max_pu and random.random() < chance:
+            arena.spawn_powerup()
+
+    # Check round completion
+    if arena.game_mode == "elimination":
+        total = len(arena.snakes)
+        if (total > 1 and len(alive_snakes) <= 1) or (total == 1 and len(alive_snakes) == 0):
+            arena.round_over = True
+            if len(alive_snakes) == 1:
+                arena.winner = alive_snakes[0]
+            else:
+                arena.winner = max(arena.snakes, key=lambda s: (s.score, s.survived_ticks))
+    else:
+        if arena.tick_num >= arena.endless_limit:
+            arena.round_over = True
+            arena.winner = max(arena.snakes, key=lambda s: (s.score, s.kills, s.peak_len))
+
+
+# =============================================================================
+# 24-Bit True-Color Renderer (Arena, Sidebar HUD, Lobby & Podium)
+# =============================================================================
+
+FLOOR_A: RGB = (10, 14, 24)
+FLOOR_B: RGB = (13, 18, 30)
+PANEL_BG: RGB = (12, 16, 28)
+
+
+def compute_board_dims(cols: int, rows: int) -> Tuple[int, int, int]:
+    """Return (grid_w, grid_h, sidebar_w) fitting the terminal cleanly."""
+    sidebar_w = 34 if cols >= 92 else (28 if cols >= 74 else 0)
+    avail_cols = cols - (sidebar_w + 1 if sidebar_w else 0)
+    grid_w = max(18, min(46, (avail_cols - 2) // 2))
+    grid_h = max(12, min(30, rows - 4))
+    return grid_w, grid_h, sidebar_w
+
+
+def _truncate_vis(s: str, width: int) -> str:
+    return s[:width].ljust(width)
+
+
+def render_game(
+    arena: Arena,
+    cfg: MatchConfig,
+    speed_mult: float,
+    paused: bool,
+    round_num: int,
+    ai_wins: Dict[str, int],
+    rematch_cd: Optional[float] = None,
+) -> str:
+    cols, rows = shutil.get_terminal_size((110, 32))
+    gw, gh = arena.w, arena.h
+    sidebar_w = max(0, min(36, cols - (gw * 2 + 3)))
+    if sidebar_w < 24:
+        sidebar_w = 0
+
+    # Build 2D cell grid of (glyph_2char, fg_rgb, bg_rgb)
+    # Pre-index snake segments & particles for O(1) lookup
+    seg_map: Dict[Pos, Tuple[Snake, int]] = {}
+    for s in arena.snakes:
+        if not s.alive:
+            continue
+        for idx, pos in enumerate(s.body):
+            # Prioritize heads over bodies on overlap (e.g. Ghost phase)
+            if pos not in seg_map or idx == 0:
+                seg_map[pos] = (s, idx)
+
+    part_map: Dict[Pos, Particle] = {p.pos: p for p in arena.particles}
+
+    t_pulse = 0.5 + 0.5 * math.sin(arena.tick_num * 0.45)
+    border_col: RGB = (55, 215, 245) if arena.wrap else (95, 115, 225)
+    if any(s.alive and s.has("frozen") for s in arena.snakes):
+        border_col = blend(border_col, (140, 225, 255), 0.55)
+
+    # Top title bar
+    mode_tag = "AI SPECTATOR" if cfg.watch_only else "PLAYER + AI"
+    wall_tag = "WRAP" if arena.wrap else "WALLS"
+    alive_cnt = sum(1 for s in arena.snakes if s.alive)
+    status_mid = "  PAUSED  " if paused else f"  {mode_tag} │ {wall_tag} │ {speed_mult:.1f}x │ Alive {alive_cnt}/{len(arena.snakes)} │ Rd #{round_num} "
+    header = (
+        f"{bg((16, 22, 38))}{fg((80, 245, 255))}{BOLD} ✦ NEON SNAKE ARENA {RESET}"
+        f"{bg((16, 22, 38))}{fg((190, 215, 240))}{status_mid}"
+    )
+    pad_hdr = max(0, cols - (20 + len(status_mid)))
+    header += f"{bg((16, 22, 38))}{' ' * pad_hdr}{RESET}"
+
+    # Build right sidebar lines
+    side_lines: List[str] = []
+    if sidebar_w > 0:
+        inner_w = sidebar_w - 2
+        s_top = f"{fg((65, 95, 155))}╭{'─' * inner_w}╮{RESET}"
+        s_bot = f"{fg((65, 95, 155))}╰{'─' * inner_w}╯{RESET}"
+        side_lines.append(s_top)
+
+        def s_row(content: str, vis_len: int) -> None:
+            pad = max(0, inner_w - vis_len)
+            side_lines.append(f"{fg((65, 95, 155))}│{RESET}{bg(PANEL_BG)}{content}{' ' * pad}{RESET}{fg((65, 95, 155))}│{RESET}")
+
+        title_l = " LEADERBOARD"
+        s_row(f"{BOLD}{fg((105, 235, 255))}{title_l}{RESET}", len(title_l))
+        s_row(f"{fg((55, 75, 115))}{'─' * inner_w}{RESET}", inner_w)
+
+        ranked = sorted(arena.snakes, key=lambda x: (x.alive, x.score, len(x.body)), reverse=True)
+        for rank_i, sn in enumerate(ranked[:10], 1):
+            st_icon = "●" if sn.alive else "☠"
+            col_dot = sn.head_col if sn.alive else (105, 110, 125)
+            badges = "".join(POWERUP_BY_KEY[e].badge for e in ("shield", "ghost", "turbo", "magnet", "double") if sn.has(e))
+            if sn.has("frozen"):
+                badges += "✻"
+            name_cut = sn.name[:11]
+            info = f" {st_icon} {name_cut:<11} {sn.score:>4} L{len(sn.body):<2}"
+            extra = f" {badges}" if badges else ""
+            # Keep exact visible width safe
+            vis = len(info) + len(extra)
+            if vis > inner_w:
+                extra = ""
+                vis = len(info)
+            col_txt = (235, 245, 255) if sn.alive else (110, 118, 138)
+            if sn.is_human and sn.alive:
+                col_txt = (120, 255, 185)
+            s_row(f"{fg(col_dot)} {st_icon} {fg(col_txt)}{name_cut:<11} {fg((255, 220, 110))}{sn.score:>4} {fg((145, 180, 215))}L{len(sn.body):<2}{fg((140, 245, 255))}{extra}", vis)
+
+        # Tournament AI win tally in watch mode (or multi-round play)
+        if ai_wins:
+            s_row(f"{fg((55, 75, 115))}{'─' * inner_w}{RESET}", inner_w)
+            tw_hdr = " TOP AI WINS"
+            s_row(f"{BOLD}{fg((255, 215, 90))}{tw_hdr}{RESET}", len(tw_hdr))
+            top_ai = sorted(ai_wins.items(), key=lambda kv: kv[1], reverse=True)[:3]
+            for ak, wc in top_ai:
+                lbl = AI_BY_KEY[ak].name if ak in AI_BY_KEY else ak.upper()
+                line_t = f"  ★ {lbl[:inner_w - 9]:<{inner_w - 9}} {wc:>2}W"
+                s_row(f"{fg((240, 215, 125))}{line_t}", len(line_t))
+
+        # Powerup legend
+        s_row(f"{fg((55, 75, 115))}{'─' * inner_w}{RESET}", inner_w)
+        p_hdr = " POWERUPS"
+        s_row(f"{BOLD}{fg((255, 145, 235))}{p_hdr}{RESET}", len(p_hdr))
+        pairs = [
+            ("»»Turbo", "◈ Shield"),
+            ("◌ Ghost", "◎ Magnet"),
+            ("✻ Frost", "2×Score"),
+            ("✂ Trim",  "✹ Bomb"),
+            ("✦ Feast", "◆ Gold"),
+        ]
+        for left_p, right_p in pairs:
+            if len(side_lines) < gh - 4:
+                txt = f" {left_p:<10} {right_p}"
+                s_row(f"{fg((185, 205, 230))}{txt[:inner_w]}", min(len(txt), inner_w))
+
+        # Live feed
+        if len(side_lines) < gh - 1:
+            s_row(f"{fg((55, 75, 115))}{'─' * inner_w}{RESET}", inner_w)
+            for ev_txt, ev_col in list(arena.events)[: max(1, gh - len(side_lines))]:
+                cut = f" {ev_txt[:inner_w - 2]}"
+                s_row(f"{fg(ev_col)}{cut}", len(cut))
+
+        while len(side_lines) < gh + 1:
+            s_row("", 0)
+        side_lines = side_lines[: gh + 1]
+        side_lines.append(s_bot)
+
+    # Render board frame rows
+    out: List[str] = ["\033[H", header, "\n"]
+    top_border = f"{fg(border_col)}╭{'─' * (gw * 2)}╮{RESET}"
+    bot_border = f"{fg(border_col)}╰{'─' * (gw * 2)}╯{RESET}"
+
+    out.append(top_border + ((" " + side_lines[0]) if side_lines else "") + "\033[K\n")
+
+    for y in range(gh):
+        row_parts: List[str] = [f"{fg(border_col)}│{RESET}"]
+        prev_fg: Optional[RGB] = None
+        prev_bg: Optional[RGB] = None
+
+        for x in range(gw):
+            pos = (x, y)
+            f_bg = FLOOR_A if ((x + y) & 1) == 0 else FLOOR_B
+            glyph = "  "
+            cell_fg = (200, 200, 200)
+            cell_bg = f_bg
+
+            if pos in seg_map:
+                sn, idx = seg_map[pos]
+                n_len = max(1, len(sn.body) - 1)
+                frac = idx / n_len
+                base_c = blend(sn.head_col, sn.tail_col, frac)
+                if sn.has("frozen"):
+                    base_c = blend(base_c, (120, 220, 255), 0.55)
+                if sn.has("ghost"):
+                    cell_fg = blend(base_c, (235, 200, 255), 0.35)
+                    cell_bg = f_bg
+                    glyph = "◌ " if idx == 0 else "░░"
+                elif idx == 0:
+                    # Bright glowing directional head
+                    cell_bg = base_c
+                    cell_fg = (12, 16, 26)
+                    if sn.has("shield"):
+                        cell_bg = blend(base_c, (140, 250, 255), 0.45)
+                    elif sn.has("turbo"):
+                        cell_bg = blend(base_c, (255, 240, 120), 0.45)
+                    glyph = DIR_GLYPH[sn.direction]
+                else:
+                    # Sleek rounded neon body segments with subtle powerup accents
+                    if sn.has("shield") and idx % 2 == 1:
+                        cell_fg = (180, 250, 255)
+                        cell_bg = scale_rgb(base_c, 0.85)
+                        glyph = "▪ "
+                    elif sn.has("double") and (idx + arena.tick_num) % 3 == 0:
+                        cell_fg = (255, 245, 130)
+                        cell_bg = base_c
+                        glyph = "· "
+                    else:
+                        cell_bg = base_c
+                        cell_fg = scale_rgb(base_c, 0.55)
+                        glyph = "  " if idx < len(sn.body) - 1 else "▫ "
+            elif pos in arena.powerups:
+                pu = arena.powerups[pos]
+                cell_fg = blend(pu.pdef.color, (255, 255, 255), 0.35 * t_pulse)
+                cell_bg = blend(f_bg, pu.pdef.color, 0.22 + 0.14 * t_pulse)
+                glyph = pu.pdef.glyph
+            elif pos in arena.foods:
+                fd = arena.foods[pos]
+                cell_fg = fd.color
+                cell_bg = f_bg
+                if fd.kind == "golden":
+                    cell_fg = blend(fd.color, (255, 255, 220), 0.45 * t_pulse)
+                    glyph = "◆ "
+                elif fd.kind == "loot":
+                    glyph = "• "
+                else:
+                    glyph = "● "
+            elif pos in part_map:
+                pt = part_map[pos]
+                cell_fg = pt.color
+                cell_bg = f_bg
+                glyph = pt.glyph
+
+            if cell_bg != prev_bg:
+                row_parts.append(bg(cell_bg))
+                prev_bg = cell_bg
+            if cell_fg != prev_fg:
+                row_parts.append(fg(cell_fg))
+                prev_fg = cell_fg
+            row_parts.append(glyph)
+
+        row_parts.append(f"{RESET}{fg(border_col)}│{RESET}")
+        if side_lines and (y + 1) < len(side_lines):
+            row_parts.append(" " + side_lines[y + 1])
+        row_parts.append("\033[K\n")
+        out.append("".join(row_parts))
+
+    out.append(bot_border + ((" " + side_lines[-1]) if side_lines else "") + "\033[K\n")
+
+    # Bottom control footer
+    if cfg.watch_only:
+        foot = " [Space] Pause  [+/-] Speed  [r] Next Round  [v] Auto-Rematch:" + ("ON" if cfg.auto_rematch else "OFF") + "  [m] Lobby  [q] Quit"
+    else:
+        foot = " [WASD/Arrows] Steer  [Space] Pause  [+/-] Speed  [r] Restart  [m] Lobby  [q] Quit"
+    out.append(f"{bg((16, 22, 38))}{fg((155, 185, 220))}{foot[:cols].ljust(cols)}{RESET}")
+
+    # Centered Round-Over Podium Overlay
+    if arena.round_over and arena.winner is not None:
+        w_sn = arena.winner
+        ai_lbl = "HUMAN PLAYER" if w_sn.is_human else f"{AI_BY_KEY[w_sn.ai_key].name} ({w_sn.ai_key})"
+        box_w = min(gw * 2 - 2, 48)
+        top_r = max(3, (gh - 8) // 2 + 2)
+        left_c = max(3, (gw * 2 - box_w) // 2 + 2)
+        cd_msg = f"Next round in {rematch_cd:.1f}s..." if (rematch_cd is not None and rematch_cd > 0) else "[Enter/r] Rematch  [m] Lobby  [q] Quit"
+        podium_lines = [
+            ("★ ROUND COMPLETE ★", (255, 220, 75), True),
+            (f"Winner: {w_sn.name}", w_sn.head_col, True),
+            (f"Brain:  {ai_lbl}", (185, 220, 255), False),
+            (f"Score: {w_sn.score}   Kills: {w_sn.kills}   Peak Len: {w_sn.peak_len}", (225, 235, 245), False),
+            ("", (100, 100, 100), False),
+            (cd_msg, (130, 235, 210), False),
+        ]
+        ov: List[str] = []
+        ov.append(f"\033[{top_r};{left_c}H{bg((18, 26, 46))}{fg((255, 215, 80))}╭{'─' * (box_w - 2)}╮{RESET}")
+        for i, (txt, col, is_b) in enumerate(podium_lines, 1):
+            centered = txt[: box_w - 4].center(box_w - 2)
+            st = BOLD if is_b else ""
+            ov.append(f"\033[{top_r + i};{left_c}H{bg((18, 26, 46))}{fg((255, 215, 80))}│{st}{fg(col)}{centered}{RESET}{bg((18, 26, 46))}{fg((255, 215, 80))}│{RESET}")
+        ov.append(f"\033[{top_r + len(podium_lines) + 1};{left_c}H{bg((18, 26, 46))}{fg((255, 215, 80))}╰{'─' * (box_w - 2)}╯{RESET}")
+        out.append("".join(ov))
+
+    return "".join(out)
+
+
+# =============================================================================
+# Interactive Neon Lobby & AI Roster Customizer
+# =============================================================================
+
+def render_lobby(cfg: MatchConfig, cursor: int, roster_open: bool, roster_slot: int) -> str:
+    cols, rows = shutil.get_terminal_size((100, 30))
+    out: List[str] = ["\033[H\033[2J"]
+    out.append(f" {BOLD}{fg((80, 245, 255))}✦ NEON SNAKE ARENA{RESET}  {fg((155, 185, 220))}Powerups • Up to 9 AI Snakes • 20 Distinct AI Brains{RESET}\n")
+    out.append(f"{fg((60, 85, 130))}{'─' * cols}{RESET}\n")
+
+    if roster_open:
+        out.append(f" {BOLD}{fg((255, 215, 80))}CUSTOM AI ROSTER ({cfg.num_bots} Bots){RESET}  {fg((145, 165, 195))}[↑↓] Bot Slot  [←→] Change AI (20 types)  [Enter/Esc] Back{RESET}\n\n")
+        for i in range(max(1, cfg.num_bots)):
+            akey = cfg.custom_ais[i % len(cfg.custom_ais)]
+            ad = AI_BY_KEY[akey]
+            _, hc, _ = SNAKE_PALETTES[(i + 1) % len(SNAKE_PALETTES)]
+            sel = (i == roster_slot)
+            if sel:
+                out.append(f" {bg((35, 75, 115))}{BOLD}{fg((255, 255, 255))}▶ Bot {i + 1}: ◀ {ad.name:<16} ({ad.key:<11}) ▶  {ad.desc}{RESET}\033[K\n")
+            else:
+                out.append(f"   {fg(hc)}●{RESET} Bot {i + 1}:   {ad.name:<16} {fg((130, 150, 180))}({ad.key:<11})  {ad.desc}{RESET}\033[K\n")
+        return "".join(out)
+
+    preset_label = AI_PRESETS[cfg.ai_preset][0] if cfg.ai_preset in AI_PRESETS else (
+        f"All {AI_BY_KEY[cfg.ai_preset].name}" if cfg.ai_preset in AI_BY_KEY else (
+            "Custom Slot-by-Slot (Press Enter to Edit)" if cfg.ai_preset == "custom" else cfg.ai_preset
+        )
+    )
+    items = [
+        ("Game Mode",       "AI SPECTATOR (Watch Only)" if cfg.watch_only else "PLAY (Human vs AI)"),
+        ("AI Snakes",       f"{cfg.num_bots} AI snake(s)" + (" (min 2 in Watch)" if cfg.watch_only else " (0–9)")),
+        ("AI Roster",       preset_label),
+        ("Edit Bot Slots",  "Customize each bot's AI brain individually ->"),
+        ("Arena Walls",     "Wrap-Around Portals" if cfg.wrap else "Solid Neon Walls"),
+        ("Powerups",        cfg.powerup_mode.upper()),
+        ("Game Speed",      f"{cfg.speed_name.upper()} ({SPEED_TPS[cfg.speed_name]:.1f} tps)"),
+        ("Match Rules",     "Last Snake Standing" if cfg.game_mode == "elimination" else "Endless Respawn (60s)"),
+        ("▶ START MATCH",   "Launch straight into the Neon Arena!"),
+    ]
+
+    for idx, (label, val) in enumerate(items):
+        is_sel = (idx == cursor)
+        is_start = (idx == len(items) - 1)
+        if is_sel:
+            bcol = (35, 130, 95) if is_start else (35, 78, 125)
+            out.append(f" {bg(bcol)}{BOLD}{fg((255, 255, 255))} ▶ {label:<16}  {val:<44} {RESET}\033[K\n")
+        else:
+            lcol = (95, 255, 175) if is_start else (165, 200, 235)
+            out.append(f"    {fg(lcol)}{label:<16}{RESET}  {fg((220, 230, 245))}{val}{RESET}\033[K\n")
+
+    out.append(f"\n{fg((60, 85, 130))}{'─' * cols}{RESET}\n")
+    out.append(f" {fg((135, 175, 215))}[↑↓] Navigate   [←→/Space] Change Option   [Enter] Start / Edit   [q] Quit{RESET}\n")
+    out.append(f" {fg((110, 140, 175))}20 AI Brains: " + ", ".join(a.key for a in AI_REGISTRY[:10]) + "\n")
+    out.append(f"               " + ", ".join(a.key for a in AI_REGISTRY[10:]) + f"{RESET}\n")
+    return "".join(out)
+
+
+# =============================================================================
+# Non-Blocking Terminal Input
+# =============================================================================
+
+def read_key_nonblocking() -> Optional[str]:
+    if not sys.stdin.isatty():
+        return None
+    if not select.select([sys.stdin], [], [], 0.0)[0]:
+        return None
+    ch = os.read(sys.stdin.fileno(), 1)
+    if not ch:
+        return None
+    if ch == b"\x1b":
+        if select.select([sys.stdin], [], [], 0.015)[0]:
+            seq = os.read(sys.stdin.fileno(), 2)
+            if seq == b"[A":
+                return "UP"
+            if seq == b"[B":
+                return "DOWN"
+            if seq == b"[C":
+                return "RIGHT"
+            if seq == b"[D":
+                return "LEFT"
+        return "ESC"
+    return ch.decode("utf-8", errors="ignore")
+
+
+# =============================================================================
+# CLI & Main Loop
+# =============================================================================
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        prog="snake",
+        description="Neon Snake Arena — Powerups, up to 9 AI snakes, 20 AI brains & AI spectator mode.",
+    )
+    p.add_argument("-w", "--watch", "--spectate", "--ai-only", action="store_true",
+                   help="Launch straight into a full AI-only spectator match to watch.")
+    p.add_argument("--quick", action="store_true",
+                   help="Skip the interactive lobby and start playing immediately.")
+    p.add_argument("-b", "--bots", type=int, default=None,
+                   help="Number of AI snakes (0-9 in play mode, 2-9 in watch mode; default: 5 play / 9 watch).")
+    p.add_argument("--ais", default="random",
+                   help="AI roster: preset (random, predators, tacticians, chaos, arcade), single AI key, or comma-separated keys.")
+    p.add_argument("--list-ais", action="store_true",
+                   help="List all 20 available AI types and exit.")
+    p.add_argument("--list-powerups", action="store_true",
+                   help="List all 9 powerups and exit.")
+    p.add_argument("--wrap", action="store_true",
+                   help="Enable wrap-around portal walls.")
+    p.add_argument("--powerups", choices=("normal", "chaos", "off"), default="normal",
+                   help="Powerup frequency (default: normal).")
+    p.add_argument("--speed", choices=("chill", "normal", "fast", "insane"), default="normal",
+                   help="Base game speed (default: normal).")
+    p.add_argument("--mode", choices=("elimination", "endless"), default="elimination",
+                   help="Match rules: elimination (Last Snake Standing) or endless (60s respawn).")
+    p.add_argument("--rounds", type=int, default=0,
+                   help="Number of rounds in watch/tournament mode (0 = unlimited).")
+    p.add_argument("--no-auto-rematch", action="store_true",
+                   help="Wait for keypress after a round instead of auto-starting the next round in watch mode.")
+    p.add_argument("--ticks", type=int, default=0,
+                   help="Run a fixed number of ticks and exit (useful for testing/benchmarking).")
+    return p.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+
+    if args.list_ais:
+        print(f"Available AI Types ({len(AI_REGISTRY)} total):")
+        for i, a in enumerate(AI_REGISTRY, 1):
+            print(f"  [{i:>2}] {a.key:<12} {a.name:<16} ({a.tag:<5}) — {a.desc}")
+        print("\nPresets (--ais <preset>): " + ", ".join(AI_PRESETS.keys()))
+        return 0
+
+    if args.list_powerups:
+        print(f"Available Powerups ({len(POWERUPS)} total):")
+        for p in POWERUPS:
+            dur = f"{p.duration} ticks" if p.duration > 0 else "instant"
+            print(f"  {p.badge:<2} {p.key:<8} {p.name:<10} ({dur:<9}) — {p.desc}")
+        return 0
+
+    watch = args.watch
+    if args.bots is None:
+        num_bots = 9 if watch else 5
+    else:
+        num_bots = max(2 if watch else 0, min(9, args.bots))
+
+    cfg = MatchConfig(
+        watch_only=watch,
+        num_bots=num_bots,
+        ai_preset=args.ais,
+        wrap=args.wrap,
+        powerup_mode=args.powerups,
+        speed_name=args.speed,
+        game_mode=args.mode,
+        auto_rematch=not args.no_auto_rematch,
+        rounds_limit=max(0, args.rounds),
+    )
+
+    running = True
+    resized = False
+
+    def on_stop(_s: int, _f: object) -> None:
+        nonlocal running
+        running = False
+
+    def on_winch(_s: int, _f: object) -> None:
+        nonlocal resized
+        resized = True
+
+    signal.signal(signal.SIGINT, on_stop)
+    signal.signal(signal.SIGTERM, on_stop)
+    signal.signal(signal.SIGWINCH, on_winch)
+
+    stdin_fd = sys.stdin.fileno() if sys.stdin.isatty() else -1
+    old_termios = None
+    is_tty = sys.stdout.isatty()
+
+    preset_cycle = list(AI_PRESETS.keys()) + ["custom"] + [a.key for a in AI_REGISTRY]
+    powerup_cycle = ["normal", "chaos", "off"]
+    speed_cycle = ["chill", "normal", "fast", "insane"]
+    mode_cycle = ["elimination", "endless"]
+    speed_mults = [0.5, 1.0, 1.5, 2.0, 3.0, 5.0]
+    speed_idx = 1
+
+    try:
+        if stdin_fd >= 0:
+            old_termios = termios.tcgetattr(stdin_fd)
+            tty.setcbreak(stdin_fd)
+        if is_tty:
+            sys.stdout.write("\033[?1049h\033[?25l\033[2J\033[H")
+            sys.stdout.flush()
+
+        in_lobby = not (args.watch or args.quick or args.ticks > 0)
+        lobby_cursor = 8
+        roster_open = False
+        roster_slot = 0
+
+        round_num = 1
+        ai_wins: Dict[str, int] = {}
+        paused = False
+        arena: Optional[Arena] = None
+        round_over_at: Optional[float] = None
+        total_ticks = 0
+
+        def start_round(new_round_num: int) -> None:
+            nonlocal arena, paused, round_over_at, round_num
+            round_num = new_round_num
+            ts = shutil.get_terminal_size((110, 32))
+            gw, gh, _ = compute_board_dims(ts.columns, ts.lines)
+            if cfg.watch_only and cfg.num_bots < 2:
+                cfg.num_bots = 2
+            arena = create_arena(cfg, gw, gh)
+            paused = False
+            round_over_at = None
+            if is_tty:
+                sys.stdout.write("\033[2J\033[H")
+
+        if not in_lobby:
+            start_round(1)
+
+        last_tick = time.monotonic()
+
+        while running:
+            if resized:
+                resized = False
+                if is_tty:
+                    sys.stdout.write("\033[2J\033[H")
+
+            # Drain all pending keys
+            while True:
+                key = read_key_nonblocking()
+                if key is None:
+                    break
+
+                if in_lobby:
+                    if key in ("q", "Q", "\x03"):
+                        running = False
+                        break
+                    if roster_open:
+                        n_slots = max(1, cfg.num_bots)
+                        if key in ("ESC", "\r", "\n"):
+                            roster_open = False
+                            cfg.ai_preset = "custom"
+                            if key in ("\r", "\n"):
+                                lobby_cursor = 8
+                        elif key in ("UP", "k", "K"):
+                            roster_slot = (roster_slot - 1) % n_slots
+                        elif key in ("DOWN", "j", "J"):
+                            roster_slot = (roster_slot + 1) % n_slots
+                        elif key in ("LEFT", "h", "H", "RIGHT", "l", "L"):
+                            step = 1 if key in ("RIGHT", "l", "L") else -1
+                            cur_k = cfg.custom_ais[roster_slot]
+                            cur_i = next((i for i, a in enumerate(AI_REGISTRY) if a.key == cur_k), 0)
+                            cfg.custom_ais[roster_slot] = AI_REGISTRY[(cur_i + step) % len(AI_REGISTRY)].key
+                        continue
+
+                    if key in ("UP", "k", "K"):
+                        lobby_cursor = (lobby_cursor - 1) % 9
+                    elif key in ("DOWN", "j", "J"):
+                        lobby_cursor = (lobby_cursor + 1) % 9
+                    elif key in ("LEFT", "h", "H", "RIGHT", "l", "L", " "):
+                        delta = -1 if key in ("LEFT", "h", "H") else 1
+                        if lobby_cursor == 0:
+                            cfg.watch_only = not cfg.watch_only
+                            if cfg.watch_only and cfg.num_bots < 2:
+                                cfg.num_bots = 9
+                        elif lobby_cursor == 1:
+                            lo = 2 if cfg.watch_only else 0
+                            cfg.num_bots = max(lo, min(9, cfg.num_bots + delta))
+                        elif lobby_cursor == 2:
+                            ci = preset_cycle.index(cfg.ai_preset) if cfg.ai_preset in preset_cycle else 0
+                            cfg.ai_preset = preset_cycle[(ci + delta) % len(preset_cycle)]
+                        elif lobby_cursor == 3:
+                            if cfg.num_bots < 1:
+                                cfg.num_bots = 1
+                            roster_open = True
+                            roster_slot = 0
+                        elif lobby_cursor == 4:
+                            cfg.wrap = not cfg.wrap
+                        elif lobby_cursor == 5:
+                            cfg.powerup_mode = powerup_cycle[(powerup_cycle.index(cfg.powerup_mode) + delta) % len(powerup_cycle)]
+                        elif lobby_cursor == 6:
+                            cfg.speed_name = speed_cycle[(speed_cycle.index(cfg.speed_name) + delta) % len(speed_cycle)]
+                        elif lobby_cursor == 7:
+                            cfg.game_mode = mode_cycle[(mode_cycle.index(cfg.game_mode) + delta) % len(mode_cycle)]
+                        elif lobby_cursor == 8 and key == " ":
+                            in_lobby = False
+                            start_round(1)
+                    elif key in ("\r", "\n"):
+                        if lobby_cursor == 3 or (lobby_cursor == 2 and cfg.ai_preset == "custom"):
+                            if cfg.num_bots < 1:
+                                cfg.num_bots = 1
+                            roster_open = True
+                            roster_slot = 0
+                        else:
+                            in_lobby = False
+                            start_round(1)
+                    continue
+
+                # In-game keys
+                if key in ("q", "Q", "ESC", "\x03"):
+                    running = False
+                    break
+                elif key in ("m", "M"):
+                    in_lobby = True
+                    roster_open = False
+                    break
+                elif key in ("r", "R") or (arena is not None and arena.round_over and key in ("\r", "\n")):
+                    start_round(round_num + 1)
+                    break
+                elif key in (" ", "p", "P"):
+                    if arena is not None and not arena.round_over:
+                        paused = not paused
+                elif key in ("+", "=", "]"):
+                    speed_idx = min(len(speed_mults) - 1, speed_idx + 1)
+                elif key in ("-", "_", "["):
+                    speed_idx = max(0, speed_idx - 1)
+                elif key in ("v", "V"):
+                    cfg.auto_rematch = not cfg.auto_rematch
+                elif arena is not None and not cfg.watch_only:
+                    human = next((s for s in arena.snakes if s.is_human and s.alive), None)
+                    if human is not None:
+                        if key in ("UP", "w", "W", "k", "K"):
+                            human.queue_dir(UP)
+                        elif key in ("DOWN", "s", "S", "j", "J"):
+                            human.queue_dir(DOWN)
+                        elif key in ("LEFT", "a", "A", "h", "H"):
+                            human.queue_dir(LEFT)
+                        elif key in ("RIGHT", "d", "D", "l", "L"):
+                            human.queue_dir(RIGHT)
+
+            if not running:
+                break
+
+            if in_lobby:
+                if is_tty:
+                    sys.stdout.write(render_lobby(cfg, lobby_cursor, roster_open, roster_slot))
+                    sys.stdout.flush()
+                time.sleep(0.03)
+                continue
+
+            assert arena is not None
+            now = time.monotonic()
+            tps = SPEED_TPS[cfg.speed_name] * speed_mults[speed_idx]
+            tick_dt = 1.0 / max(1.0, tps)
+
+            if args.ticks > 0:
+                # Headless / fixed-tick fast execution mode
+                step_arena(arena)
+                total_ticks += 1
+                if arena.round_over:
+                    if arena.winner is not None and not arena.winner.is_human:
+                        ai_wins[arena.winner.ai_key] = ai_wins.get(arena.winner.ai_key, 0) + 1
+                    start_round(round_num + 1)
+                if total_ticks >= args.ticks:
+                    break
+                continue
+
+            if not paused and not arena.round_over and (now - last_tick) >= tick_dt:
+                last_tick = now
+                step_arena(arena)
+                if arena.round_over:
+                    round_over_at = now
+                    if arena.winner is not None:
+                        wkey = "human" if arena.winner.is_human else arena.winner.ai_key
+                        ai_wins[wkey] = ai_wins.get(wkey, 0) + 1
+
+            rematch_cd: Optional[float] = None
+            if arena.round_over and cfg.watch_only and cfg.auto_rematch and round_over_at is not None:
+                if cfg.rounds_limit > 0 and round_num >= cfg.rounds_limit:
+                    rematch_cd = None
+                else:
+                    rematch_cd = max(0.0, 3.5 - (now - round_over_at))
+                    if rematch_cd <= 0.0:
+                        start_round(round_num + 1)
+                        last_tick = now
+                        continue
+
+            if is_tty:
+                frame = render_game(arena, cfg, speed_mults[speed_idx], paused, round_num, ai_wins, rematch_cd)
+                sys.stdout.write(frame)
+                sys.stdout.flush()
+
+            time.sleep(0.014)
+
+    finally:
+        if old_termios is not None and stdin_fd >= 0:
+            termios.tcsetattr(stdin_fd, termios.TCSADRAIN, old_termios)
+        if is_tty:
+            sys.stdout.write(f"{RESET}\033[?25h\033[?1049l")
+            sys.stdout.flush()
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
