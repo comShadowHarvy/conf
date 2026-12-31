@@ -711,6 +711,7 @@ class FireScene(Scene):
         self.pw = self.w
         self.ph = self.h * 2
         self.heat: List[List[float]] = [[0.0] * self.pw for _ in range(self.ph)]
+        self.display_heat: List[List[float]] = [[0.0] * self.pw for _ in range(self.ph)]
         self.canvas = PixelCanvas(self.w, self.h)
         # Prebuild 256-entry fire palette (black -> deep red -> orange -> gold -> white)
         self.palette: List[RGB] = []
@@ -729,19 +730,23 @@ class FireScene(Scene):
                 f = (t - 0.85) / 0.15
                 self.palette.append((255, 237 + int(18 * f), 60 + int(195 * f)))
         self.t = 0.0
+        self.sim_accum = 0.0
+        # Warm up a few steps so the fire starts already glowing instead of empty
+        for _ in range(18):
+            self._propagate()
+        self.display_heat = [list(row) for row in self.heat]
 
-    def step(self, dt: float) -> None:
-        self.t += dt
+    def _propagate(self) -> None:
         pw, ph = self.pw, self.ph
         heat = self.heat
-        # Hot ember floor with flickering waves
+        # Rolling organic ember floor
         bottom = heat[ph - 1]
         for x in range(pw):
-            wave = 0.5 + 0.5 * math.sin(x * 0.14 + self.t * 3.5)
-            bottom[x] = 215.0 + 40.0 * wave if random.random() > 0.12 else random.uniform(120.0, 210.0)
+            wave = 0.5 + 0.5 * math.sin(x * 0.11 + self.t * 1.35) * math.cos(x * 0.05 - self.t * 0.7)
+            bottom[x] = 205.0 + 50.0 * wave if random.random() > 0.08 else random.uniform(135.0, 210.0)
 
-        # Propagate upward with slight cooling & wind jitter
-        cool_scale = max(1.6, 260.0 / max(12, ph))
+        # Propagate upward smoothly with soft neighbor blending
+        cool_scale = max(1.4, 245.0 / max(12, ph))
         for y in range(ph - 2, -1, -1):
             cur = heat[y]
             below = heat[y + 1]
@@ -751,12 +756,33 @@ class FireScene(Scene):
                     sx = 0
                 elif sx >= pw:
                     sx = pw - 1
-                val = below[sx] - random.uniform(0.0, cool_scale * 2.15)
+                blended = below[sx] * 0.65 + below[x] * 0.35
+                val = blended - random.uniform(0.0, cool_scale * 2.05)
                 cur[x] = val if val > 0.0 else 0.0
+
+    def step(self, dt: float) -> None:
+        self.t += dt
+        self.sim_accum += dt
+        # Relaxed ~10 Hz simulation step (instead of frantic 24 Hz)
+        step_dt = 0.095
+        if self.sim_accum >= step_dt:
+            self.sim_accum = min(self.sim_accum - step_dt, step_dt)
+            self._propagate()
+
+        # Smoothly blend displayed flames between simulation ticks at full FPS
+        blend = min(1.0, dt * 9.5)
+        dh = self.display_heat
+        hh = self.heat
+        pw = self.pw
+        for y in range(self.ph):
+            drow = dh[y]
+            hrow = hh[y]
+            for x in range(pw):
+                drow[x] += (hrow[x] - drow[x]) * blend
 
     def render_lines(self) -> List[str]:
         pal = self.palette
-        heat = self.heat
+        heat = self.display_heat
         px = self.canvas.pixels
         for y in range(self.ph):
             hrow = heat[y]
@@ -991,6 +1017,858 @@ class MystifyScene(Scene):
 
 
 # =============================================================================
+# Scene 9: Neon Game of Life (Half-Block + Age/Heat Glow)
+# =============================================================================
+
+class LifeScene(Scene):
+    key = "life"
+    title = "Neon Life"
+    description = "Conway's Game of Life with age-colored cells & fading afterglow"
+
+    def reset(self) -> None:
+        self.canvas = PixelCanvas(self.w, self.h)
+        self.pw = self.canvas.pw
+        self.ph = self.canvas.ph
+        self.alive: List[List[int]] = [[1 if random.random() < 0.24 else 0 for _ in range(self.pw)] for _ in range(self.ph)]
+        self.age: List[List[int]] = [[1 if self.alive[y][x] else 0 for x in range(self.pw)] for y in range(self.ph)]
+        self.glow: List[List[float]] = [[1.0 if self.alive[y][x] else 0.0 for x in range(self.pw)] for y in range(self.ph)]
+        self.accum = 0.0
+        self.prev_pop = 0
+        self.stagnant = 0
+
+    def _seed_burst(self) -> None:
+        cx = random.randint(4, max(4, self.pw - 5))
+        cy = random.randint(4, max(4, self.ph - 5))
+        # R-pentomino + random scatter to reignite evolution
+        for dx, dy in ((0, 0), (1, 0), (-1, 1), (0, 1), (0, 2)):
+            x, y = (cx + dx) % self.pw, (cy + dy) % self.ph
+            self.alive[y][x] = 1
+            self.age[y][x] = 1
+            self.glow[y][x] = 1.0
+
+    def step(self, dt: float) -> None:
+        self.accum += dt
+        if self.accum < 0.075:
+            return
+        self.accum = 0.0
+
+        pw, ph = self.pw, self.ph
+        cur = self.alive
+        nxt = [[0] * pw for _ in range(ph)]
+        pop = 0
+
+        for y in range(ph):
+            ym = (y - 1) % ph
+            yp = (y + 1) % ph
+            r_top = cur[ym]
+            r_mid = cur[y]
+            r_bot = cur[yp]
+            nrow = nxt[y]
+            arow = self.age[y]
+            grow = self.glow[y]
+            for x in range(pw):
+                xm = (x - 1) % pw
+                xp = (x + 1) % pw
+                n = (
+                    r_top[xm] + r_top[x] + r_top[xp]
+                    + r_mid[xm] + r_mid[xp]
+                    + r_bot[xm] + r_bot[x] + r_bot[xp]
+                )
+                if r_mid[x]:
+                    if n == 2 or n == 3:
+                        nrow[x] = 1
+                        arow[x] = min(60, arow[x] + 1)
+                        grow[x] = 1.0
+                        pop += 1
+                    else:
+                        arow[x] = 0
+                        grow[x] = max(0.0, grow[x] - 0.14)
+                else:
+                    if n == 3:
+                        nrow[x] = 1
+                        arow[x] = 1
+                        grow[x] = 1.0
+                        pop += 1
+                    else:
+                        grow[x] = max(0.0, grow[x] - 0.10)
+
+        self.alive = nxt
+        if abs(pop - self.prev_pop) < 4 or pop < 15:
+            self.stagnant += 1
+        else:
+            self.stagnant = 0
+        self.prev_pop = pop
+        if self.stagnant >= 20:
+            self._seed_burst()
+            self._seed_burst()
+            self.stagnant = 0
+
+    def render_lines(self) -> List[str]:
+        px = self.canvas.pixels
+        for y in range(self.ph):
+            arow = self.age[y]
+            grow = self.glow[y]
+            prow = px[y]
+            for x in range(self.pw):
+                a = arow[x]
+                if a > 0:
+                    # Newborn cyan -> emerald -> gold -> violet elder
+                    hue = (0.52 - min(1.0, a / 35.0) * 0.44) % 1.0
+                    prow[x] = hsv_to_rgb(hue, 0.85, 0.98)
+                else:
+                    g = grow[x]
+                    if g > 0.04:
+                        prow[x] = (int(20 * g), int(35 * g), int(95 * g))
+                    else:
+                        prow[x] = (5, 7, 15)
+        return self.canvas.to_lines()
+
+
+# =============================================================================
+# Scene 10: 3D Spinning Donut (True-Color Lambertian Shaded Torus)
+# =============================================================================
+
+DONUT_SHADES = ".,-~:;=!*#$@"
+
+
+class DonutScene(Scene):
+    key = "donut"
+    title = "3D Donut"
+    description = "True-color rotating 3D torus with Lambertian lighting & stardust"
+
+    def reset(self) -> None:
+        self.A = 0.0
+        self.B = 0.0
+        self.hue = 0.55
+        self.bg_stars = [
+            (random.randrange(self.w), random.randrange(self.h), random.uniform(0.0, math.tau))
+            for _ in range(max(20, (self.w * self.h) // 85))
+        ]
+        self.t = 0.0
+
+    def step(self, dt: float) -> None:
+        self.t += dt
+        self.A += dt * 1.45
+        self.B += dt * 0.85
+        self.hue = (self.hue + dt * 0.035) % 1.0
+
+    def render_lines(self) -> List[str]:
+        w, h = self.w, self.h
+        zbuf = [0.0] * (w * h)
+        ch_buf = [" "] * (w * h)
+        lum_buf = [-1.0] * (w * h)
+
+        sinA, cosA = math.sin(self.A), math.cos(self.A)
+        sinB, cosB = math.sin(self.B), math.cos(self.B)
+        scale_x = min(w * 0.42, h * 0.92)
+        scale_y = scale_x * 0.52
+        cx = w * 0.5
+        cy = h * 0.5
+
+        theta = 0.0
+        while theta < math.tau:
+            ct, st = math.cos(theta), math.sin(theta)
+            circ_x = 2.0 + ct
+            phi = 0.0
+            while phi < math.tau:
+                cp, sp = math.cos(phi), math.sin(phi)
+                inv_z = 1.0 / (sp * circ_x * sinA + st * cosA + 5.0)
+                t_val = sp * circ_x * cosA - st * sinA
+                x = int(cx + scale_x * inv_z * (cp * circ_x * cosB - t_val * sinB))
+                y = int(cy + scale_y * inv_z * (cp * circ_x * sinB + t_val * cosB))
+                if 0 <= x < w and 0 <= y < h:
+                    idx = y * w + x
+                    if inv_z > zbuf[idx]:
+                        zbuf[idx] = inv_z
+                        lum = (
+                            (st * sinA - sp * ct * cosA) * cosB
+                            - sp * ct * sinA
+                            - st * cosA
+                            - cp * ct * sinB
+                        )
+                        lum_norm = clamp((lum + 1.0) * 0.5, 0.0, 1.0)
+                        ch_buf[idx] = DONUT_SHADES[min(len(DONUT_SHADES) - 1, int(lum_norm * len(DONUT_SHADES)))]
+                        lum_buf[idx] = lum_norm
+                phi += 0.04
+            theta += 0.10
+
+        # Twinkling background stardust where donut isn't drawn
+        for sx, sy, ph in self.bg_stars:
+            idx = sy * w + sx
+            if lum_buf[idx] < 0.0:
+                tw = 0.35 + 0.65 * (0.5 + 0.5 * math.sin(self.t * 2.2 + ph))
+                ch_buf[idx] = "·" if tw > 0.6 else "."
+                lum_buf[idx] = -2.0 - tw
+
+        lines: List[str] = []
+        base_hue = self.hue
+        for y in range(h):
+            parts: List[str] = []
+            prev: Optional[RGB] = None
+            row_off = y * w
+            for x in range(w):
+                idx = row_off + x
+                lv = lum_buf[idx]
+                if lv == -1.0:
+                    if prev is not None:
+                        parts.append("\033[0m")
+                        prev = None
+                    parts.append(" ")
+                elif lv < -1.5:
+                    tw = -lv - 2.0
+                    c: RGB = (int(90 * tw), int(110 * tw), int(170 * tw))
+                    if c != prev:
+                        parts.append(f"\033[38;2;{c[0]};{c[1]};{c[2]}m")
+                        prev = c
+                    parts.append(ch_buf[idx])
+                else:
+                    c = hsv_to_rgb((base_hue + lv * 0.28) % 1.0, 0.78 - 0.35 * lv, 0.25 + 0.75 * lv)
+                    if c != prev:
+                        parts.append(f"\033[38;2;{c[0]};{c[1]};{c[2]}m")
+                        prev = c
+                    parts.append(ch_buf[idx])
+            parts.append("\033[0m")
+            lines.append("".join(parts))
+        return lines
+
+
+# =============================================================================
+# Scene 11: 3D Hyperspace Tunnel (Half-Block Demoscene Effect)
+# =============================================================================
+
+class TunnelScene(Scene):
+    key = "tunnel"
+    title = "3D Tunnel"
+    description = "Demoscene 3D cylindrical neon hyperspace tunnel"
+
+    def reset(self) -> None:
+        self.canvas = PixelCanvas(self.w, self.h)
+        pw, ph = self.canvas.pw, self.canvas.ph
+        self.t = 0.0
+        # Precompute polar lookup tables (distance & angle) for silky-fast FPS!
+        cx, cy = pw * 0.5, ph * 0.5
+        self.dist_lut: List[List[float]] = []
+        self.ang_lut: List[List[float]] = []
+        for y in range(ph):
+            drow: List[float] = []
+            arow: List[float] = []
+            dy = (y - cy) * 1.1
+            for x in range(pw):
+                dx = (x - cx) * 0.9
+                d = math.hypot(dx, dy)
+                drow.append(34.0 / (d + 1.4))
+                arow.append(math.atan2(dy, dx) / math.tau)
+            self.dist_lut.append(drow)
+            self.ang_lut.append(arow)
+
+    def step(self, dt: float) -> None:
+        self.t += dt
+
+    def render_lines(self) -> List[str]:
+        t = self.t
+        pw, ph = self.canvas.pw, self.canvas.ph
+        px = self.canvas.pixels
+        shift_z = t * 4.5
+        shift_a = math.sin(t * 0.45) * 0.4 + t * 0.08
+        base_hue = (t * 0.04) % 1.0
+
+        for y in range(ph):
+            drow = self.dist_lut[y]
+            arow = self.ang_lut[y]
+            prow = px[y]
+            for x in range(pw):
+                d = drow[x]
+                u = int((d + shift_z) * 2.0)
+                v = int((arow[x] + shift_a) * 16.0)
+                # Distance fog toward tunnel center
+                fog = clamp(1.15 - d * 0.09, 0.05, 1.0)
+                checker = (u ^ v) & 1
+                if checker:
+                    hue = (base_hue + d * 0.03) % 1.0
+                    prow[x] = hsv_to_rgb(hue, 0.85, 0.88 * fog)
+                else:
+                    hue = (base_hue + 0.52 + d * 0.02) % 1.0
+                    prow[x] = hsv_to_rgb(hue, 0.9, 0.28 * fog)
+        return self.canvas.to_lines()
+
+
+# =============================================================================
+# Scene 12: 24-Bit Lava Lamp (Metaballs)
+# =============================================================================
+
+class LavaScene(Scene):
+    key = "lava"
+    title = "Lava Lamp"
+    description = "Warm rising & sinking 24-bit glowing metaball wax blobs"
+
+    def reset(self) -> None:
+        self.canvas = PixelCanvas(self.w, self.h)
+        pw, ph = self.canvas.pw, self.canvas.ph
+        self.t = 0.0
+        self.hue_base = random.choice((0.02, 0.82, 0.55, 0.08))
+        # Blobs: [x, y, vx, vy, radius]
+        self.blobs: List[List[float]] = []
+        for _ in range(7):
+            r = random.uniform(min(pw, ph) * 0.14, min(pw, ph) * 0.26)
+            self.blobs.append([
+                random.uniform(r, max(r + 1, pw - r)),
+                random.uniform(r, max(r + 1, ph - r)),
+                random.uniform(-6.0, 6.0),
+                random.uniform(-5.5, 5.5),
+                r,
+            ])
+
+    def step(self, dt: float) -> None:
+        self.t += dt
+        self.hue_base = (self.hue_base + dt * 0.008) % 1.0
+        pw, ph = self.canvas.pw, self.canvas.ph
+        for b in self.blobs:
+            # Gentle thermal buoyancy: warm at bottom rises, cool at top sinks
+            if b[1] > ph * 0.72:
+                b[3] -= 4.5 * dt
+            elif b[1] < ph * 0.25:
+                b[3] += 4.5 * dt
+            b[3] = clamp(b[3], -7.0, 7.0)
+            b[0] += b[2] * dt
+            b[1] += b[3] * dt
+            if b[0] < 3.0:
+                b[0] = 3.0; b[2] = abs(b[2])
+            elif b[0] > pw - 4.0:
+                b[0] = pw - 4.0; b[2] = -abs(b[2])
+            if b[1] < 3.0:
+                b[1] = 3.0; b[3] = abs(b[3]) * 0.7
+            elif b[1] > ph - 4.0:
+                b[1] = ph - 4.0; b[3] = -abs(b[3]) * 0.7
+
+    def render_lines(self) -> List[str]:
+        pw, ph = self.canvas.pw, self.canvas.ph
+        px = self.canvas.pixels
+        blobs = [(b[0], b[1], b[4] * b[4]) for b in self.blobs]
+        hb = self.hue_base
+
+        for y in range(ph):
+            prow = px[y]
+            yf = float(y)
+            bg_glow = 0.08 + 0.14 * (yf / max(1.0, ph))
+            for x in range(pw):
+                xf = float(x)
+                field = 0.0
+                for bx, by, r2 in blobs:
+                    dx = xf - bx
+                    dy = yf - by
+                    field += r2 / (dx * dx + dy * dy + 1.0)
+                if field >= 1.0:
+                    core = clamp((field - 1.0) * 0.7, 0.0, 1.0)
+                    hue = (hb + 0.10 * core) % 1.0
+                    prow[x] = hsv_to_rgb(hue, 0.90 - 0.35 * core, 0.78 + 0.22 * core)
+                elif field >= 0.62:
+                    halo = (field - 0.62) / 0.38
+                    prow[x] = hsv_to_rgb((hb - 0.04) % 1.0, 0.92, 0.16 + 0.55 * (halo ** 1.6))
+                else:
+                    prow[x] = hsv_to_rgb((hb + 0.55) % 1.0, 0.65, bg_glow)
+        return self.canvas.to_lines()
+
+
+# =============================================================================
+# Scene 13: Flocking Boids (Murmuration)
+# =============================================================================
+
+class BoidsScene(Scene):
+    key = "boids"
+    title = "Flocking Boids"
+    description = "Emergent murmuration swarm following separation, alignment & cohesion"
+
+    def reset(self) -> None:
+        self.count = max(26, min(65, (self.w * self.h) // 60))
+        # [x, y, vx, vy, hue]
+        self.boids: List[List[float]] = []
+        for i in range(self.count):
+            ang = random.uniform(0.0, math.tau)
+            spd = random.uniform(12.0, 20.0)
+            self.boids.append([
+                random.uniform(2, self.w - 3),
+                random.uniform(2, self.h - 3),
+                math.cos(ang) * spd,
+                math.sin(ang) * spd * 0.55,
+                (0.5 + (i / self.count) * 0.35) % 1.0,
+            ])
+        self.trails: List[Tuple[int, int, RGB, float]] = []
+
+    def step(self, dt: float) -> None:
+        w, h = float(self.w), float(self.h)
+        boids = self.boids
+        n = len(boids)
+
+        # Fade trails
+        self.trails = [(x, y, c, life - dt) for x, y, c, life in self.trails if life - dt > 0.0]
+
+        for i in range(n):
+            bx, by, bvx, bvy, bh = boids[i]
+            sep_x = sep_y = ali_x = ali_y = coh_x = coh_y = 0.0
+            neighbors = 0
+            for j in range(n):
+                if i == j:
+                    continue
+                ox, oy, ovx, ovy, _ = boids[j]
+                dx = ox - bx
+                dy = (oy - by) * 1.9
+                d2 = dx * dx + dy * dy
+                if d2 < 144.0 and d2 > 0.001:
+                    neighbors += 1
+                    ali_x += ovx
+                    ali_y += ovy
+                    coh_x += ox
+                    coh_y += oy
+                    if d2 < 20.0:
+                        sep_x -= dx / d2
+                        sep_y -= dy / d2
+
+            if neighbors > 0:
+                ali_x = (ali_x / neighbors - bvx) * 1.4
+                ali_y = (ali_y / neighbors - bvy) * 1.4
+                coh_x = (coh_x / neighbors - bx) * 0.85
+                coh_y = (coh_y / neighbors - by) * 0.85
+
+            # Soft wall avoidance margin
+            margin_x, margin_y = 8.0, 4.0
+            turn_x = turn_y = 0.0
+            if bx < margin_x:
+                turn_x += 26.0
+            elif bx > w - margin_x:
+                turn_x -= 26.0
+            if by < margin_y:
+                turn_y += 18.0
+            elif by > h - margin_y:
+                turn_y -= 18.0
+
+            bvx += (sep_x * 28.0 + ali_x + coh_x + turn_x) * dt
+            bvy += (sep_y * 16.0 + ali_y + coh_y + turn_y) * dt
+
+            spd = math.hypot(bvx, bvy * 1.7)
+            if spd > 24.0:
+                s = 24.0 / spd
+                bvx *= s; bvy *= s
+            elif spd < 9.0 and spd > 0.01:
+                s = 9.0 / spd
+                bvx *= s; bvy *= s
+
+            self.trails.append((int(bx), int(by), hsv_to_rgb(bh, 0.8, 0.55), 0.35))
+            bx = clamp(bx + bvx * dt, 0.0, w - 1.0)
+            by = clamp(by + bvy * dt, 0.0, h - 1.0)
+            boids[i] = [bx, by, bvx, bvy, (bh + dt * 0.03) % 1.0]
+
+    def _glyph_for(self, vx: float, vy: float) -> str:
+        ang = math.atan2(vy * 1.7, vx)
+        octant = int(round(ang / (math.pi / 4.0))) % 8
+        return ("▸", "◢", "▾", "◣", "◂", "◤", "▴", "◥")[octant]
+
+    def render_lines(self) -> List[str]:
+        ch_grid = [[" "] * self.w for _ in range(self.h)]
+        col_grid: List[List[Optional[RGB]]] = [[None] * self.w for _ in range(self.h)]
+
+        for tx, ty, tc, life in self.trails:
+            if 0 <= tx < self.w and 0 <= ty < self.h:
+                f = clamp(life / 0.35, 0.0, 1.0) * 0.55
+                ch_grid[ty][tx] = "·"
+                col_grid[ty][tx] = (int(tc[0] * f), int(tc[1] * f), int(tc[2] * f))
+
+        for bx, by, bvx, bvy, bh in self.boids:
+            ix, iy = int(bx), int(by)
+            if 0 <= ix < self.w and 0 <= iy < self.h:
+                ch_grid[iy][ix] = self._glyph_for(bvx, bvy)
+                col_grid[iy][ix] = hsv_to_rgb(bh, 0.85, 1.0)
+
+        lines: List[str] = []
+        for y in range(self.h):
+            parts: List[str] = []
+            prev: Optional[RGB] = None
+            for x in range(self.w):
+                c = col_grid[y][x]
+                if c is None:
+                    if prev is not None:
+                        parts.append("\033[0m")
+                        prev = None
+                    parts.append(" ")
+                else:
+                    if c != prev:
+                        parts.append(f"\033[38;2;{c[0]};{c[1]};{c[2]}m")
+                        prev = c
+                    parts.append(ch_grid[y][x])
+            parts.append("\033[0m")
+            lines.append("".join(parts))
+        return lines
+
+
+# =============================================================================
+# Scene 14: Cyberpunk Neon Rain & Puddle Ripples
+# =============================================================================
+
+class NeonRainScene(Scene):
+    key = "rain"
+    title = "Neon Rain"
+    description = "Slanted cyberpunk rain streaks with shimmering puddle ripples"
+
+    def reset(self) -> None:
+        self.horizon = max(4, int(self.h * 0.72))
+        n_drops = max(45, min(140, (self.w * self.h) // 28))
+        self.drops: List[List[float]] = [self._new_drop(random.uniform(0, self.horizon)) for _ in range(n_drops)]
+        self.ripples: List[List[float]] = []  # [x, y, age, max_age, hue]
+        self.flash = 0.0
+
+    def _new_drop(self, y: float = 0.0) -> List[float]:
+        return [
+            random.uniform(0, self.w),
+            y,
+            random.uniform(18.0, 34.0),
+            random.choice((0.52, 0.56, 0.82, 0.87)),  # cyan & neon magenta
+        ]
+
+    def step(self, dt: float) -> None:
+        if self.flash > 0.0:
+            self.flash = max(0.0, self.flash - dt * 3.5)
+        elif random.random() < 0.008:
+            self.flash = 0.65
+
+        for d in self.drops:
+            d[0] += 5.5 * dt  # wind slant
+            d[1] += d[2] * dt
+            if d[0] >= self.w:
+                d[0] -= self.w
+            if d[1] >= self.horizon:
+                # Spawn ripple in the reflection pool below horizon
+                ry = random.uniform(self.horizon, max(self.horizon, self.h - 1))
+                self.ripples.append([d[0], ry, 0.0, random.uniform(0.65, 1.3), d[3]])
+                d[:] = self._new_drop(random.uniform(-3.0, 0.0))
+
+        self.ripples = [
+            [r[0], r[1], r[2] + dt, r[3], r[4]]
+            for r in self.ripples if r[2] + dt < r[3]
+        ]
+
+    def render_lines(self) -> List[str]:
+        ch_grid = [[" "] * self.w for _ in range(self.h)]
+        col_grid: List[List[Optional[RGB]]] = [[None] * self.w for _ in range(self.h)]
+
+        # Subtle glowing horizon skyline reflection band
+        for x in range(self.w):
+            glow = 0.25 + 0.15 * math.sin(x * 0.18) + self.flash * 0.4
+            ch_grid[self.horizon][x] = "─"
+            col_grid[self.horizon][x] = hsv_to_rgb(0.76, 0.75, clamp(glow, 0.1, 0.9))
+
+        # Falling neon raindrops
+        for x, y, spd, hue in self.drops:
+            ix, iy = int(x), int(y)
+            if 0 <= ix < self.w and 0 <= iy < self.horizon:
+                ch_grid[iy][ix] = "╲" if spd > 26.0 else "\\"
+                col_grid[iy][ix] = hsv_to_rgb(hue, 0.85, 0.95)
+                if iy - 1 >= 0 and ix - 1 >= 0 and ch_grid[iy - 1][ix - 1] == " ":
+                    ch_grid[iy - 1][ix - 1] = "·"
+                    col_grid[iy - 1][ix - 1] = hsv_to_rgb(hue, 0.85, 0.42)
+
+        # Expanding ripples in the puddle zone
+        for rx, ry, age, max_age, hue in self.ripples:
+            frac = age / max_age
+            fade = 1.0 - frac
+            ix, iy = int(rx), int(ry)
+            rad = int(frac * 5.0)
+            c = hsv_to_rgb(hue, 0.8, fade * 0.9)
+            if rad == 0:
+                if 0 <= ix < self.w and self.horizon <= iy < self.h:
+                    ch_grid[iy][ix] = "○"
+                    col_grid[iy][ix] = c
+            else:
+                for ox, ch in ((-rad, "("), (rad, ")")):
+                    px = ix + ox
+                    if 0 <= px < self.w and self.horizon <= iy < self.h:
+                        ch_grid[iy][px] = ch
+                        col_grid[iy][px] = c
+
+        lines: List[str] = []
+        for y in range(self.h):
+            parts: List[str] = []
+            prev: Optional[RGB] = None
+            for x in range(self.w):
+                c = col_grid[y][x]
+                if c is None:
+                    if prev is not None:
+                        parts.append("\033[0m")
+                        prev = None
+                    parts.append(" ")
+                else:
+                    if c != prev:
+                        parts.append(f"\033[38;2;{c[0]};{c[1]};{c[2]}m")
+                        prev = c
+                    parts.append(ch_grid[y][x])
+            parts.append("\033[0m")
+            lines.append("".join(parts))
+        return lines
+
+
+# =============================================================================
+# Scene 15: Self-Building & Auto-Solving Neon Maze
+# =============================================================================
+
+class MazeScene(Scene):
+    key = "maze"
+    title = "Neon Maze"
+    description = "Carves a neon labyrinth in real time, then races to solve it"
+
+    def reset(self) -> None:
+        # Odd dimensions for clean walls & corridors (each cell = 2 chars wide)
+        self.gw = max(9, ((self.w // 2) | 1))
+        if self.gw * 2 > self.w:
+            self.gw -= 2
+        self.gh = max(7, (self.h | 1))
+        if self.gh > self.h:
+            self.gh -= 2
+        self.gw = max(7, self.gw)
+        self.gh = max(5, self.gh)
+
+        # 0 = wall, 1 = open, 2 = visited during solve, 3 = active solution path
+        self.grid: List[List[int]] = [[0] * self.gw for _ in range(self.gh)]
+        self.phase = "carve"  # carve -> solve -> celebrate
+        self.carve_stack: List[Tuple[int, int]] = [(1, 1)]
+        self.grid[1][1] = 1
+        self.goal = (self.gw - 2, self.gh - 2)
+        self.solve_stack: List[Tuple[int, int]] = []
+        self.solve_seen: set[Tuple[int, int]] = set()
+        self.wait_t = 0.0
+        self.accum = 0.0
+        self.hue = random.random()
+
+    def _carve_step(self) -> None:
+        if not self.carve_stack:
+            self.phase = "solve"
+            self.solve_stack = [(1, 1)]
+            self.solve_seen = {(1, 1)}
+            self.grid[1][1] = 3
+            return
+        cx, cy = self.carve_stack[-1]
+        nbrs = []
+        for dx, dy in ((2, 0), (-2, 0), (0, 2), (0, -2)):
+            nx, ny = cx + dx, cy + dy
+            if 1 <= nx < self.gw - 1 and 1 <= ny < self.gh - 1 and self.grid[ny][nx] == 0:
+                nbrs.append((nx, ny, cx + dx // 2, cy + dy // 2))
+        if nbrs:
+            nx, ny, wx, wy = random.choice(nbrs)
+            self.grid[wy][wx] = 1
+            self.grid[ny][nx] = 1
+            self.carve_stack.append((nx, ny))
+        else:
+            self.carve_stack.pop()
+
+    def _solve_step(self) -> None:
+        if not self.solve_stack:
+            self.phase = "celebrate"
+            self.wait_t = 2.0
+            return
+        cx, cy = self.solve_stack[-1]
+        if (cx, cy) == self.goal:
+            self.phase = "celebrate"
+            self.wait_t = 2.5
+            return
+        # Prefer moving closer to goal (guided DFS)
+        opts = []
+        for dx, dy in ((1, 0), (0, 1), (-1, 0), (0, -1)):
+            nx, ny = cx + dx, cy + dy
+            if 0 <= nx < self.gw and 0 <= ny < self.gh and self.grid[ny][nx] == 1 and (nx, ny) not in self.solve_seen:
+                dist = abs(nx - self.goal[0]) + abs(ny - self.goal[1])
+                opts.append((dist, nx, ny))
+        if opts:
+            opts.sort(key=lambda t: t[0] + random.uniform(0, 1.5))
+            _, nx, ny = opts[0]
+            self.solve_seen.add((nx, ny))
+            self.grid[ny][nx] = 3
+            self.solve_stack.append((nx, ny))
+        else:
+            self.grid[cy][cx] = 2
+            self.solve_stack.pop()
+
+    def step(self, dt: float) -> None:
+        if self.phase == "celebrate":
+            self.wait_t -= dt
+            if self.wait_t <= 0.0:
+                self.reset()
+            return
+        self.accum += dt
+        rate = 0.012 if self.phase == "carve" else 0.025
+        while self.accum >= rate:
+            self.accum -= rate
+            if self.phase == "carve":
+                self._carve_step()
+            elif self.phase == "solve":
+                self._solve_step()
+            else:
+                break
+
+    def render_lines(self) -> List[str]:
+        pad_x = max(0, (self.w - self.gw * 2) // 2)
+        pad_y = max(0, (self.h - self.gh) // 2)
+        wall_col = hsv_to_rgb(self.hue, 0.72, 0.65)
+        visited_col = hsv_to_rgb((self.hue + 0.16) % 1.0, 0.75, 0.32)
+        path_col: RGB = (46, 232, 124) if self.phase == "celebrate" else (255, 215, 75)
+        head = self.solve_stack[-1] if self.solve_stack else (self.carve_stack[-1] if self.carve_stack else None)
+
+        lines: List[str] = []
+        for row in range(self.h):
+            gy = row - pad_y
+            if not (0 <= gy < self.gh):
+                lines.append(" " * self.w)
+                continue
+            parts: List[str] = [" " * pad_x]
+            prev: Optional[RGB] = None
+            grow = self.grid[gy]
+            for gx in range(self.gw):
+                cell = grow[gx]
+                if head is not None and (gx, gy) == head:
+                    c: RGB = (0, 248, 255)
+                    tok = "██"
+                elif (gx, gy) == self.goal:
+                    c = (255, 65, 115)
+                    tok = "◆◆"
+                elif cell == 0:
+                    c = wall_col
+                    tok = "██"
+                elif cell == 3:
+                    c = path_col
+                    tok = "▪▪"
+                elif cell == 2:
+                    c = visited_col
+                    tok = "··"
+                else:
+                    c = None
+                    tok = "  "
+                if c is None:
+                    if prev is not None:
+                        parts.append("\033[0m")
+                        prev = None
+                    parts.append(tok)
+                else:
+                    if c != prev:
+                        parts.append(f"\033[38;2;{c[0]};{c[1]};{c[2]}m")
+                        prev = c
+                    parts.append(tok)
+            parts.append("\033[0m")
+            rem = self.w - pad_x - self.gw * 2
+            if rem > 0:
+                parts.append(" " * rem)
+            lines.append("".join(parts))
+        return lines
+
+
+# =============================================================================
+# Scene 16: Giant Neon Retro Digital Clock + Fireflies
+# =============================================================================
+
+BIG_DIGITS: Dict[str, List[str]] = {
+    "0": [" ███ ", "█   █", "█   █", "█   █", " ███ "],
+    "1": ["  █  ", " ██  ", "  █  ", "  █  ", " ███ "],
+    "2": [" ███ ", "    █", " ███ ", "█    ", "█████"],
+    "3": ["████ ", "    █", " ███ ", "    █", "████ "],
+    "4": ["█   █", "█   █", "█████", "    █", "    █"],
+    "5": ["█████", "█    ", "████ ", "    █", "████ "],
+    "6": [" ███ ", "█    ", "████ ", "█   █", " ███ "],
+    "7": ["█████", "    █", "   █ ", "  █  ", "  █  "],
+    "8": [" ███ ", "█   █", " ███ ", "█   █", " ███ "],
+    "9": [" ███ ", "█   █", " ████", "    █", " ███ "],
+    ":": ["     ", "  █  ", "     ", "  █  ", "     "],
+}
+
+
+class ClockScene(Scene):
+    key = "clock"
+    title = "Neon Clock"
+    description = "Giant glowing retro LED digital clock with drifting fireflies"
+
+    def reset(self) -> None:
+        self.t = 0.0
+        self.hue = 0.52
+        self.flies: List[List[float]] = [
+            [
+                random.uniform(0, self.w),
+                random.uniform(0, self.h),
+                random.uniform(-3.0, 3.0),
+                random.uniform(-1.5, 1.5),
+                random.uniform(0.0, math.tau),
+                random.random(),
+            ]
+            for _ in range(max(18, (self.w * self.h) // 95))
+        ]
+
+    def step(self, dt: float) -> None:
+        self.t += dt
+        self.hue = (self.hue + dt * 0.025) % 1.0
+        for f in self.flies:
+            f[0] = (f[0] + f[2] * dt) % self.w
+            f[1] = (f[1] + f[3] * dt) % self.h
+
+    def render_lines(self) -> List[str]:
+        ch_grid = [[" "] * self.w for _ in range(self.h)]
+        col_grid: List[List[Optional[RGB]]] = [[None] * self.w for _ in range(self.h)]
+
+        # Ambient drifting fireflies
+        for fx, fy, _, _, ph, fhue in self.flies:
+            ix, iy = int(fx), int(fy)
+            if 0 <= ix < self.w and 0 <= iy < self.h:
+                glow = 0.25 + 0.75 * (0.5 + 0.5 * math.sin(self.t * 2.4 + ph))
+                ch_grid[iy][ix] = "✦" if glow > 0.75 else "·"
+                col_grid[iy][ix] = hsv_to_rgb((self.hue + fhue * 0.25) % 1.0, 0.75, glow * 0.75)
+
+        # Render big HH:MM:SS block digits centered
+        now_str = time.strftime("%H:%M:%S")
+        date_str = time.strftime("%A, %B %d, %Y")
+        art_rows = [""] * 5
+        for ch in now_str:
+            glyph = BIG_DIGITS.get(ch, BIG_DIGITS[":"])
+            for r in range(5):
+                art_rows[r] += glyph[r] + "  "
+        art_rows = [r.rstrip() for r in art_rows]
+        aw = max(len(r) for r in art_rows)
+        sx = max(0, (self.w - aw) // 2)
+        sy = max(0, (self.h - 7) // 2)
+
+        for r, row_txt in enumerate(art_rows):
+            py = sy + r
+            if 0 <= py < self.h:
+                for dx, ch in enumerate(row_txt):
+                    px = sx + dx
+                    if ch != " " and 0 <= px < self.w:
+                        hue = (self.hue + (dx / max(1, aw)) * 0.25) % 1.0
+                        ch_grid[py][px] = ch
+                        col_grid[py][px] = hsv_to_rgb(hue, 0.80, 1.0)
+
+        # Date line underneath
+        dy_date = sy + 6
+        dx_date = max(0, (self.w - len(date_str)) // 2)
+        if 0 <= dy_date < self.h:
+            dcol = hsv_to_rgb((self.hue + 0.12) % 1.0, 0.45, 0.82)
+            for i, ch in enumerate(date_str):
+                if dx_date + i < self.w:
+                    ch_grid[dy_date][dx_date + i] = ch
+                    col_grid[dy_date][dx_date + i] = dcol
+
+        lines: List[str] = []
+        for y in range(self.h):
+            parts: List[str] = []
+            prev: Optional[RGB] = None
+            for x in range(self.w):
+                c = col_grid[y][x]
+                if c is None:
+                    if prev is not None:
+                        parts.append("\033[0m")
+                        prev = None
+                    parts.append(" ")
+                else:
+                    if c != prev:
+                        parts.append(f"\033[38;2;{c[0]};{c[1]};{c[2]}m")
+                        prev = c
+                    parts.append(ch_grid[y][x])
+            parts.append("\033[0m")
+            lines.append("".join(parts))
+        return lines
+
+
+# =============================================================================
 # Scene Registry & Engine
 # =============================================================================
 
@@ -1003,8 +1881,46 @@ SCENES = [
     PlasmaScene,
     FireworksScene,
     MystifyScene,
+    LifeScene,
+    DonutScene,
+    TunnelScene,
+    LavaScene,
+    BoidsScene,
+    NeonRainScene,
+    MazeScene,
+    ClockScene,
 ]
 SCENE_BY_KEY = {cls.key: idx for idx, cls in enumerate(SCENES)}
+
+
+def render_scene_picker(selected: int) -> str:
+    cols, rows = shutil.get_terminal_size((100, 30))
+    total = len(SCENES)
+    num_cols = 2 if cols >= 82 else 1
+    per_col = (total + num_cols - 1) // num_cols
+
+    out = ["\033[H\033[2J"]
+    out.append(f" \033[1;36m✦ SCREENSAVER — Choose Scene ({total} available)\033[0m  \033[90m[↑↓←→] Move  [Enter] Select  [Esc/g] Cancel\033[0m\n")
+    out.append("\033[90m" + "─" * cols + "\033[0m\n")
+
+    col_w = max(38, (cols - 4) // num_cols)
+    for r in range(per_col):
+        line = " "
+        for c in range(num_cols):
+            idx = c * per_col + r
+            if idx < total:
+                cls = SCENES[idx]
+                cell = f"{idx + 1:>2}. {cls.title:<15} ({cls.key})"
+                if idx == selected:
+                    line += f"\033[1;30;46m▶ {cell:<{col_w - 2}}\033[0m "
+                else:
+                    line += f"  \033[1;37m{idx + 1:>2}.\033[0m {cls.title:<15} \033[90m({cls.key:<{max(9, col_w - 24)}})\033[0m "
+        out.append(line + "\033[K\n")
+
+    out.append("\033[90m" + "─" * cols + "\033[0m\n")
+    cls = SCENES[selected]
+    out.append(f" \033[36m{cls.title}:\033[0m {cls.description}\033[K")
+    return "".join(out)
 
 
 def read_key_nonblocking() -> Optional[str]:
@@ -1018,6 +1934,10 @@ def read_key_nonblocking() -> Optional[str]:
     if ch == b"\x1b":
         if select.select([sys.stdin], [], [], 0.015)[0]:
             seq = os.read(sys.stdin.fileno(), 2)
+            if seq == b"[A":
+                return "UP"
+            if seq == b"[B":
+                return "DOWN"
             if seq == b"[C":
                 return "RIGHT"
             if seq == b"[D":
@@ -1117,6 +2037,8 @@ def main() -> int:
 
         last_time = time.monotonic()
         frame_count = 0
+        picker_open = False
+        picker_idx = scene_idx
 
         while running:
             if resized:
@@ -1131,17 +2053,47 @@ def main() -> int:
                 if args.exit_on_key:
                     running = False
                     break
+                if picker_open:
+                    cols_now, _ = shutil.get_terminal_size((100, 30))
+                    n_cols = 2 if cols_now >= 82 else 1
+                    per_col = (len(SCENES) + n_cols - 1) // n_cols
+                    if key in ("q", "Q", "\x03"):
+                        running = False
+                        break
+                    elif key in ("ESC", "g", "G"):
+                        picker_open = False
+                        sys.stdout.write("\033[2J\033[H")
+                    elif key in ("\r", "\n", " "):
+                        picker_open = False
+                        switch_scene(picker_idx)
+                        sys.stdout.write("\033[2J\033[H")
+                    elif key in ("DOWN", "j", "J"):
+                        picker_idx = (picker_idx + 1) % len(SCENES)
+                    elif key in ("UP", "k", "K"):
+                        picker_idx = (picker_idx - 1) % len(SCENES)
+                    elif key in ("RIGHT", "l", "L"):
+                        picker_idx = min(len(SCENES) - 1, picker_idx + per_col)
+                    elif key in ("LEFT", "h", "H"):
+                        picker_idx = max(0, picker_idx - per_col)
+                    continue
                 if key in ("q", "Q", "ESC", "\x03"):
                     running = False
                     break
+                elif key in ("g", "G"):
+                    picker_open = True
+                    picker_idx = scene_idx
+                    continue
                 elif key in (" ", "n", "N", "RIGHT"):
                     switch_scene(pick_next_idx())
                 elif key in ("p", "P", "LEFT"):
                     switch_scene(scene_idx - 1)
-                elif key in ("1", "2", "3", "4", "5", "6", "7", "8"):
+                elif key in ("1", "2", "3", "4", "5", "6", "7", "8", "9"):
                     idx = int(key) - 1
                     if idx < len(SCENES):
                         switch_scene(idx)
+                elif key == "0":
+                    if len(SCENES) >= 10:
+                        switch_scene(9)
                 elif key in ("a", "A"):
                     auto_rotate = not auto_rotate
                     scene_started_at = time.monotonic()
@@ -1158,6 +2110,13 @@ def main() -> int:
 
             if not running:
                 break
+
+            if picker_open:
+                if is_tty_out:
+                    sys.stdout.write(render_scene_picker(picker_idx))
+                    sys.stdout.flush()
+                time.sleep(0.025)
+                continue
 
             now = time.monotonic()
             dt = clamp(now - last_time, 0.005, 0.12)
@@ -1189,7 +2148,7 @@ def main() -> int:
                 rem = max(0.0, interval - (now - scene_started_at)) if (auto_rotate and interval > 0) else 0.0
                 next_tag = f"Next:{fmt_countdown(rem)}" if (auto_rotate and interval > 0) else "Auto:OFF"
                 left = f" SCREENSAVER [{scene_idx + 1}/{len(SCENES)}] {scene.title} │ {next_tag} │ {time.strftime('%H:%M:%S')}"
-                right = " 1-8/←→:scene a:auto c:clock r:reset h:hud q:quit "
+                right = " g:menu 1-9/←→:scene a:auto c:clock r:reset h:hud q:quit "
                 w = scene.w
                 bar = (left + " " * (w - len(left) - len(right)) + right) if len(left) + len(right) <= w else left[:w].ljust(w)
                 buf.append(f"\n\033[48;2;14;20;34m\033[38;2;185;210;235m{bar}\033[0m")
