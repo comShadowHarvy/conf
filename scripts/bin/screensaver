@@ -1,0 +1,1220 @@
+#!/usr/bin/env python3
+"""
+screensaver — True-Color Terminal Screensaver Suite (Auto-Switches Every 10 Min)
+
+Includes 8 classic & demoscene terminal screensavers:
+  1. pipes     — 3D shaded pipes with glowing elbows & junctions
+  2. logos     — Bouncing neon flying logos (DVD/Arch/Linux/Custom) + corner-hit fireworks
+  3. starfield — 3D warp-speed starfield
+  4. matrix    — Multi-depth digital rain with bright leading glyphs
+  5. fire      — 24-bit half-block Doom/campfire flames
+  6. plasma    — Full-screen 24-bit demoscene interference plasma
+  7. fireworks — Launching rockets & multi-style radial explosions
+  8. mystify   — Classic bouncing neon polygon ribbons
+
+Pure Python 3 standard library (zero pip dependencies).
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+import math
+import os
+import random
+import re
+import select
+import shutil
+import signal
+import sys
+import termios
+import time
+import tty
+from typing import Any, Dict, List, Optional, Tuple
+
+
+RGB = Tuple[int, int, int]
+
+
+def clamp(v: float, lo: float, hi: float) -> float:
+    return lo if v < lo else (hi if v > hi else v)
+
+
+def hsv_to_rgb(h: float, s: float, v: float) -> RGB:
+    h = h % 1.0
+    i = int(h * 6.0)
+    f = h * 6.0 - i
+    p = v * (1.0 - s)
+    q = v * (1.0 - f * s)
+    t = v * (1.0 - (1.0 - f) * s)
+    i %= 6
+    if i == 0:
+        r, g, b = v, t, p
+    elif i == 1:
+        r, g, b = q, v, p
+    elif i == 2:
+        r, g, b = p, v, t
+    elif i == 3:
+        r, g, b = p, q, v
+    elif i == 4:
+        r, g, b = t, p, v
+    else:
+        r, g, b = v, p, q
+    return int(r * 255), int(g * 255), int(b * 255)
+
+
+def parse_duration(spec: str) -> float:
+    """Parse durations like '10m', '30s', '1h', '600', or '0' into seconds."""
+    s = spec.strip().lower()
+    if s in ("0", "off", "none", "never"):
+        return 0.0
+    m = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)\s*([smh]?)", s)
+    if not m:
+        raise argparse.ArgumentTypeError(f"Invalid interval '{spec}' (use e.g. 10m, 45s, 600, or 0).")
+    val = float(m.group(1))
+    unit = m.group(2)
+    if unit == "m":
+        return val * 60.0
+    if unit == "h":
+        return val * 3600.0
+    return val
+
+
+def fmt_countdown(secs: float) -> str:
+    s = max(0, int(secs))
+    m, sec = divmod(s, 60)
+    h, m = divmod(m, 60)
+    if h > 0:
+        return f"{h}:{m:02d}:{sec:02d}"
+    return f"{m:02d}:{sec:02d}"
+
+
+# =============================================================================
+# Half-Block Pixel Buffer Helper (2x vertical resolution in true-color!)
+# =============================================================================
+
+class PixelCanvas:
+    """24-bit RGB pixel canvas rendered via Unicode upper half-blocks (▀)."""
+
+    def __init__(self, cols: int, rows: int):
+        self.cols = max(8, cols)
+        self.rows = max(4, rows)
+        self.pw = self.cols
+        self.ph = self.rows * 2
+        self.pixels: List[List[RGB]] = [[(0, 0, 0)] * self.pw for _ in range(self.ph)]
+
+    def clear(self, color: RGB = (0, 0, 0)) -> None:
+        row_tpl = [color] * self.pw
+        self.pixels = [list(row_tpl) for _ in range(self.ph)]
+
+    def set_px(self, x: int, y: int, color: RGB) -> None:
+        if 0 <= x < self.pw and 0 <= y < self.ph:
+            self.pixels[y][x] = color
+
+    def add_px(self, x: int, y: int, color: RGB) -> None:
+        if 0 <= x < self.pw and 0 <= y < self.ph:
+            r0, g0, b0 = self.pixels[y][x]
+            self.pixels[y][x] = (min(255, r0 + color[0]), min(255, g0 + color[1]), min(255, b0 + color[2]))
+
+    def draw_line(self, x0: int, y0: int, x1: int, y1: int, color: RGB) -> None:
+        dx = abs(x1 - x0)
+        dy = -abs(y1 - y0)
+        sx = 1 if x0 < x1 else -1
+        sy = 1 if y0 < y1 else -1
+        err = dx + dy
+        while True:
+            self.add_px(x0, y0, color)
+            if x0 == x1 and y0 == y1:
+                break
+            e2 = 2 * err
+            if e2 >= dy:
+                err += dy
+                x0 += sx
+            if e2 <= dx:
+                err += dx
+                y0 += sy
+
+    def to_lines(self) -> List[str]:
+        lines: List[str] = []
+        px = self.pixels
+        pw = self.pw
+        for r in range(self.rows):
+            top = px[r * 2]
+            bot = px[r * 2 + 1]
+            parts: List[str] = []
+            prev_fg: Optional[RGB] = None
+            prev_bg: Optional[RGB] = None
+            for x in range(pw):
+                fg = top[x]
+                bg = bot[x]
+                if fg != prev_fg:
+                    parts.append(f"\033[38;2;{fg[0]};{fg[1]};{fg[2]}m")
+                    prev_fg = fg
+                if bg != prev_bg:
+                    parts.append(f"\033[48;2;{bg[0]};{bg[1]};{bg[2]}m")
+                    prev_bg = bg
+                parts.append("▀")
+            parts.append("\033[0m")
+            lines.append("".join(parts))
+        return lines
+
+
+# =============================================================================
+# Base Scene Interface
+# =============================================================================
+
+class Scene:
+    key: str = "base"
+    title: str = "Base"
+    description: str = ""
+
+    def __init__(self, width: int, height: int, **kwargs: Any):
+        self.w = max(20, width)
+        self.h = max(8, height)
+        self.reset()
+
+    def resize(self, width: int, height: int) -> None:
+        self.w = max(20, width)
+        self.h = max(8, height)
+        self.reset()
+
+    def reset(self) -> None:
+        pass
+
+    def step(self, dt: float) -> None:
+        pass
+
+    def render_lines(self) -> List[str]:
+        return [" " * self.w for _ in range(self.h)]
+
+
+# =============================================================================
+# Scene 1: 3D Pipes (Windows 95/98 Tribute)
+# =============================================================================
+
+# Directions: 0=Right, 1=Down, 2=Left, 3=Up
+_DIRS = ((1, 0), (0, 1), (-1, 0), (0, -1))
+_PIPE_HEAVY = {
+    (0, 0): "━", (2, 2): "━", (1, 1): "┃", (3, 3): "┃",
+    (0, 1): "┓", (3, 2): "┓",
+    (0, 3): "┛", (1, 2): "┛",
+    (2, 1): "┏", (3, 0): "┏",
+    (2, 3): "┗", (1, 0): "┗",
+}
+_PIPE_DOUBLE = {
+    (0, 0): "═", (2, 2): "═", (1, 1): "║", (3, 3): "║",
+    (0, 1): "╗", (3, 2): "╗",
+    (0, 3): "╝", (1, 2): "╝",
+    (2, 1): "╔", (3, 0): "╔",
+    (2, 3): "╚", (1, 0): "╚",
+}
+
+
+class PipesScene(Scene):
+    key = "pipes"
+    title = "3D Pipes"
+    description = "Classic colorful 3D-shaded snaking pipes with glowing joints"
+
+    def reset(self) -> None:
+        self.grid_ch: List[List[str]] = [[" "] * self.w for _ in range(self.h)]
+        self.grid_col: List[List[Optional[RGB]]] = [[None] * self.w for _ in range(self.h)]
+        self.grid_age: List[List[float]] = [[0.0] * self.w for _ in range(self.h)]
+        self.filled = 0
+        self.step_accum = 0.0
+        self.pipes: List[Dict[str, Any]] = []
+        n_pipes = max(3, min(7, (self.w * self.h) // 650))
+        for _ in range(n_pipes):
+            self.pipes.append(self._spawn_pipe())
+
+    def _spawn_pipe(self) -> Dict[str, Any]:
+        hue = random.random()
+        base_col = hsv_to_rgb(hue, 0.85, 0.98)
+        style = random.choice(("heavy", "double"))
+        return {
+            "x": random.randrange(self.w),
+            "y": random.randrange(self.h),
+            "dir": random.randrange(4),
+            "hue": hue,
+            "col": base_col,
+            "style": style,
+            "steps": 0,
+            "max_steps": random.randint(45, 140),
+        }
+
+    def step(self, dt: float) -> None:
+        # Gently fade older pipe segments for 3D depth feel
+        for y in range(self.h):
+            ages = self.grid_age[y]
+            for x in range(self.w):
+                if ages[x] > 0.0:
+                    ages[x] += dt
+
+        # Reset canvas once ~55% full
+        if self.filled > int(self.w * self.h * 0.55):
+            self.reset()
+            return
+
+        self.step_accum += dt
+        tick = 0.032
+        while self.step_accum >= tick:
+            self.step_accum -= tick
+            for p in self.pipes:
+                old_dir = p["dir"]
+                new_dir = old_dir
+                if random.random() < 0.22:
+                    turn = random.choice((-1, 1))
+                    new_dir = (old_dir + turn) % 4
+
+                table = _PIPE_HEAVY if p["style"] == "heavy" else _PIPE_DOUBLE
+                ch = table.get((old_dir, new_dir), "●")
+
+                # Subtle 3D specular highlight on elbows/junctions
+                x, y = p["x"], p["y"]
+                if old_dir != new_dir and random.random() < 0.35:
+                    ch = "◆" if p["style"] == "double" else "●"
+                    col = (255, 255, 255)
+                else:
+                    # Slight shimmer along pipe length for tubular 3D shading
+                    shimmer = 0.78 + 0.22 * math.sin(p["steps"] * 0.45)
+                    r, g, b = p["col"]
+                    col = (int(r * shimmer), int(g * shimmer), int(b * shimmer))
+
+                if self.grid_ch[y][x] == " ":
+                    self.filled += 1
+                self.grid_ch[y][x] = ch
+                self.grid_col[y][x] = col
+                self.grid_age[y][x] = 0.01
+
+                dx, dy = _DIRS[new_dir]
+                nx, ny = (x + dx) % self.w, (y + dy) % self.h
+                p["x"], p["y"], p["dir"] = nx, ny, new_dir
+                p["steps"] += 1
+
+                # Occasionally jump to a fresh pipe color/location
+                if p["steps"] >= p["max_steps"]:
+                    p.update(self._spawn_pipe())
+
+    def render_lines(self) -> List[str]:
+        lines: List[str] = []
+        for y in range(self.h):
+            row_ch = self.grid_ch[y]
+            row_col = self.grid_col[y]
+            row_age = self.grid_age[y]
+            parts: List[str] = []
+            prev: Optional[RGB] = None
+            for x in range(self.w):
+                ch = row_ch[x]
+                if ch == " ":
+                    if prev is not None:
+                        parts.append("\033[0m")
+                        prev = None
+                    parts.append(" ")
+                else:
+                    col = row_col[x] or (200, 200, 200)
+                    # Subtle depth dimming on older pipes
+                    dim = max(0.38, 1.0 - row_age[x] * 0.018)
+                    c = (int(col[0] * dim), int(col[1] * dim), int(col[2] * dim))
+                    if c != prev:
+                        parts.append(f"\033[38;2;{c[0]};{c[1]};{c[2]}m")
+                        prev = c
+                    parts.append(ch)
+            parts.append("\033[0m")
+            lines.append("".join(parts))
+        return lines
+
+
+# =============================================================================
+# Scene 2: Flying / Bouncing Logos (DVD + Arch + Linux + Custom)
+# =============================================================================
+
+BUILTIN_LOGOS: List[Tuple[str, List[str]]] = [
+    ("DVD", [
+        " ██████╗ ██╗   ██╗██████╗ ",
+        " ██╔══██╗██║   ██║██╔══██╗",
+        " ██║  ██║██║   ██║██║  ██║",
+        " ██████╔╝╚██████╔╝██████╔╝",
+        " ╚═════╝  ╚═════╝ ╚═════╝ ",
+        "   ═══  V I D E O  ═══    ",
+    ]),
+    ("ARCH", [
+        "          /\\          ",
+        "         /  \\         ",
+        "        /\\   \\        ",
+        "       /  __  \\       ",
+        "      /  (  )  \\      ",
+        "     / __|  |__ \\     ",
+        "    /.`        `.\\    ",
+        "       A R C H        ",
+    ]),
+    ("LINUX", [
+        "      .--.      ",
+        "     |o_o |     ",
+        "     |:_/ |     ",
+        "    //   \\ \\    ",
+        "   (|     | )   ",
+        "  /'\\_   _/`\\   ",
+        "  \\___)=(___/   ",
+    ]),
+    ("CACHY", [
+        "  ╔══════════════════╗  ",
+        "  ║  ⚡ CACHY OS ⚡  ║  ",
+        "  ╚══════════════════╝  ",
+    ]),
+]
+
+
+def make_custom_logo(text: str) -> List[str]:
+    clean = text.strip()[:26] or "SCREENSAVER"
+    inner = f"  ★  {clean}  ★  "
+    bar = "═" * len(inner)
+    return [f"╔{bar}╗", f"║{inner}║", f"╚{bar}╝"]
+
+
+class LogosScene(Scene):
+    key = "logos"
+    title = "Flying Logos"
+    description = "Bouncing neon logos with color shifts, trails & corner-hit celebrations"
+
+    def __init__(self, width: int, height: int, custom_text: Optional[str] = None, **kwargs: Any):
+        self.custom_text = custom_text
+        super().__init__(width, height, **kwargs)
+
+    def reset(self) -> None:
+        if self.custom_text:
+            self.logo_pool = [(self.custom_text, make_custom_logo(self.custom_text))]
+        else:
+            self.logo_pool = list(BUILTIN_LOGOS)
+
+        self.logo_idx = 0
+        self.corner_hits = 0
+        self.bounces = 0
+        self.sparkles: List[List[float]] = []  # [x, y, vx, vy, life, hue]
+        self.trail: List[Tuple[int, int, RGB]] = []
+        self._load_logo(0)
+
+    def _load_logo(self, idx: int) -> None:
+        self.logo_idx = idx % len(self.logo_pool)
+        _, self.art = self.logo_pool[self.logo_idx]
+        self.lw = max(len(line) for line in self.art)
+        self.lh = len(self.art)
+        self.x = random.uniform(1.0, max(2.0, self.w - self.lw - 2.0))
+        self.y = random.uniform(1.0, max(2.0, self.h - self.lh - 2.0))
+        speed_x = random.uniform(15.0, 21.0)
+        speed_y = random.uniform(7.5, 10.5)
+        self.vx = speed_x * random.choice((-1.0, 1.0))
+        self.vy = speed_y * random.choice((-1.0, 1.0))
+        self.hue = random.random()
+        self.color = hsv_to_rgb(self.hue, 0.9, 1.0)
+        self.corner_banner_t = 0.0
+
+    def _spawn_burst(self, cx: float, cy: float, count: int) -> None:
+        for _ in range(count):
+            ang = random.uniform(0.0, math.tau)
+            spd = random.uniform(6.0, 28.0)
+            self.sparkles.append([cx, cy, math.cos(ang) * spd, math.sin(ang) * spd * 0.55, random.uniform(0.5, 1.3), random.random()])
+
+    def step(self, dt: float) -> None:
+        self.trail.append((int(round(self.x)), int(round(self.y)), self.color))
+        if len(self.trail) > 5:
+            self.trail.pop(0)
+
+        self.x += self.vx * dt
+        self.y += self.vy * dt
+
+        max_x = max(0.0, float(self.w - self.lw))
+        max_y = max(0.0, float(self.h - self.lh))
+
+        hit_x = False
+        hit_y = False
+        if self.x <= 0.0:
+            self.x = 0.0
+            self.vx = abs(self.vx)
+            hit_x = True
+        elif self.x >= max_x:
+            self.x = max_x
+            self.vx = -abs(self.vx)
+            hit_x = True
+
+        if self.y <= 0.0:
+            self.y = 0.0
+            self.vy = abs(self.vy)
+            hit_y = True
+        elif self.y >= max_y:
+            self.y = max_y
+            self.vy = -abs(self.vy)
+            hit_y = True
+
+        if hit_x or hit_y:
+            self.bounces += 1
+            self.hue = (self.hue + random.uniform(0.18, 0.37)) % 1.0
+            self.color = hsv_to_rgb(self.hue, 0.9, 1.0)
+            cx = self.x + self.lw / 2.0
+            cy = self.y + self.lh / 2.0
+            if hit_x and hit_y:
+                self.corner_hits += 1
+                self.corner_banner_t = 3.0
+                self._spawn_burst(cx, cy, 45)
+            else:
+                self._spawn_burst(cx, cy, 8)
+            # Rotate logo shape every 6 bounces when using builtin set
+            if not self.custom_text and self.bounces % 6 == 0:
+                _, new_art = self.logo_pool[(self.logo_idx + 1) % len(self.logo_pool)]
+                self.logo_idx = (self.logo_idx + 1) % len(self.logo_pool)
+                self.art = new_art
+                self.lw = max(len(l) for l in self.art)
+                self.lh = len(self.art)
+                self.x = clamp(self.x, 0.0, max(0.0, float(self.w - self.lw)))
+                self.y = clamp(self.y, 0.0, max(0.0, float(self.h - self.lh)))
+
+        if self.corner_banner_t > 0.0:
+            self.corner_banner_t = max(0.0, self.corner_banner_t - dt)
+
+        alive: List[List[float]] = []
+        for sp in self.sparkles:
+            sp[0] += sp[2] * dt
+            sp[1] += sp[3] * dt
+            sp[3] += 12.0 * dt
+            sp[4] -= dt
+            if sp[4] > 0.0:
+                alive.append(sp)
+        self.sparkles = alive
+
+    def render_lines(self) -> List[str]:
+        ch_grid = [[" "] * self.w for _ in range(self.h)]
+        col_grid: List[List[Optional[RGB]]] = [[None] * self.w for _ in range(self.h)]
+
+        # Subtle ghost trail
+        for ti, (tx, ty, tcol) in enumerate(self.trail[:-1]):
+            fade = 0.14 + 0.07 * ti
+            dim_c = (int(tcol[0] * fade), int(tcol[1] * fade), int(tcol[2] * fade))
+            for dy, line in enumerate(self.art):
+                py = ty + dy
+                if 0 <= py < self.h:
+                    for dx, ch in enumerate(line):
+                        px = tx + dx
+                        if ch != " " and 0 <= px < self.w:
+                            ch_grid[py][px] = "░"
+                            col_grid[py][px] = dim_c
+
+        # Sparkles
+        for sp in self.sparkles:
+            sx, sy = int(round(sp[0])), int(round(sp[1]))
+            if 0 <= sx < self.w and 0 <= sy < self.h:
+                ch_grid[sy][sx] = "✦" if sp[4] > 0.45 else "·"
+                col_grid[sy][sx] = hsv_to_rgb(sp[5], 0.85, min(1.0, sp[4] * 1.3))
+
+        # Main logo
+        ix, iy = int(round(self.x)), int(round(self.y))
+        r, g, b = self.color
+        for dy, line in enumerate(self.art):
+            py = iy + dy
+            if 0 <= py < self.h:
+                # Subtle vertical gradient across the logo
+                shade = 1.0 - 0.22 * (dy / max(1, self.lh - 1))
+                c = (int(r * shade), int(g * shade), int(b * shade))
+                for dx, ch in enumerate(line):
+                    px = ix + dx
+                    if ch != " " and 0 <= px < self.w:
+                        ch_grid[py][px] = ch
+                        col_grid[py][px] = c
+
+        # Corner-hit celebration banner
+        if self.corner_banner_t > 0.0:
+            msg = f" ★ CORNER HIT! (#{self.corner_hits}) ★ "
+            bx = max(0, (self.w - len(msg)) // 2)
+            by = max(0, self.h // 2)
+            c = hsv_to_rgb((time.monotonic() * 1.5) % 1.0, 0.9, 1.0)
+            for i, ch in enumerate(msg):
+                if bx + i < self.w:
+                    ch_grid[by][bx + i] = ch
+                    col_grid[by][bx + i] = c
+
+        lines: List[str] = []
+        for y in range(self.h):
+            parts: List[str] = []
+            prev: Optional[RGB] = None
+            for x in range(self.w):
+                ch = ch_grid[y][x]
+                c = col_grid[y][x]
+                if c is None:
+                    if prev is not None:
+                        parts.append("\033[0m")
+                        prev = None
+                    parts.append(ch)
+                else:
+                    if c != prev:
+                        parts.append(f"\033[38;2;{c[0]};{c[1]};{c[2]}m")
+                        prev = c
+                    parts.append(ch)
+            parts.append("\033[0m")
+            lines.append("".join(parts))
+        return lines
+
+
+# =============================================================================
+# Scene 3: 3D Warp Starfield
+# =============================================================================
+
+class StarfieldScene(Scene):
+    key = "starfield"
+    title = "3D Starfield"
+    description = "Deep-space 3D warp starfield with parallax velocity streaks"
+
+    def reset(self) -> None:
+        self.count = max(90, min(320, (self.w * self.h) // 16))
+        self.stars: List[List[float]] = [self._new_star(random.uniform(0.05, 1.0)) for _ in range(self.count)]
+        self.t = 0.0
+
+    def _new_star(self, z: float = 1.0) -> List[float]:
+        return [random.uniform(-1.3, 1.3), random.uniform(-1.3, 1.3), z, random.uniform(0.55, 0.68)]
+
+    def step(self, dt: float) -> None:
+        self.t += dt
+        speed = 0.55 + 0.18 * math.sin(self.t * 0.35)
+        for st in self.stars:
+            st[2] -= speed * dt
+            if st[2] <= 0.02:
+                st[:] = self._new_star(1.0)
+
+    def render_lines(self) -> List[str]:
+        ch_grid = [[" "] * self.w for _ in range(self.h)]
+        col_grid: List[List[Optional[RGB]]] = [[None] * self.w for _ in range(self.h)]
+        cx = self.w / 2.0
+        cy = self.h / 2.0
+
+        for x, y, z, tint in self.stars:
+            sx = int(cx + (x / z) * cx * 0.65)
+            sy = int(cy + (y / z) * cy * 0.75)
+            if not (0 <= sx < self.w and 0 <= sy < self.h):
+                continue
+            closeness = clamp(1.0 - z, 0.0, 1.0)
+            if closeness > 0.82:
+                ch = "★"
+            elif closeness > 0.62:
+                ch = "●"
+            elif closeness > 0.40:
+                ch = "•"
+            elif closeness > 0.20:
+                ch = "·"
+            else:
+                ch = "."
+            bright = 0.25 + 0.75 * (closeness ** 0.7)
+            col = hsv_to_rgb(tint, 0.45 * (1.0 - closeness * 0.7), bright)
+            ch_grid[sy][sx] = ch
+            col_grid[sy][sx] = col
+
+            # Draw subtle warp streak behind very close stars
+            if closeness > 0.65:
+                px = int(cx + (x / (z + 0.06)) * cx * 0.65)
+                py = int(cy + (y / (z + 0.06)) * cy * 0.75)
+                if 0 <= px < self.w and 0 <= py < self.h and (px != sx or py != sy):
+                    dx, dy = sx - px, sy - py
+                    streak = "─" if abs(dx) > abs(dy) * 2 else ("│" if abs(dy) > abs(dx) * 2 else ("\\" if dx * dy > 0 else "/"))
+                    if ch_grid[py][px] == " ":
+                        ch_grid[py][px] = streak
+                        col_grid[py][px] = (col[0] // 2, col[1] // 2, col[2] // 2)
+
+        lines: List[str] = []
+        for y in range(self.h):
+            parts: List[str] = []
+            prev: Optional[RGB] = None
+            for x in range(self.w):
+                c = col_grid[y][x]
+                if c is None:
+                    if prev is not None:
+                        parts.append("\033[0m")
+                        prev = None
+                    parts.append(" ")
+                else:
+                    if c != prev:
+                        parts.append(f"\033[38;2;{c[0]};{c[1]};{c[2]}m")
+                        prev = c
+                    parts.append(ch_grid[y][x])
+            parts.append("\033[0m")
+            lines.append("".join(parts))
+        return lines
+
+
+# =============================================================================
+# Scene 4: Matrix Digital Rain
+# =============================================================================
+
+MATRIX_GLYPHS = "アイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワヲン0123456789ABCDEFZ"
+
+
+class MatrixScene(Scene):
+    key = "matrix"
+    title = "Matrix Rain"
+    description = "Cascading glowing phosphor digital code rain"
+
+    def reset(self) -> None:
+        self.drops: List[Dict[str, Any]] = []
+        for x in range(self.w):
+            self.drops.append({
+                "y": random.uniform(-self.h, self.h),
+                "speed": random.uniform(8.0, 24.0),
+                "length": random.randint(6, max(10, self.h // 2)),
+                "chars": [random.choice(MATRIX_GLYPHS) for _ in range(self.h)],
+            })
+
+    def step(self, dt: float) -> None:
+        for d in self.drops:
+            d["y"] += d["speed"] * dt
+            if random.random() < 0.15:
+                d["chars"][random.randrange(self.h)] = random.choice(MATRIX_GLYPHS)
+            if d["y"] - d["length"] > self.h:
+                d["y"] = random.uniform(-12.0, -1.0)
+                d["speed"] = random.uniform(8.0, 24.0)
+                d["length"] = random.randint(6, max(10, self.h // 2))
+
+    def render_lines(self) -> List[str]:
+        lines: List[str] = []
+        for y in range(self.h):
+            parts: List[str] = []
+            prev: Optional[RGB] = None
+            for x in range(self.w):
+                d = self.drops[x]
+                head = int(d["y"])
+                dist = head - y
+                if 0 <= dist <= d["length"]:
+                    if dist == 0:
+                        c: RGB = (230, 255, 235)
+                    elif dist == 1:
+                        c = (110, 255, 145)
+                    else:
+                        fade = 1.0 - (dist / max(1, d["length"]))
+                        c = (0, int(45 + 195 * (fade ** 1.3)), int(15 + 50 * fade))
+                    if c != prev:
+                        parts.append(f"\033[38;2;{c[0]};{c[1]};{c[2]}m")
+                        prev = c
+                    parts.append(d["chars"][y])
+                else:
+                    if prev is not None:
+                        parts.append("\033[0m")
+                        prev = None
+                    parts.append(" ")
+            parts.append("\033[0m")
+            lines.append("".join(parts))
+        return lines
+
+
+# =============================================================================
+# Scene 5: 24-Bit Half-Block Doom Fire
+# =============================================================================
+
+class FireScene(Scene):
+    key = "fire"
+    title = "Retro Fire"
+    description = "24-bit half-block cellular Doom campfire flames"
+
+    def reset(self) -> None:
+        self.pw = self.w
+        self.ph = self.h * 2
+        self.heat: List[List[float]] = [[0.0] * self.pw for _ in range(self.ph)]
+        self.canvas = PixelCanvas(self.w, self.h)
+        # Prebuild 256-entry fire palette (black -> deep red -> orange -> gold -> white)
+        self.palette: List[RGB] = []
+        for i in range(256):
+            t = i / 255.0
+            if t < 0.25:
+                f = t / 0.25
+                self.palette.append((int(140 * f), int(12 * f), 0))
+            elif t < 0.55:
+                f = (t - 0.25) / 0.30
+                self.palette.append((140 + int(115 * f), 12 + int(110 * f), 0))
+            elif t < 0.85:
+                f = (t - 0.55) / 0.30
+                self.palette.append((255, 122 + int(115 * f), int(60 * f)))
+            else:
+                f = (t - 0.85) / 0.15
+                self.palette.append((255, 237 + int(18 * f), 60 + int(195 * f)))
+        self.t = 0.0
+
+    def step(self, dt: float) -> None:
+        self.t += dt
+        pw, ph = self.pw, self.ph
+        heat = self.heat
+        # Hot ember floor with flickering waves
+        bottom = heat[ph - 1]
+        for x in range(pw):
+            wave = 0.5 + 0.5 * math.sin(x * 0.14 + self.t * 3.5)
+            bottom[x] = 215.0 + 40.0 * wave if random.random() > 0.12 else random.uniform(120.0, 210.0)
+
+        # Propagate upward with slight cooling & wind jitter
+        cool_scale = max(1.6, 260.0 / max(12, ph))
+        for y in range(ph - 2, -1, -1):
+            cur = heat[y]
+            below = heat[y + 1]
+            for x in range(pw):
+                sx = x + random.randint(-1, 1)
+                if sx < 0:
+                    sx = 0
+                elif sx >= pw:
+                    sx = pw - 1
+                val = below[sx] - random.uniform(0.0, cool_scale * 2.15)
+                cur[x] = val if val > 0.0 else 0.0
+
+    def render_lines(self) -> List[str]:
+        pal = self.palette
+        heat = self.heat
+        px = self.canvas.pixels
+        for y in range(self.ph):
+            hrow = heat[y]
+            prow = px[y]
+            for x in range(self.pw):
+                idx = int(hrow[x])
+                prow[x] = pal[255 if idx > 255 else (0 if idx < 0 else idx)]
+        return self.canvas.to_lines()
+
+
+# =============================================================================
+# Scene 6: Demoscene Plasma Waves
+# =============================================================================
+
+class PlasmaScene(Scene):
+    key = "plasma"
+    title = "Neon Plasma"
+    description = "Full-screen 24-bit demoscene sinusoidal plasma interference"
+
+    def reset(self) -> None:
+        self.canvas = PixelCanvas(self.w, self.h)
+        self.t = random.uniform(0.0, 50.0)
+
+    def step(self, dt: float) -> None:
+        self.t += dt * 1.15
+
+    def render_lines(self) -> List[str]:
+        t = self.t
+        pw, ph = self.canvas.pw, self.canvas.ph
+        px = self.canvas.pixels
+        cx = pw * 0.5 + math.sin(t * 0.4) * pw * 0.25
+        cy = ph * 0.5 + math.cos(t * 0.3) * ph * 0.25
+        sin = math.sin
+        hypot = math.hypot
+
+        for y in range(ph):
+            prow = px[y]
+            dy = (y - cy) * 0.14
+            v2 = sin(y * 0.12 - t * 0.9)
+            for x in range(pw):
+                v1 = sin(x * 0.09 + t)
+                v3 = sin((x * 0.07 + y * 0.07) + t * 0.7)
+                v4 = sin(hypot((x - cx) * 0.09, dy) - t * 1.3)
+                val = (v1 + v2 + v3 + v4) * 0.25  # [-1, 1]
+                hue = (val * 0.5 + 0.5 + t * 0.04) % 1.0
+                prow[x] = hsv_to_rgb(hue, 0.85, 0.55 + 0.40 * abs(val))
+        return self.canvas.to_lines()
+
+
+# =============================================================================
+# Scene 7: Midnight Fireworks
+# =============================================================================
+
+class FireworksScene(Scene):
+    key = "fireworks"
+    title = "Fireworks"
+    description = "Launching rockets bursting into colorful gravity-driven explosions"
+
+    def reset(self) -> None:
+        self.rockets: List[List[float]] = []    # [x, y, vx, vy, target_y, hue]
+        self.sparks: List[List[float]] = []     # [x, y, vx, vy, life, max_life, hue]
+        self.spawn_cd = 0.2
+
+    def _launch(self) -> None:
+        x = random.uniform(self.w * 0.15, self.w * 0.85)
+        vx = random.uniform(-4.0, 4.0)
+        vy = random.uniform(-28.0, -20.0)
+        target_y = random.uniform(self.h * 0.15, self.h * 0.52)
+        self.rockets.append([x, float(self.h - 1), vx, vy, target_y, random.random()])
+
+    def _explode(self, x: float, y: float, hue: float) -> None:
+        style = random.choice(("chrysanthemum", "ring", "rainbow"))
+        count = random.randint(36, 65)
+        for i in range(count):
+            if style == "ring":
+                ang = (i / count) * math.tau
+                spd = random.uniform(14.0, 17.0)
+            else:
+                ang = random.uniform(0.0, math.tau)
+                spd = random.uniform(4.0, 22.0)
+            h = random.random() if style == "rainbow" else (hue + random.uniform(-0.06, 0.06)) % 1.0
+            life = random.uniform(0.9, 1.9)
+            self.sparks.append([x, y, math.cos(ang) * spd, math.sin(ang) * spd * 0.52, life, life, h])
+
+    def step(self, dt: float) -> None:
+        self.spawn_cd -= dt
+        if self.spawn_cd <= 0.0:
+            self._launch()
+            if random.random() < 0.25:
+                self._launch()
+            self.spawn_cd = random.uniform(0.45, 1.35)
+
+        next_rockets: List[List[float]] = []
+        for rk in self.rockets:
+            rk[0] += rk[2] * dt
+            rk[1] += rk[3] * dt
+            rk[3] += 14.0 * dt
+            # Tiny launch trail spark
+            if random.random() < 0.7:
+                self.sparks.append([rk[0], rk[1] + 0.5, random.uniform(-1.0, 1.0), 2.0, 0.25, 0.25, 0.11])
+            if rk[1] <= rk[4] or rk[3] >= -2.0:
+                self._explode(rk[0], rk[1], rk[5])
+            else:
+                next_rockets.append(rk)
+        self.rockets = next_rockets
+
+        next_sparks: List[List[float]] = []
+        for sp in self.sparks:
+            sp[0] += sp[2] * dt
+            sp[1] += sp[3] * dt
+            sp[2] *= (1.0 - 0.9 * dt)
+            sp[3] = sp[3] * (1.0 - 0.6 * dt) + 9.5 * dt
+            sp[4] -= dt
+            if sp[4] > 0.0 and 0 <= sp[0] < self.w and 0 <= sp[1] < self.h:
+                next_sparks.append(sp)
+        self.sparks = next_sparks
+
+    def render_lines(self) -> List[str]:
+        ch_grid = [[" "] * self.w for _ in range(self.h)]
+        col_grid: List[List[Optional[RGB]]] = [[None] * self.w for _ in range(self.h)]
+
+        for sp in self.sparks:
+            x, y = int(sp[0]), int(sp[1])
+            if 0 <= x < self.w and 0 <= y < self.h:
+                frac = clamp(sp[4] / sp[5], 0.0, 1.0)
+                if frac > 0.7:
+                    ch = "✦"
+                elif frac > 0.4:
+                    ch = "*"
+                elif frac > 0.18:
+                    ch = "·"
+                else:
+                    ch = "."
+                col_grid[y][x] = hsv_to_rgb(sp[6], 0.9 - 0.4 * frac, frac)
+                ch_grid[y][x] = ch
+
+        for rk in self.rockets:
+            x, y = int(rk[0]), int(rk[1])
+            if 0 <= x < self.w and 0 <= y < self.h:
+                ch_grid[y][x] = "▲"
+                col_grid[y][x] = (255, 240, 180)
+
+        lines: List[str] = []
+        for y in range(self.h):
+            parts: List[str] = []
+            prev: Optional[RGB] = None
+            for x in range(self.w):
+                c = col_grid[y][x]
+                if c is None:
+                    if prev is not None:
+                        parts.append("\033[0m")
+                        prev = None
+                    parts.append(" ")
+                else:
+                    if c != prev:
+                        parts.append(f"\033[38;2;{c[0]};{c[1]};{c[2]}m")
+                        prev = c
+                    parts.append(ch_grid[y][x])
+            parts.append("\033[0m")
+            lines.append("".join(parts))
+        return lines
+
+
+# =============================================================================
+# Scene 8: Mystify Your Mind (Classic Bouncing Neon Polygons)
+# =============================================================================
+
+class MystifyScene(Scene):
+    key = "mystify"
+    title = "Mystify"
+    description = "Classic bouncing neon polygon ribbons with echoing trails"
+
+    def reset(self) -> None:
+        self.canvas = PixelCanvas(self.w, self.h)
+        self.polys: List[Dict[str, Any]] = []
+        for p_idx in range(2):
+            verts = []
+            for _ in range(4):
+                verts.append([
+                    random.uniform(2, self.canvas.pw - 3),
+                    random.uniform(2, self.canvas.ph - 3),
+                    random.uniform(14.0, 28.0) * random.choice((-1.0, 1.0)),
+                    random.uniform(10.0, 22.0) * random.choice((-1.0, 1.0)),
+                ])
+            self.polys.append({
+                "verts": verts,
+                "hue": (0.15 + p_idx * 0.48) % 1.0,
+                "history": [],
+            })
+        self.hist_accum = 0.0
+
+    def step(self, dt: float) -> None:
+        pw, ph = self.canvas.pw, self.canvas.ph
+        self.hist_accum += dt
+        snap = self.hist_accum >= 0.045
+        if snap:
+            self.hist_accum = 0.0
+
+        for poly in self.polys:
+            poly["hue"] = (poly["hue"] + dt * 0.055) % 1.0
+            for v in poly["verts"]:
+                v[0] += v[2] * dt
+                v[1] += v[3] * dt
+                if v[0] <= 0:
+                    v[0] = 0; v[2] = abs(v[2])
+                elif v[0] >= pw - 1:
+                    v[0] = pw - 1; v[2] = -abs(v[2])
+                if v[1] <= 0:
+                    v[1] = 0; v[3] = abs(v[3])
+                elif v[1] >= ph - 1:
+                    v[1] = ph - 1; v[3] = -abs(v[3])
+            if snap:
+                pts = [(int(v[0]), int(v[1])) for v in poly["verts"]]
+                poly["history"].append((pts, poly["hue"]))
+                if len(poly["history"]) > 10:
+                    poly["history"].pop(0)
+
+    def render_lines(self) -> List[str]:
+        self.canvas.clear((4, 6, 14))
+        for poly in self.polys:
+            hist = poly["history"]
+            total = max(1, len(hist))
+            for idx, (pts, hue) in enumerate(hist):
+                fade = ((idx + 1) / total) ** 1.4
+                col = hsv_to_rgb(hue, 0.9, fade)
+                n = len(pts)
+                for i in range(n):
+                    x0, y0 = pts[i]
+                    x1, y1 = pts[(i + 1) % n]
+                    self.canvas.draw_line(x0, y0, x1, y1, col)
+        return self.canvas.to_lines()
+
+
+# =============================================================================
+# Scene Registry & Engine
+# =============================================================================
+
+SCENES = [
+    PipesScene,
+    LogosScene,
+    StarfieldScene,
+    MatrixScene,
+    FireScene,
+    PlasmaScene,
+    FireworksScene,
+    MystifyScene,
+]
+SCENE_BY_KEY = {cls.key: idx for idx, cls in enumerate(SCENES)}
+
+
+def read_key_nonblocking() -> Optional[str]:
+    if not sys.stdin.isatty():
+        return None
+    if not select.select([sys.stdin], [], [], 0.0)[0]:
+        return None
+    ch = os.read(sys.stdin.fileno(), 1)
+    if not ch:
+        return None
+    if ch == b"\x1b":
+        if select.select([sys.stdin], [], [], 0.015)[0]:
+            seq = os.read(sys.stdin.fileno(), 2)
+            if seq == b"[C":
+                return "RIGHT"
+            if seq == b"[D":
+                return "LEFT"
+        return "ESC"
+    return ch.decode("utf-8", errors="ignore")
+
+
+def parse_args() -> argparse.Namespace:
+    scene_choices = ["random"] + [c.key for c in SCENES]
+    p = argparse.ArgumentParser(
+        prog="screensaver",
+        description="True-color terminal screensaver suite that auto-switches scenes every 10 minutes.",
+    )
+    p.add_argument("-s", "--scene", choices=scene_choices, default="pipes", help="Starting scene (default: pipes; or 'random').")
+    p.add_argument("-i", "--interval", type=parse_duration, default=600.0, help="Auto-switch interval (default: 10m / 600s; e.g. 5m, 30s, 0=off).")
+    p.add_argument("--order", choices=("cycle", "random"), default="cycle", help="Scene switch order: cycle (default) or random.")
+    p.add_argument("--text", default=None, help="Custom label text for the bouncing 'logos' scene.")
+    p.add_argument("--fps", type=int, default=24, help="Target FPS (default: 24, range 5-60).")
+    p.add_argument("--hud", action="store_true", help="Start with the bottom status bar visible (toggle with 'h').")
+    p.add_argument("--clock", action="store_true", help="Show a floating corner clock (toggle with 'c').")
+    p.add_argument("--exit-on-key", action="store_true", help="Classic screensaver mode: exit immediately on any keypress.")
+    p.add_argument("--list", action="store_true", help="List available screensaver scenes and exit.")
+    p.add_argument("--frames", type=int, default=0, help="Render a fixed number of frames and exit.")
+    return p.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+
+    if args.list:
+        print("Available screensaver scenes:")
+        for i, cls in enumerate(SCENES, 1):
+            print(f"  [{i}] {cls.key:<11} {cls.title:<15} — {cls.description}")
+        return 0
+
+    fps = int(clamp(args.fps, 5, 60))
+    frame_dt = 1.0 / fps
+    interval = args.interval
+    auto_rotate = interval > 0
+    show_hud = args.hud
+    show_clock = args.clock
+
+    scene_idx = random.randrange(len(SCENES)) if args.scene == "random" else SCENE_BY_KEY[args.scene]
+    ts = shutil.get_terminal_size((100, 30))
+
+    def make_scene(idx: int, cols: int, rows: int) -> Scene:
+        usable_h = max(6, rows - (1 if show_hud else 0))
+        return SCENES[idx](cols, usable_h, custom_text=args.text)
+
+    scene = make_scene(scene_idx, ts.columns, ts.lines)
+    scene_started_at = time.monotonic()
+    toast_text = ""
+    toast_until = 0.0
+
+    def switch_scene(new_idx: int) -> None:
+        nonlocal scene_idx, scene, scene_started_at, toast_text, toast_until
+        scene_idx = new_idx % len(SCENES)
+        cur_ts = shutil.get_terminal_size((100, 30))
+        scene = make_scene(scene_idx, cur_ts.columns, cur_ts.lines)
+        scene_started_at = time.monotonic()
+        toast_text = f" [{scene_idx + 1}/{len(SCENES)}] {scene.title} "
+        toast_until = time.monotonic() + 2.2
+
+    def pick_next_idx() -> int:
+        if args.order == "random" and len(SCENES) > 1:
+            choices = [i for i in range(len(SCENES)) if i != scene_idx]
+            return random.choice(choices)
+        return (scene_idx + 1) % len(SCENES)
+
+    resized = False
+    running = True
+
+    def on_winch(_s: int, _f: object) -> None:
+        nonlocal resized
+        resized = True
+
+    def on_stop(_s: int, _f: object) -> None:
+        nonlocal running
+        running = False
+
+    signal.signal(signal.SIGWINCH, on_winch)
+    signal.signal(signal.SIGINT, on_stop)
+    signal.signal(signal.SIGTERM, on_stop)
+
+    stdin_fd = sys.stdin.fileno() if sys.stdin.isatty() else -1
+    old_termios = None
+    is_tty_out = sys.stdout.isatty()
+
+    try:
+        if stdin_fd >= 0:
+            old_termios = termios.tcgetattr(stdin_fd)
+            tty.setcbreak(stdin_fd)
+        if is_tty_out:
+            sys.stdout.write("\033[?1049h\033[?25l\033[2J\033[H")
+            sys.stdout.flush()
+
+        last_time = time.monotonic()
+        frame_count = 0
+
+        while running:
+            if resized:
+                resized = False
+                ts = shutil.get_terminal_size((100, 30))
+                scene.resize(ts.columns, max(6, ts.lines - (1 if show_hud else 0)))
+
+            while True:
+                key = read_key_nonblocking()
+                if key is None:
+                    break
+                if args.exit_on_key:
+                    running = False
+                    break
+                if key in ("q", "Q", "ESC", "\x03"):
+                    running = False
+                    break
+                elif key in (" ", "n", "N", "RIGHT"):
+                    switch_scene(pick_next_idx())
+                elif key in ("p", "P", "LEFT"):
+                    switch_scene(scene_idx - 1)
+                elif key in ("1", "2", "3", "4", "5", "6", "7", "8"):
+                    idx = int(key) - 1
+                    if idx < len(SCENES):
+                        switch_scene(idx)
+                elif key in ("a", "A"):
+                    auto_rotate = not auto_rotate
+                    scene_started_at = time.monotonic()
+                    toast_text = f" Auto-switch: {'ON (' + fmt_countdown(interval) + ')' if auto_rotate and interval > 0 else 'OFF'} "
+                    toast_until = time.monotonic() + 2.0
+                elif key in ("r", "R"):
+                    scene.reset()
+                elif key in ("h", "H"):
+                    show_hud = not show_hud
+                    ts = shutil.get_terminal_size((100, 30))
+                    scene.resize(ts.columns, max(6, ts.lines - (1 if show_hud else 0)))
+                elif key in ("c", "C"):
+                    show_clock = not show_clock
+
+            if not running:
+                break
+
+            now = time.monotonic()
+            dt = clamp(now - last_time, 0.005, 0.12)
+            last_time = now
+
+            # Auto-switch timer (default 10 minutes = 600s)
+            if auto_rotate and interval > 0 and (now - scene_started_at) >= interval:
+                switch_scene(pick_next_idx())
+
+            scene.step(dt)
+            lines = scene.render_lines()
+
+            buf: List[str] = ["\033[H"]
+            buf.append("\n".join(lines))
+
+            # Optional floating clock badge (top-right)
+            if show_clock:
+                clk = f" {time.strftime('%H:%M:%S')} "
+                col_pos = max(1, scene.w - len(clk) + 1)
+                buf.append(f"\033[1;{col_pos}H\033[48;2;15;23;42m\033[38;2;180;235;255m\033[1m{clk}\033[0m")
+
+            # Brief toast notification when switching scenes
+            if toast_text and now < toast_until:
+                col_pos = max(1, (scene.w - len(toast_text)) // 2 + 1)
+                buf.append(f"\033[2;{col_pos}H\033[48;2;20;30;55m\033[38;2;100;240;255m\033[1m{toast_text}\033[0m")
+
+            # Optional bottom HUD bar
+            if show_hud:
+                rem = max(0.0, interval - (now - scene_started_at)) if (auto_rotate and interval > 0) else 0.0
+                next_tag = f"Next:{fmt_countdown(rem)}" if (auto_rotate and interval > 0) else "Auto:OFF"
+                left = f" SCREENSAVER [{scene_idx + 1}/{len(SCENES)}] {scene.title} │ {next_tag} │ {time.strftime('%H:%M:%S')}"
+                right = " 1-8/←→:scene a:auto c:clock r:reset h:hud q:quit "
+                w = scene.w
+                bar = (left + " " * (w - len(left) - len(right)) + right) if len(left) + len(right) <= w else left[:w].ljust(w)
+                buf.append(f"\n\033[48;2;14;20;34m\033[38;2;185;210;235m{bar}\033[0m")
+
+            if is_tty_out:
+                sys.stdout.write("".join(buf))
+                sys.stdout.flush()
+
+            frame_count += 1
+            if args.frames > 0 and frame_count >= args.frames:
+                break
+
+            sleep_for = frame_dt - (time.monotonic() - now)
+            if sleep_for > 0:
+                time.sleep(sleep_for)
+
+    finally:
+        if old_termios is not None and stdin_fd >= 0:
+            termios.tcsetattr(stdin_fd, termios.TCSADRAIN, old_termios)
+        if is_tty_out:
+            sys.stdout.write("\033[0m\033[?25h\033[?1049l")
+            sys.stdout.flush()
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
