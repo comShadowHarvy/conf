@@ -134,6 +134,29 @@ ARENA_MAPS: Tuple[Tuple[str, str], ...] = (
 MAP_KEYS: Tuple[str, ...] = tuple(k for k, _ in ARENA_MAPS)
 MAP_LABELS: Dict[str, str] = dict(ARENA_MAPS)
 
+SIZE_MODES: Tuple[Tuple[str, str], ...] = (
+    ("full",   "Full Window (Auto-Fit)"),
+    ("large",  "Large (up to 60x38)"),
+    ("medium", "Medium (up to 42x26)"),
+    ("small",  "Compact (up to 28x18)"),
+)
+SIZE_KEYS: Tuple[str, ...] = tuple(k for k, _ in SIZE_MODES)
+SIZE_LABELS: Dict[str, str] = dict(SIZE_MODES)
+
+
+def get_term_size() -> Tuple[int, int]:
+    """Query live kernel terminal window size (TIOCGWINSZ), ignoring stale env vars."""
+    for stream in (sys.stdout, sys.stdin, sys.stderr):
+        try:
+            if stream.isatty():
+                sz = os.get_terminal_size(stream.fileno())
+                if sz.columns > 0 and sz.lines > 0:
+                    return sz.columns, sz.lines
+        except OSError:
+            pass
+    ts = shutil.get_terminal_size((110, 32))
+    return ts.columns, ts.lines
+
 
 # =============================================================================
 # Entity Data Models
@@ -279,6 +302,61 @@ class Arena:
             if p in self.storm_cells:
                 del self.powerups[p]
         return True
+
+    def resize_live(self, new_w: int, new_h: int) -> None:
+        """Dynamically adapt the live arena when the terminal window is resized."""
+        new_w = max(14, new_w)
+        new_h = max(10, new_h)
+        if new_w == self.w and new_h == self.h:
+            return
+        self.w = new_w
+        self.h = new_h
+
+        # Rebuild storm cells for the new dimensions (clamped safely)
+        max_ring = max(0, min(self.w, self.h) // 2 - 2)
+        self.storm_ring = min(self.storm_ring, max_ring)
+        self.storm_cells.clear()
+        for r in range(self.storm_ring):
+            for x in range(r, self.w - r):
+                self.storm_cells.add((x, r))
+                self.storm_cells.add((x, self.h - 1 - r))
+            for y in range(r, self.h - r):
+                self.storm_cells.add((r, y))
+                self.storm_cells.add((self.w - 1 - r, y))
+
+        # Keep obstacles & portals inside bounds (rebuild map cleanly outside snakes)
+        self.obstacles = {(x, y) for (x, y) in self.obstacles if 1 <= x < self.w - 1 and 1 <= y < self.h - 1}
+        valid_portals: Dict[Pos, Tuple[Pos, RGB, str]] = {}
+        for src, (dst, col, gl) in self.portals.items():
+            if 1 <= src[0] < self.w - 1 and 1 <= src[1] < self.h - 1 and 1 <= dst[0] < self.w - 1 and 1 <= dst[1] < self.h - 1:
+                valid_portals[src] = (dst, col, gl)
+        self.portals = valid_portals
+
+        # Clamp any out-of-bounds snake segments safely inside the resized arena
+        min_x = self.storm_ring
+        max_x = max(min_x, self.w - 1 - self.storm_ring)
+        min_y = self.storm_ring
+        max_y = max(min_y, self.h - 1 - self.storm_ring)
+        for s in self.snakes:
+            if not s.alive:
+                continue
+            shifted: deque[Pos] = deque()
+            for sx, sy in s.body:
+                cx = max(min_x, min(max_x, sx))
+                cy = max(min_y, min(max_y, sy))
+                if not shifted or shifted[-1] != (cx, cy):
+                    shifted.append((cx, cy))
+            if not shifted:
+                shifted.append((self.w // 2, self.h // 2))
+            s.body = shifted
+            self.obstacles.discard(s.head)
+
+        # Drop foods/powerups/particles outside new bounds
+        self.foods = {p: f for p, f in self.foods.items() if min_x <= p[0] <= max_x and min_y <= p[1] <= max_y}
+        self.powerups = {p: pu for p, pu in self.powerups.items() if min_x <= p[0] <= max_x and min_y <= p[1] <= max_y}
+        self.particles = [pt for pt in self.particles if 0 <= pt.pos[0] < self.w and 0 <= pt.pos[1] < self.h]
+        self.rebuild_caches()
+        self.log(f"Resized arena to {self.w}x{self.h}", (110, 215, 255))
 
     def step_pos(self, pos: Pos, d: Dir, allow_wrap: bool = False) -> Optional[Pos]:
         nx = pos[0] + d[0]
@@ -1120,6 +1198,7 @@ class MatchConfig:
     ai_preset: str = "random"      # key in AI_PRESETS, single AI key, or "custom"
     custom_ais: List[str] = field(default_factory=lambda: [a.key for a in AI_REGISTRY[:9]])
     map_key: str = "open"          # open, pillars, cross, fortress, portals, random
+    size_mode: str = "full"        # full, large, medium, small
     wrap: bool = False
     storm_enabled: bool = True     # Shrinking Sudden Death storm in solo finale / late game
     powerup_mode: str = "normal"   # "normal", "chaos", "off"
@@ -1291,17 +1370,19 @@ def create_arena(cfg: MatchConfig, grid_w: int, grid_h: int) -> Arena:
 
     chosen_map = _build_map(arena, cfg.map_key, protected)
     arena.rebuild_caches()
-    # Seed initial apples & a starter powerup
-    base_apples = max(4, min(14, total_snakes + 3))
+    # Scale initial apples & powerups proportionally to arena area!
+    area = arena.w * arena.h
+    base_apples = max(4, min(32, max(total_snakes + 3, area // 125)))
     for _ in range(base_apples):
         arena.spawn_food("apple")
     if cfg.powerup_mode != "off":
-        arena.spawn_powerup()
+        init_pu = max(1, min(6, area // 500))
         if cfg.powerup_mode == "chaos":
-            arena.spawn_powerup()
+            init_pu = max(3, min(8, area // 280))
+        for _ in range(init_pu):
             arena.spawn_powerup()
 
-    arena.log(f"Arena [{MAP_LABELS.get(chosen_map, chosen_map)}] — {total_snakes} snakes!", (95, 235, 255))
+    arena.log(f"Arena {arena.w}x{arena.h} [{MAP_LABELS.get(chosen_map, chosen_map)}] — {total_snakes} snakes!", (95, 235, 255))
     return arena
 
 
@@ -1677,7 +1758,10 @@ def step_arena(arena: Arena) -> None:
         if arena.storm_enabled and len(alive_snakes) > 0:
             trigger_storm = (arena.solo_ticks >= 90) or (arena.tick_num >= 360)
             if trigger_storm:
-                interval = 14 if arena.solo_ticks >= 90 else 24
+                # Pace storm shrink cleanly for both compact panes and huge fullscreen windows
+                base_iv = 12 if arena.solo_ticks >= 90 else 20
+                size_scale = max(0.55, min(1.0, 26.0 / max(16.0, float(min(arena.w, arena.h)))))
+                interval = max(6, int(base_iv * size_scale))
                 if (arena.tick_num % interval) == 0:
                     if arena.advance_storm():
                         if arena.storm_ring == 1:
@@ -1688,8 +1772,11 @@ def step_arena(arena: Arena) -> None:
                                 _kill_snake(arena, s, None, "swallowed by Storm")
                         alive_snakes = [s for s in arena.snakes if s.alive]
 
-    # Replenish apples, golden fruits & powerups
-    want_apples = max(3, min(14, len(alive_snakes) + 3))
+    # Replenish apples, golden fruits & powerups proportionally to safe open area
+    safe_w = max(4, arena.w - arena.storm_ring * 2)
+    safe_h = max(4, arena.h - arena.storm_ring * 2)
+    safe_area = safe_w * safe_h
+    want_apples = max(3, min(32, max(len(alive_snakes) + 3, safe_area // 130)))
     cur_apples = sum(1 for f in arena.foods.values() if f.kind == "apple")
     while cur_apples < want_apples:
         before = len(arena.foods)
@@ -1698,12 +1785,14 @@ def step_arena(arena: Arena) -> None:
             break
         cur_apples += 1
 
-    if random.random() < 0.028 and sum(1 for f in arena.foods.values() if f.kind == "golden") < 2:
+    max_gold = max(2, min(5, safe_area // 500))
+    if random.random() < 0.032 and sum(1 for f in arena.foods.values() if f.kind == "golden") < max_gold:
         arena.spawn_food("golden")
 
     if arena.powerup_mode != "off":
-        max_pu = 5 if arena.powerup_mode == "chaos" else 3
-        chance = 0.095 if arena.powerup_mode == "chaos" else 0.038
+        area_bonus = max(0, safe_area // 700)
+        max_pu = (5 if arena.powerup_mode == "chaos" else 3) + min(4, area_bonus)
+        chance = 0.105 if arena.powerup_mode == "chaos" else 0.042
         if len(arena.powerups) < max_pu and random.random() < chance:
             arena.spawn_powerup()
 
@@ -1730,13 +1819,28 @@ FLOOR_B: RGB = (13, 18, 30)
 PANEL_BG: RGB = (12, 16, 28)
 
 
-def compute_board_dims(cols: int, rows: int) -> Tuple[int, int, int]:
-    """Return (grid_w, grid_h, sidebar_w) fitting the terminal cleanly."""
-    sidebar_w = 34 if cols >= 92 else (28 if cols >= 74 else 0)
+def compute_board_dims(cols: int, rows: int, size_mode: str = "full") -> Tuple[int, int, int]:
+    """Return (grid_w, grid_h, sidebar_w) dynamically filling the terminal window."""
+    if cols >= 112:
+        sidebar_w = 36
+    elif cols >= 86:
+        sidebar_w = 30
+    elif cols >= 68:
+        sidebar_w = 26
+    else:
+        sidebar_w = 0
+
     avail_cols = cols - (sidebar_w + 1 if sidebar_w else 0)
-    grid_w = max(18, min(46, (avail_cols - 2) // 2))
-    grid_h = max(12, min(30, rows - 4))
-    return grid_w, grid_h, sidebar_w
+    max_gw = max(14, min(120, (avail_cols - 2) // 2))
+    max_gh = max(10, min(70, rows - 4))
+
+    if size_mode == "small":
+        return min(max_gw, 28), min(max_gh, 18), sidebar_w
+    if size_mode == "medium":
+        return min(max_gw, 42), min(max_gh, 26), sidebar_w
+    if size_mode == "large":
+        return min(max_gw, 60), min(max_gh, 38), sidebar_w
+    return max_gw, max_gh, sidebar_w
 
 
 def _truncate_vis(s: str, width: int) -> str:
@@ -1753,11 +1857,16 @@ def render_game(
     rematch_cd: Optional[float] = None,
     spotlight_sid: Optional[int] = None,
 ) -> str:
-    cols, rows = shutil.get_terminal_size((110, 32))
+    cols, rows = get_term_size()
     gw, gh = arena.w, arena.h
-    sidebar_w = max(0, min(36, cols - (gw * 2 + 3)))
+    _, _, ideal_sb = compute_board_dims(cols, rows, cfg.size_mode)
+    sidebar_w = min(ideal_sb, max(0, cols - (gw * 2 + 3)))
     if sidebar_w < 24:
         sidebar_w = 0
+    total_w = (gw * 2 + 2) + (1 + sidebar_w if sidebar_w else 0)
+    left_pad = " " * max(0, (cols - total_w) // 2)
+    extra_rows = max(0, rows - (gh + 4))
+    top_pad_rows = extra_rows // 2
 
     # Pre-index snake segments & particles for O(1) lookup
     seg_map: Dict[Pos, Tuple[Snake, int]] = {}
@@ -1892,15 +2001,17 @@ def render_game(
         side_lines = side_lines[: gh + 1]
         side_lines.append(s_bot)
 
-    # Render board frame rows
-    out: List[str] = ["\033[H", header, "\n"]
-    top_border = f"{fg(border_col)}╭{'─' * (gw * 2)}╮{RESET}"
-    bot_border = f"{fg(border_col)}╰{'─' * (gw * 2)}╯{RESET}"
+    # Render board frame rows (neatly centered if extra margin exists)
+    out: List[str] = ["\033[H", header, "\033[K\n"]
+    for _ in range(top_pad_rows):
+        out.append("\033[K\n")
+    top_border = f"{left_pad}{fg(border_col)}╭{'─' * (gw * 2)}╮{RESET}"
+    bot_border = f"{left_pad}{fg(border_col)}╰{'─' * (gw * 2)}╯{RESET}"
 
     out.append(top_border + ((" " + side_lines[0]) if side_lines else "") + "\033[K\n")
 
     for y in range(gh):
-        row_parts: List[str] = [f"{fg(border_col)}│{RESET}"]
+        row_parts: List[str] = [f"{left_pad}{fg(border_col)}│{RESET}"]
         prev_fg: Optional[RGB] = None
         prev_bg: Optional[RGB] = None
 
@@ -2001,8 +2112,10 @@ def render_game(
         out.append("".join(row_parts))
 
     out.append(bot_border + ((" " + side_lines[-1]) if side_lines else "") + "\033[K\n")
+    for _ in range(extra_rows - top_pad_rows):
+        out.append("\033[K\n")
 
-    # Bottom control footer
+    # Bottom control footer (always pinned cleanly to the bottom row)
     human_dead = (not cfg.watch_only) and (not any(s.is_human and s.alive for s in arena.snakes)) and (not arena.round_over)
     if human_dead:
         foot = " ☠ YOU DIED — Watching remaining AI snakes battle to the end!  [r] Instant Rematch  [+/-] Speed  [Tab] Inspect  [q] Quit"
@@ -2031,8 +2144,8 @@ def render_game(
         podium_lines.append(("", (100, 100, 100), False))
         podium_lines.append((cd_msg, (130, 235, 210), False))
 
-        top_r = max(3, (gh - len(podium_lines) - 2) // 2 + 2)
-        left_c = max(3, (gw * 2 - box_w) // 2 + 2)
+        top_r = max(3, top_pad_rows + (gh - len(podium_lines) - 2) // 2 + 2)
+        left_c = max(3, len(left_pad) + (gw * 2 - box_w) // 2 + 2)
         ov: List[str] = []
         ov.append(f"\033[{top_r};{left_c}H{bg((18, 26, 46))}{fg((255, 215, 80))}╭{'─' * (box_w - 2)}╮{RESET}")
         for i, (txt, col, is_b) in enumerate(podium_lines, 1):
@@ -2050,9 +2163,13 @@ def render_game(
 # =============================================================================
 
 def render_lobby(cfg: MatchConfig, cursor: int, roster_open: bool, roster_slot: int) -> str:
-    cols, rows = shutil.get_terminal_size((100, 30))
+    cols, rows = get_term_size()
+    gw, gh, _ = compute_board_dims(cols, rows, cfg.size_mode)
     out: List[str] = ["\033[H\033[2J"]
-    out.append(f" {BOLD}{fg((80, 245, 255))}✦ NEON SNAKE ARENA{RESET}  {fg((155, 185, 220))}Powerups • Up to 9 AI Snakes • 20 Distinct AI Brains{RESET}\n")
+    out.append(
+        f" {BOLD}{fg((80, 245, 255))}✦ NEON SNAKE ARENA{RESET}  "
+        f"{fg((155, 185, 220))}Window {cols}×{rows} → Arena {gw}×{gh} • 9 AI Snakes • 20 AI Brains{RESET}\n"
+    )
     out.append(f"{fg((60, 85, 130))}{'─' * cols}{RESET}\n")
 
     if roster_open:
@@ -2079,6 +2196,7 @@ def render_lobby(cfg: MatchConfig, cursor: int, roster_open: bool, roster_slot: 
         ("AI Roster",       preset_label),
         ("Edit Bot Slots",  "Customize each bot's AI brain individually ->"),
         ("Arena Map",       MAP_LABELS.get(cfg.map_key, cfg.map_key)),
+        ("Arena Size",      f"{SIZE_LABELS.get(cfg.size_mode, cfg.size_mode)} ({gw}×{gh})"),
         ("Arena Walls",     "Wrap-Around Portals" if cfg.wrap else "Solid Neon Walls"),
         ("Sudden Death",    "ON (Shrinking Storm Finale)" if cfg.storm_enabled else "OFF (Pure Survival)"),
         ("Powerups",        f"{cfg.powerup_mode.upper()} (13 Powerups)"),
@@ -2251,6 +2369,8 @@ def parse_args() -> argparse.Namespace:
                    help="List all 13 powerups and exit.")
     p.add_argument("--map", choices=MAP_KEYS, default="open",
                    help="Arena map layout: open, pillars, cross, fortress, portals, or random (default: open).")
+    p.add_argument("--size", choices=SIZE_KEYS, default="full",
+                   help="Arena size: full (fills entire terminal window, default), large, medium, or small.")
     p.add_argument("--wrap", action="store_true",
                    help="Enable wrap-around portal walls.")
     p.add_argument("--no-storm", action="store_true",
@@ -2298,6 +2418,7 @@ def main() -> int:
         num_bots=num_bots,
         ai_preset=args.ais,
         map_key=args.map,
+        size_mode=args.size,
         wrap=args.wrap,
         storm_enabled=not args.no_storm,
         powerup_mode=args.powerups,
@@ -2343,7 +2464,7 @@ def main() -> int:
             sys.stdout.flush()
 
         in_lobby = not (args.watch or args.quick or args.ticks > 0)
-        lobby_cursor = 10
+        lobby_cursor = 11
         roster_open = False
         roster_slot = 0
 
@@ -2356,12 +2477,14 @@ def main() -> int:
         total_ticks = 0
         dirty = True
         last_cd_render = 0.0
+        last_term_size = get_term_size()
 
         def start_round(new_round_num: int) -> None:
-            nonlocal arena, paused, round_over_at, round_num, spotlight_sid, dirty
+            nonlocal arena, paused, round_over_at, round_num, spotlight_sid, dirty, last_term_size
             round_num = new_round_num
-            ts = shutil.get_terminal_size((110, 32))
-            gw, gh, _ = compute_board_dims(ts.columns, ts.lines)
+            cols_now, rows_now = get_term_size()
+            last_term_size = (cols_now, rows_now)
+            gw, gh, _ = compute_board_dims(cols_now, rows_now, cfg.size_mode)
             if cfg.watch_only and cfg.num_bots < 2:
                 cfg.num_bots = 2
             arena = create_arena(cfg, gw, gh)
@@ -2378,9 +2501,14 @@ def main() -> int:
         last_tick = time.monotonic()
 
         while running:
-            if resized:
+            cur_term_size = get_term_size()
+            if resized or cur_term_size != last_term_size:
                 resized = False
+                last_term_size = cur_term_size
                 dirty = True
+                if arena is not None and not in_lobby:
+                    ngw, ngh, _ = compute_board_dims(cur_term_size[0], cur_term_size[1], cfg.size_mode)
+                    arena.resize_live(ngw, ngh)
                 if is_tty:
                     sys.stdout.write("\033[2J\033[H")
 
@@ -2401,7 +2529,7 @@ def main() -> int:
                             roster_open = False
                             cfg.ai_preset = "custom"
                             if key in ("\r", "\n"):
-                                lobby_cursor = 10
+                                lobby_cursor = 11
                         elif key in ("UP", "k", "K", "w", "W"):
                             roster_slot = (roster_slot - 1) % n_slots
                         elif key in ("DOWN", "j", "J", "s", "S"):
@@ -2414,9 +2542,9 @@ def main() -> int:
                         continue
 
                     if key in ("UP", "k", "K", "w", "W"):
-                        lobby_cursor = (lobby_cursor - 1) % 11
+                        lobby_cursor = (lobby_cursor - 1) % 12
                     elif key in ("DOWN", "j", "J", "s", "S"):
-                        lobby_cursor = (lobby_cursor + 1) % 11
+                        lobby_cursor = (lobby_cursor + 1) % 12
                     elif key in ("LEFT", "h", "H", "a", "A", "RIGHT", "l", "L", "d", "D", " ", "\r", "\n"):
                         delta = -1 if key in ("LEFT", "h", "H", "a", "A") else 1
                         if lobby_cursor == 0:
@@ -2444,16 +2572,19 @@ def main() -> int:
                             mi = MAP_KEYS.index(cfg.map_key) if cfg.map_key in MAP_KEYS else 0
                             cfg.map_key = MAP_KEYS[(mi + delta) % len(MAP_KEYS)]
                         elif lobby_cursor == 5:
-                            cfg.wrap = not cfg.wrap
+                            si = SIZE_KEYS.index(cfg.size_mode) if cfg.size_mode in SIZE_KEYS else 0
+                            cfg.size_mode = SIZE_KEYS[(si + delta) % len(SIZE_KEYS)]
                         elif lobby_cursor == 6:
-                            cfg.storm_enabled = not cfg.storm_enabled
+                            cfg.wrap = not cfg.wrap
                         elif lobby_cursor == 7:
-                            cfg.powerup_mode = powerup_cycle[(powerup_cycle.index(cfg.powerup_mode) + delta) % len(powerup_cycle)]
+                            cfg.storm_enabled = not cfg.storm_enabled
                         elif lobby_cursor == 8:
-                            cfg.speed_name = speed_cycle[(speed_cycle.index(cfg.speed_name) + delta) % len(speed_cycle)]
+                            cfg.powerup_mode = powerup_cycle[(powerup_cycle.index(cfg.powerup_mode) + delta) % len(powerup_cycle)]
                         elif lobby_cursor == 9:
+                            cfg.speed_name = speed_cycle[(speed_cycle.index(cfg.speed_name) + delta) % len(speed_cycle)]
+                        elif lobby_cursor == 10:
                             cfg.game_mode = mode_cycle[(mode_cycle.index(cfg.game_mode) + delta) % len(mode_cycle)]
-                        elif lobby_cursor == 10 and key in ("\r", "\n", " "):
+                        elif lobby_cursor == 11 and key in ("\r", "\n", " "):
                             in_lobby = False
                             start_round(1)
                     continue
