@@ -2,7 +2,7 @@
 """
 screensaver — True-Color Terminal Screensaver Suite (Auto-Switches Every 10 Min)
 
-Includes 41 classic, demoscene, physics, space & nature terminal screensavers
+Includes 60 classic, arcade, demoscene, physics, space & nature terminal screensavers
 (run `screensaver --list` or press `g` while running to browse all scenes).
 
 Pure Python 3 standard library (zero pip dependencies).
@@ -4797,6 +4797,2200 @@ class WaveformScene(Scene):
 
 
 # =============================================================================
+# Scene 42: AI Neon Breakout (Autonomous Brick Breaker)
+# =============================================================================
+
+class BreakoutScene(Scene):
+    key = "breakout"
+    title = "AI Breakout"
+    description = "Autonomous neon arcade brick-breaker with comet trail & shattering shards"
+
+    def reset(self) -> None:
+        self.canvas = PixelCanvas(self.w, self.h)
+        pw, ph = self.canvas.pw, self.canvas.ph
+        self.pad_w = max(8.0, pw * 0.14)
+        self.pad_x = pw * 0.5
+        self.pad_y = ph - 3
+        self.trail: List[Tuple[float, float]] = []
+        self.shards: List[List[Any]] = []
+        self.aim_err = 0.0
+        self._build_bricks()
+        self._launch_ball()
+
+    def _build_bricks(self) -> None:
+        pw, ph = self.canvas.pw, self.canvas.ph
+        self.brick_rows = max(4, min(7, ph // 7))
+        self.brick_cols = max(8, min(14, (pw - 6) // 7))
+        self.bw = max(4, (pw - 4) // self.brick_cols)
+        self.bh = 2
+        self.bx0 = (pw - self.bw * self.brick_cols) // 2
+        self.by0 = 3
+        self.bricks: List[List[Optional[RGB]]] = []
+        base_h = random.random()
+        for r in range(self.brick_rows):
+            col = hsv_to_rgb((base_h + r * 0.11) % 1.0, 0.88, 0.96)
+            self.bricks.append([col for _ in range(self.brick_cols)])
+
+    def _launch_ball(self) -> None:
+        pw = self.canvas.pw
+        self.bx = self.pad_x
+        self.by = float(self.pad_y - 2)
+        ang = random.uniform(-2.35, -0.78)
+        spd = max(32.0, pw * 0.44)
+        self.bvx = math.cos(ang) * spd
+        self.bvy = math.sin(ang) * spd
+        self.trail.clear()
+        self.aim_err = random.uniform(-self.pad_w * 0.30, self.pad_w * 0.30)
+
+    def _spawn_shards(self, x: float, y: float, col: RGB, count: int = 8) -> None:
+        for _ in range(count):
+            ang = random.uniform(0.0, math.tau)
+            spd = random.uniform(8.0, 28.0)
+            self.shards.append([x, y, math.cos(ang) * spd, math.sin(ang) * spd, random.uniform(0.3, 0.65), col])
+
+    def step(self, dt: float) -> None:
+        dt = min(dt, 0.05)
+        pw, ph = self.canvas.pw, self.canvas.ph
+
+        # AI paddle smoothly tracks ball with slight aim variance
+        target_x = self.bx + self.aim_err if self.bvy > 0 else pw * 0.5
+        max_spd = max(48.0, pw * 0.85)
+        self.pad_x = clamp(self.pad_x + clamp(target_x - self.pad_x, -max_spd * dt, max_spd * dt),
+                           self.pad_w * 0.5 + 1, pw - self.pad_w * 0.5 - 1)
+
+        self.trail.append((self.bx, self.by))
+        if len(self.trail) > 12:
+            self.trail.pop(0)
+
+        self.bx += self.bvx * dt
+        self.by += self.bvy * dt
+
+        if self.bx <= 1.0:
+            self.bx = 1.0
+            self.bvx = abs(self.bvx)
+        elif self.bx >= pw - 2.0:
+            self.bx = pw - 2.0
+            self.bvx = -abs(self.bvx)
+        if self.by <= 1.0:
+            self.by = 1.0
+            self.bvy = abs(self.bvy)
+
+        # Brick collision
+        remaining = 0
+        hit = False
+        for r in range(self.brick_rows):
+            row = self.bricks[r]
+            ry = self.by0 + r * (self.bh + 1)
+            for c in range(self.brick_cols):
+                bcol = row[c]
+                if bcol is None:
+                    continue
+                remaining += 1
+                if hit:
+                    continue
+                rx = self.bx0 + c * self.bw
+                if rx - 0.6 <= self.bx <= rx + self.bw - 0.4 and ry - 0.6 <= self.by <= ry + self.bh + 0.4:
+                    row[c] = None
+                    remaining -= 1
+                    hit = True
+                    # Determine bounce axis
+                    cx_b = rx + self.bw * 0.5
+                    cy_b = ry + self.bh * 0.5
+                    if abs(self.bx - cx_b) / max(1.0, self.bw * 0.5) > abs(self.by - cy_b) / max(1.0, self.bh * 0.5):
+                        self.bvx = -self.bvx
+                    else:
+                        self.bvy = -self.bvy
+                    self._spawn_shards(cx_b, cy_b, bcol, 10)
+
+        if remaining == 0:
+            self._build_bricks()
+            self._launch_ball()
+
+        # Paddle bounce
+        if self.bvy > 0 and self.pad_y - 1.2 <= self.by <= self.pad_y + 1.0:
+            if abs(self.bx - self.pad_x) <= self.pad_w * 0.5 + 1.0:
+                rel = clamp((self.bx - self.pad_x) / max(1.0, self.pad_w * 0.5), -0.95, 0.95)
+                spd = min(pw * 0.78, math.hypot(self.bvx, self.bvy) * 1.02)
+                ang = -math.pi * 0.5 + rel * 1.05
+                self.bvx = math.cos(ang) * spd
+                self.bvy = -abs(math.sin(ang) * spd)
+                self.by = float(self.pad_y - 1.2)
+                self.aim_err = random.uniform(-self.pad_w * 0.36, self.pad_w * 0.36)
+                self._spawn_shards(self.bx, self.pad_y - 1.0, (70, 240, 255), 6)
+
+        if self.by >= ph:
+            self._launch_ball()
+
+        alive = []
+        for s in self.shards:
+            s[0] += s[2] * dt
+            s[1] += s[3] * dt
+            s[3] += 36.0 * dt
+            s[4] -= dt
+            if s[4] > 0:
+                alive.append(s)
+        self.shards = alive
+
+    def render_lines(self) -> List[str]:
+        pw, ph = self.canvas.pw, self.canvas.ph
+        self.canvas.clear((6, 7, 18))
+
+        # Arena side & top rails
+        rail: RGB = (38, 62, 110)
+        for x in range(pw):
+            self.canvas.set_px(x, 0, rail)
+        for y in range(ph):
+            self.canvas.set_px(0, y, rail)
+            self.canvas.set_px(pw - 1, y, rail)
+
+        # Bricks
+        for r in range(self.brick_rows):
+            ry = self.by0 + r * (self.bh + 1)
+            for c in range(self.brick_cols):
+                col = self.bricks[r][c]
+                if col is None:
+                    continue
+                rx = self.bx0 + c * self.bw
+                hi: RGB = (min(255, col[0] + 50), min(255, col[1] + 50), min(255, col[2] + 50))
+                for ox in range(self.bw - 1):
+                    self.canvas.set_px(rx + ox, ry, hi)
+                    self.canvas.set_px(rx + ox, ry + 1, col)
+
+        # Paddle
+        half_p = int(self.pad_w * 0.5)
+        ipx = int(round(self.pad_x))
+        for ox in range(-half_p, half_p + 1):
+            c_p: RGB = (160, 250, 255) if abs(ox) < half_p - 1 else (45, 170, 255)
+            self.canvas.set_px(ipx + ox, self.pad_y, c_p)
+            self.canvas.set_px(ipx + ox, self.pad_y + 1, (35, 115, 200))
+
+        # Comet trail + ball
+        nt = max(1, len(self.trail))
+        for i, (tx, ty) in enumerate(self.trail):
+            f = (i + 1) / nt
+            self.canvas.add_px(int(round(tx)), int(round(ty)), (int(255 * f * 0.7), int(215 * f * 0.7), int(90 * f * 0.6)))
+        self.canvas.set_px(int(round(self.bx)), int(round(self.by)), (255, 255, 245))
+
+        for sx, sy, _, _, life, col in self.shards:
+            f = clamp(life * 2.0, 0.0, 1.0)
+            self.canvas.add_px(int(round(sx)), int(round(sy)), (int(col[0] * f), int(col[1] * f), int(col[2] * f)))
+
+        return self.canvas.to_lines()
+
+
+# =============================================================================
+# Scene 43: AI Neon Tetris (Autonomous Falling Tetrominoes)
+# =============================================================================
+
+_TETROMINOES: Tuple[Tuple[RGB, Tuple[Tuple[Tuple[int, int], ...], ...]], ...] = (
+    ((50, 240, 255), (((0, 0), (1, 0), (2, 0), (3, 0)), ((0, 0), (0, 1), (0, 2), (0, 3)))),                        # I
+    ((255, 225, 65), (((0, 0), (1, 0), (0, 1), (1, 1)),)),                                                          # O
+    ((185, 85, 255), (((1, 0), (0, 1), (1, 1), (2, 1)), ((0, 0), (0, 1), (1, 1), (0, 2)),
+                      ((0, 0), (1, 0), (2, 0), (1, 1)), ((1, 0), (0, 1), (1, 1), (1, 2)))),                         # T
+    ((75, 245, 115), (((1, 0), (2, 0), (0, 1), (1, 1)), ((0, 0), (0, 1), (1, 1), (1, 2)))),                         # S
+    ((255, 75, 105), (((0, 0), (1, 0), (1, 1), (2, 1)), ((1, 0), (0, 1), (1, 1), (0, 2)))),                         # Z
+    ((75, 145, 255), (((0, 0), (0, 1), (1, 1), (2, 1)), ((0, 0), (1, 0), (0, 1), (0, 2)),
+                      ((0, 0), (1, 0), (2, 0), (2, 1)), ((1, 0), (1, 1), (0, 2), (1, 2)))),                         # J
+    ((255, 155, 55), (((2, 0), (0, 1), (1, 1), (2, 1)), ((0, 0), (0, 1), (0, 2), (1, 2)),
+                      ((0, 0), (1, 0), (2, 0), (0, 1)), ((0, 0), (1, 0), (1, 1), (1, 2)))),                         # L
+)
+
+
+class TetrisScene(Scene):
+    key = "tetris"
+    title = "AI Neon Tetris"
+    description = "Autonomous lookahead-AI Tetris stacking neon blocks & clearing lines"
+
+    def reset(self) -> None:
+        self.canvas = PixelCanvas(self.w, self.h)
+        pw, ph = self.canvas.pw, self.canvas.ph
+        self.bw = 10
+        self.bh = 20
+        self.cell = max(1, min((ph - 4) // self.bh, (pw - 14) // (self.bw * 2)))
+        self.cell_x = max(2, self.cell * 2)
+        self.ox = (pw - self.bw * self.cell_x) // 2
+        self.oy = (ph - self.bh * self.cell) // 2
+        self.board: List[List[Optional[RGB]]] = [[None] * self.bw for _ in range(self.bh)]
+        self.flash_rows: List[int] = []
+        self.flash_t = 0.0
+        self.step_accum = 0.0
+        self.bag: List[int] = []
+        self.next_id = self._pop_bag()
+        self._spawn_piece()
+
+    def _pop_bag(self) -> int:
+        if not self.bag:
+            self.bag = list(range(len(_TETROMINOES)))
+            random.shuffle(self.bag)
+        return self.bag.pop()
+
+    def _collides(self, cells: Tuple[Tuple[int, int], ...], px: int, py: int) -> bool:
+        for dx, dy in cells:
+            x, y = px + dx, py + dy
+            if x < 0 or x >= self.bw or y >= self.bh:
+                return True
+            if y >= 0 and self.board[y][x] is not None:
+                return True
+        return False
+
+    def _plan_best_move(self, piece_id: int) -> Tuple[int, int]:
+        _, rots = _TETROMINOES[piece_id]
+        best_score = -1e9
+        best_plan = (0, self.bw // 2 - 1)
+        for ri, cells in enumerate(rots):
+            max_dx = max(c[0] for c in cells)
+            for tx in range(self.bw - max_dx):
+                ty = 0
+                if self._collides(cells, tx, ty):
+                    continue
+                while not self._collides(cells, tx, ty + 1):
+                    ty += 1
+                # Evaluate resulting board: clear lines, minimize holes & bumpiness & height
+                col_h = [0] * self.bw
+                placed = {(tx + dx, ty + dy) for dx, dy in cells}
+                cleared = 0
+                for y in range(self.bh):
+                    full = True
+                    for x in range(self.bw):
+                        if self.board[y][x] is None and (x, y) not in placed:
+                            full = False
+                            break
+                    if full:
+                        cleared += 1
+                holes = 0
+                agg_h = 0
+                for x in range(self.bw):
+                    seen = False
+                    for y in range(self.bh):
+                        occ = self.board[y][x] is not None or (x, y) in placed
+                        if occ:
+                            if not seen:
+                                col_h[x] = self.bh - y
+                                agg_h += col_h[x]
+                                seen = True
+                        elif seen:
+                            holes += 1
+                bump = sum(abs(col_h[x] - col_h[x + 1]) for x in range(self.bw - 1))
+                score = cleared * 14.0 - agg_h * 0.52 - holes * 7.8 - bump * 0.38
+                if score > best_score:
+                    best_score = score
+                    best_plan = (ri, tx)
+        return best_plan
+
+    def _spawn_piece(self) -> None:
+        self.piece_id = self.next_id
+        self.next_id = self._pop_bag()
+        self.rot = 0
+        self.px = self.bw // 2 - 2
+        self.py = 0
+        self.target_rot, self.target_x = self._plan_best_move(self.piece_id)
+        if self._collides(_TETROMINOES[self.piece_id][1][0], self.px, self.py):
+            # Board full -> clean reset
+            self.board = [[None] * self.bw for _ in range(self.bh)]
+            self.target_rot, self.target_x = self._plan_best_move(self.piece_id)
+
+    def step(self, dt: float) -> None:
+        if self.flash_t > 0.0:
+            self.flash_t -= dt
+            if self.flash_t <= 0.0:
+                new_b = [row for y, row in enumerate(self.board) if y not in self.flash_rows]
+                while len(new_b) < self.bh:
+                    new_b.insert(0, [None] * self.bw)
+                self.board = new_b
+                self.flash_rows = []
+                self._spawn_piece()
+            return
+
+        self.step_accum += dt
+        while self.step_accum >= 0.065:
+            self.step_accum -= 0.065
+            col, rots = _TETROMINOES[self.piece_id]
+            # Rotate / slide smoothly toward AI's planned slot
+            if self.rot != self.target_rot:
+                nrot = (self.rot + 1) % len(rots)
+                if not self._collides(rots[nrot], self.px, self.py):
+                    self.rot = nrot
+            elif self.px < self.target_x and not self._collides(rots[self.rot], self.px + 1, self.py):
+                self.px += 1
+            elif self.px > self.target_x and not self._collides(rots[self.rot], self.px - 1, self.py):
+                self.px -= 1
+
+            cells = rots[self.rot]
+            if not self._collides(cells, self.px, self.py + 1):
+                self.py += 1
+            else:
+                # Lock piece onto board
+                for dx, dy in cells:
+                    x, y = self.px + dx, self.py + dy
+                    if 0 <= x < self.bw and 0 <= y < self.bh:
+                        self.board[y][x] = col
+                full_rows = [y for y in range(self.bh) if all(c is not None for c in self.board[y])]
+                if full_rows:
+                    self.flash_rows = full_rows
+                    self.flash_t = 0.22
+                    break
+                self._spawn_piece()
+
+    def _draw_block(self, bx: int, by: int, col: RGB) -> None:
+        x0 = self.ox + bx * self.cell_x
+        y0 = self.oy + by * self.cell
+        for dy in range(self.cell):
+            for dx in range(self.cell_x):
+                c = col if (dx < self.cell_x - 1 or self.cell_x <= 2) else (col[0] // 2, col[1] // 2, col[2] // 2)
+                self.canvas.set_px(x0 + dx, y0 + dy, c)
+
+    def render_lines(self) -> List[str]:
+        pw, ph = self.canvas.pw, self.canvas.ph
+        self.canvas.clear((6, 7, 16))
+        x0 = self.ox - 1
+        y0 = self.oy - 1
+        x1 = self.ox + self.bw * self.cell_x
+        y1 = self.oy + self.bh * self.cell
+
+        # Well background & subtle grid lines
+        for y in range(max(0, self.oy), min(ph, y1)):
+            for x in range(max(0, self.ox), min(pw, x1)):
+                self.canvas.set_px(x, y, (11, 13, 25))
+        border: RGB = (65, 115, 185)
+        for x in range(max(0, x0), min(pw, x1 + 1)):
+            self.canvas.set_px(x, y0, border)
+            self.canvas.set_px(x, y1, border)
+        for y in range(max(0, y0), min(ph, y1 + 1)):
+            self.canvas.set_px(x0, y, border)
+            self.canvas.set_px(x1, y, border)
+
+        # Locked blocks & line-clear flash
+        for y in range(self.bh):
+            is_flash = y in self.flash_rows
+            for x in range(self.bw):
+                c = self.board[y][x]
+                if c is not None:
+                    self._draw_block(x, y, (255, 255, 255) if is_flash else c)
+
+        # Active piece + ghost landing preview
+        if self.flash_t <= 0.0:
+            col, rots = _TETROMINOES[self.piece_id]
+            cells = rots[self.rot]
+            gy = self.py
+            while not self._collides(cells, self.px, gy + 1):
+                gy += 1
+            ghost: RGB = (col[0] // 4, col[1] // 4, col[2] // 4)
+            for dx, dy in cells:
+                self._draw_block(self.px + dx, gy + dy, ghost)
+            for dx, dy in cells:
+                self._draw_block(self.px + dx, self.py + dy, col)
+
+        # Next-piece preview box to the right of well
+        nx0 = x1 + 3
+        ny0 = self.oy + 2
+        if nx0 + 10 < pw:
+            ncol, nrots = _TETROMINOES[self.next_id]
+            for dx, dy in nrots[0]:
+                px_n = nx0 + dx * 2
+                py_n = ny0 + dy
+                self.canvas.set_px(px_n, py_n, ncol)
+                self.canvas.set_px(px_n + 1, py_n, ncol)
+
+        return self.canvas.to_lines()
+
+
+# =============================================================================
+# Scene 44: Chomp Maze (Neon Retro Pac-Man Tribute)
+# =============================================================================
+
+_PAC_MAP = (
+    "###################",
+    "#o.......#.......o#",
+    "#.##.###.#.###.##.#",
+    "#.................#",
+    "#.##.#.#####.#.##.#",
+    "#....#...#...#....#",
+    "####.### # ###.####",
+    "   #.#       #.#   ",
+    "####.# ## ## #.####",
+    "#......#   #......#",
+    "####.# ##### #.####",
+    "   #.#       #.#   ",
+    "####.# ##### #.####",
+    "#........#........#",
+    "#.##.###.#.###.##.#",
+    "#o.#..... .....#.o#",
+    "##.#.#.#####.#.#.##",
+    "#....#...#...#....#",
+    "###################",
+)
+
+
+class PacmanScene(Scene):
+    key = "pacman"
+    title = "Chomp Maze"
+    description = "Retro neon arcade maze with chomping hero, power pellets & chasing ghosts"
+
+    def reset(self) -> None:
+        self.canvas = PixelCanvas(self.w, self.h)
+        pw, ph = self.canvas.pw, self.canvas.ph
+        self.mh = len(_PAC_MAP)
+        self.mw = len(_PAC_MAP[0])
+        self.sx = max(2, min(4, (pw - 2) // self.mw))
+        self.sy = max(2, min(3, (ph - 2) // self.mh))
+        self.ox = (pw - self.mw * self.sx) // 2
+        self.oy = (ph - self.mh * self.sy) // 2
+        self.t = 0.0
+        self.tick_accum = 0.0
+        self._init_round()
+
+    def _init_round(self) -> None:
+        self.dots = set()
+        self.pellets = set()
+        for y, row in enumerate(_PAC_MAP):
+            for x, ch in enumerate(row):
+                if ch == ".":
+                    self.dots.add((x, y))
+                elif ch == "o":
+                    self.pellets.add((x, y))
+        self.pac = [9, 15, 1, 0]  # x, y, dx, dy
+        self.fright = 0.0
+        self.ghosts = [
+            [9, 7, 1, 0, (255, 55, 65)],     # Blinky
+            [8, 9, 0, -1, (255, 155, 225)],  # Pinky
+            [9, 9, 0, -1, (55, 240, 255)],   # Inky
+            [10, 9, 0, -1, (255, 175, 55)],  # Clyde
+        ]
+
+    def _passable(self, x: int, y: int) -> bool:
+        if y < 0 or y >= self.mh or x < 0 or x >= self.mw:
+            return False
+        return _PAC_MAP[y][x] != "#"
+
+    def step(self, dt: float) -> None:
+        self.t += dt
+        if self.fright > 0.0:
+            self.fright = max(0.0, self.fright - dt)
+        self.tick_accum += dt
+        while self.tick_accum >= 0.145:
+            self.tick_accum -= 0.145
+            # Move chomp hero: flee nearby ghosts unless energized, else hunt dots/pellets
+            px, py, pdx, pdy = self.pac
+            opts = [(dx, dy) for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)) if self._passable(px + dx, py + dy)]
+            if len(opts) > 1 and (-pdx, -pdy) in opts:
+                opts_no_rev = [o for o in opts if o != (-pdx, -pdy)]
+            else:
+                opts_no_rev = opts
+
+            best_dir = opts_no_rev[0] if opts_no_rev else (0, 0)
+            best_sc = -1e9
+            for dx, dy in opts_no_rev:
+                nx, ny = px + dx, py + dy
+                min_g = min(abs(nx - g[0]) + abs(ny - g[1]) for g in self.ghosts)
+                sc = 0.0
+                if self.fright > 0.0:
+                    sc -= min_g * 2.5
+                else:
+                    if min_g <= 3:
+                        sc += min_g * 6.0
+                if (nx, ny) in self.pellets:
+                    sc += 12.0
+                elif (nx, ny) in self.dots:
+                    sc += 4.5
+                sc += random.uniform(-0.8, 0.8)
+                if sc > best_sc:
+                    best_sc = sc
+                    best_dir = (dx, dy)
+
+            self.pac[0] += best_dir[0]
+            self.pac[1] += best_dir[1]
+            self.pac[2], self.pac[3] = best_dir
+            pos = (self.pac[0], self.pac[1])
+            self.dots.discard(pos)
+            if pos in self.pellets:
+                self.pellets.discard(pos)
+                self.fright = 6.5
+
+            # Move ghosts
+            for g in self.ghosts:
+                gx, gy, gdx, gdy, _ = g
+                gopts = [(dx, dy) for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)) if self._passable(gx + dx, gy + dy)]
+                if len(gopts) > 1 and (-gdx, -gdy) in gopts:
+                    gopts = [o for o in gopts if o != (-gdx, -gdy)]
+                if not gopts:
+                    continue
+                if random.random() < 0.72:
+                    # Chase or flee Pac
+                    sign = -1 if self.fright > 0.0 else 1
+                    gdir = min(gopts, key=lambda d: sign * (abs(gx + d[0] - self.pac[0]) + abs(gy + d[1] - self.pac[1])))
+                else:
+                    gdir = random.choice(gopts)
+                g[0] += gdir[0]
+                g[1] += gdir[1]
+                g[2], g[3] = gdir
+
+                # Ghost collision
+                if g[0] == self.pac[0] and g[1] == self.pac[1]:
+                    if self.fright > 0.0:
+                        g[0], g[1] = 9, 9  # Send ghost back to pen
+                    else:
+                        self._init_round()
+                        return
+
+            if not self.dots and not self.pellets:
+                self._init_round()
+                return
+
+    def render_lines(self) -> List[str]:
+        self.canvas.clear((4, 5, 14))
+        sx, sy = self.sx, self.sy
+        ox, oy = self.ox, self.oy
+        wall_col: RGB = (38, 82, 235)
+        wall_hi: RGB = (85, 145, 255)
+
+        for y, row in enumerate(_PAC_MAP):
+            for x, ch in enumerate(row):
+                if ch == "#":
+                    px0, py0 = ox + x * sx, oy + y * sy
+                    for dy in range(sy):
+                        for dx in range(sx):
+                            is_edge = dy == 0 or dx == 0
+                            self.canvas.set_px(px0 + dx, py0 + dy, wall_hi if is_edge else wall_col)
+
+        # Dots
+        for dx, dy in self.dots:
+            self.canvas.set_px(ox + dx * sx + sx // 2, oy + dy * sy + sy // 2, (255, 220, 175))
+
+        # Pulsing power pellets
+        if int(self.t * 5.0) % 2 == 0:
+            for dx, dy in self.pellets:
+                cx = ox + dx * sx + sx // 2
+                cy = oy + dy * sy + sy // 2
+                for ooy in (0, -1):
+                    for oox in (0, -1):
+                        self.canvas.set_px(cx + oox, cy + ooy, (255, 235, 140))
+
+        # Animated chomping Pac-Man
+        ppx = ox + self.pac[0] * sx + sx // 2
+        ppy = oy + self.pac[1] * sy + sy // 2
+        mouth = (int(self.t * 9.0) % 2) == 0
+        for ooy in (-1, 0, 1):
+            for oox in (-1, 0, 1):
+                if mouth and oox == self.pac[2] and ooy == self.pac[3]:
+                    continue
+                if abs(oox) + abs(ooy) <= 1 or (sx >= 3 and sy >= 3):
+                    self.canvas.set_px(ppx + oox, ppy + ooy, (255, 230, 35))
+
+        # Ghosts
+        blink_white = self.fright > 0.0 and self.fright < 1.8 and (int(self.t * 8.0) % 2 == 0)
+        for gx, gy, _, _, gcol in self.ghosts:
+            col = ((235, 240, 255) if blink_white else (55, 85, 255)) if self.fright > 0.0 else gcol
+            cx = ox + gx * sx + sx // 2
+            cy = oy + gy * sy + sy // 2
+            for ooy in (-1, 0, 1):
+                for oox in (-1, 0, 1):
+                    if ooy == -1 and abs(oox) == 1:
+                        continue
+                    self.canvas.set_px(cx + oox, cy + ooy, col)
+            self.canvas.set_px(cx - 1, cy, (255, 255, 255))
+            self.canvas.set_px(cx + 1, cy, (255, 255, 255))
+
+        return self.canvas.to_lines()
+
+
+# =============================================================================
+# Scene 45: Space Invaders (Autonomous Retro Arcade Wave Defense)
+# =============================================================================
+
+_ALIEN_SPRITES = (
+    ("..#..", ".###.", "#.#.#", "#####", ".#.#."),
+    (".#.#.", "#####", "#.#.#", "#####", "#...#"),
+    (".###.", "#####", "#.#.#", ".###.", "#.#.#"),
+)
+
+
+class InvadersScene(Scene):
+    key = "invaders"
+    title = "Space Invaders"
+    description = "Marching pixel-art alien waves battling an autonomous neon laser turret"
+
+    def reset(self) -> None:
+        self.canvas = PixelCanvas(self.w, self.h)
+        pw, ph = self.canvas.pw, self.canvas.ph
+        self.t = 0.0
+        self.ship_x = pw * 0.5
+        self.ship_y = ph - 4
+        self.fire_cd = 0.0
+        self.enemy_cd = 0.7
+        self.p_shots: List[List[float]] = []
+        self.e_shots: List[List[float]] = []
+        self.booms: List[List[Any]] = []
+        self.stars = [(random.randrange(pw), random.randrange(ph), random.uniform(0, math.tau)) for _ in range(max(24, pw // 3))]
+        self._spawn_wave()
+
+    def _spawn_wave(self) -> None:
+        pw, ph = self.canvas.pw, self.canvas.ph
+        cols = max(5, min(10, (pw - 14) // 8))
+        rows = max(3, min(4, (ph - 16) // 7))
+        self.aliens: List[Dict[str, Any]] = []
+        pal: Tuple[RGB, ...] = ((255, 85, 195), (75, 245, 255), (125, 255, 95), (255, 205, 65))
+        start_x = (pw - cols * 7) * 0.5 + 2
+        for r in range(rows):
+            for c in range(cols):
+                self.aliens.append({
+                    "x": start_x + c * 7.0,
+                    "y": 4.0 + r * 6.0,
+                    "spr": r % len(_ALIEN_SPRITES),
+                    "col": pal[r % len(pal)],
+                })
+        self.dir = 1.0
+        self.step_t = 0.0
+        # Build 3 destructible green pixel bunkers
+        self.shields = set()
+        sy = ph - 10
+        if sy > 18:
+            for bi in range(3):
+                bx = int(pw * (0.22 + bi * 0.28))
+                for oy in range(3):
+                    for ox in range(-3, 4):
+                        if oy == 2 and abs(ox) <= 1:
+                            continue
+                        self.shields.add((bx + ox, sy + oy))
+
+    def _boom(self, x: float, y: float, col: RGB) -> None:
+        for _ in range(10):
+            a = random.uniform(0, math.tau)
+            s = random.uniform(8.0, 26.0)
+            self.booms.append([x, y, math.cos(a) * s, math.sin(a) * s, 0.42, col])
+
+    def step(self, dt: float) -> None:
+        dt = min(dt, 0.05)
+        self.t += dt
+        pw, ph = self.canvas.pw, self.canvas.ph
+
+        if not self.aliens:
+            self._spawn_wave()
+            return
+
+        # March alien formation
+        self.step_t += dt
+        march_spd = max(0.10, 0.34 - (1.0 - len(self.aliens) / 36.0) * 0.20)
+        if self.step_t >= march_spd:
+            self.step_t = 0.0
+            hit_edge = any((a["x"] + self.dir * 2.0 < 3) or (a["x"] + self.dir * 2.0 > pw - 6) for a in self.aliens)
+            if hit_edge:
+                self.dir = -self.dir
+                for a in self.aliens:
+                    a["y"] += 2.0
+                if any(a["y"] >= self.ship_y - 6 for a in self.aliens):
+                    self._spawn_wave()
+                    return
+            else:
+                for a in self.aliens:
+                    a["x"] += self.dir * 1.8
+
+        # AI turret: dodge incoming plasma bolts or line up beneath lowest alien
+        danger = [e for e in self.e_shots if abs(e[0] - self.ship_x) < 4.5 and e[1] > self.ship_y - 16]
+        if danger:
+            dx_avoid = 1.0 if danger[0][0] <= self.ship_x else -1.0
+            target_x = self.ship_x + dx_avoid * 10.0
+        else:
+            lowest = max(self.aliens, key=lambda a: (a["y"], -abs(a["x"] - self.ship_x)))
+            target_x = lowest["x"] + 2.0
+        self.ship_x = clamp(self.ship_x + clamp(target_x - self.ship_x, -34.0 * dt, 34.0 * dt), 4.0, pw - 5.0)
+
+        self.fire_cd -= dt
+        if self.fire_cd <= 0.0 and len(self.p_shots) < 3:
+            self.p_shots.append([self.ship_x, float(self.ship_y - 2)])
+            self.fire_cd = 0.34
+
+        self.enemy_cd -= dt
+        if self.enemy_cd <= 0.0 and self.aliens:
+            shooter = random.choice(self.aliens)
+            self.e_shots.append([shooter["x"] + 2.0, shooter["y"] + 4.0])
+            self.enemy_cd = random.uniform(0.45, 0.95)
+
+        # Update player lasers
+        new_p = []
+        for s in self.p_shots:
+            s[1] -= 48.0 * dt
+            if s[1] < 1:
+                continue
+            ix, iy = int(round(s[0])), int(round(s[1]))
+            if (ix, iy) in self.shields:
+                self.shields.discard((ix, iy))
+                continue
+            hit_a = None
+            for a in self.aliens:
+                if a["x"] - 0.5 <= s[0] <= a["x"] + 4.5 and a["y"] - 0.5 <= s[1] <= a["y"] + 4.5:
+                    hit_a = a
+                    break
+            if hit_a is not None:
+                self._boom(hit_a["x"] + 2.0, hit_a["y"] + 2.0, hit_a["col"])
+                self.aliens.remove(hit_a)
+            else:
+                new_p.append(s)
+        self.p_shots = new_p
+
+        # Update alien bolts
+        new_e = []
+        for e in self.e_shots:
+            e[1] += 26.0 * dt
+            if e[1] >= ph - 1:
+                continue
+            ix, iy = int(round(e[0])), int(round(e[1]))
+            if (ix, iy) in self.shields:
+                for ox in (-1, 0, 1):
+                    self.shields.discard((ix + ox, iy))
+                continue
+            if abs(e[0] - self.ship_x) <= 2.2 and abs(e[1] - self.ship_y) <= 1.5:
+                self._boom(self.ship_x, self.ship_y, (110, 255, 130))
+                continue
+            new_e.append(e)
+        self.e_shots = new_e
+
+        alive_b = []
+        for b in self.booms:
+            b[0] += b[2] * dt
+            b[1] += b[3] * dt
+            b[4] -= dt
+            if b[4] > 0:
+                alive_b.append(b)
+        self.booms = alive_b
+
+    def render_lines(self) -> List[str]:
+        self.canvas.clear((4, 5, 12))
+        t = self.t
+
+        for sx, sy, ph0 in self.stars:
+            v = int(85 + 65 * math.sin(t * 2.0 + ph0))
+            self.canvas.set_px(sx, sy, (v // 2, v // 2, v))
+
+        for bx, by in self.shields:
+            self.canvas.set_px(bx, by, (60, 225, 110))
+
+        # Aliens
+        wiggle = int(t * 3.0) % 2
+        for a in self.aliens:
+            spr = _ALIEN_SPRITES[a["spr"]]
+            ax, ay = int(round(a["x"])), int(round(a["y"]))
+            col = a["col"]
+            for dy, row in enumerate(spr):
+                for dx, ch in enumerate(row):
+                    if ch == "#":
+                        self.canvas.set_px(ax + dx, ay + dy + (wiggle if dy == 4 else 0), col)
+
+        # Turret cannon
+        ix, iy = int(round(self.ship_x)), int(self.ship_y)
+        self.canvas.set_px(ix, iy - 1, (165, 255, 185))
+        for ox in (-2, -1, 0, 1, 2):
+            self.canvas.set_px(ix + ox, iy, (75, 245, 125))
+            self.canvas.set_px(ix + ox, iy + 1, (45, 185, 95))
+
+        for sx, sy in self.p_shots:
+            self.canvas.set_px(int(round(sx)), int(round(sy)), (255, 255, 130))
+            self.canvas.set_px(int(round(sx)), int(round(sy)) + 1, (120, 245, 255))
+
+        for ex, ey in self.e_shots:
+            self.canvas.set_px(int(round(ex)), int(round(ey)), (255, 85, 95))
+            self.canvas.set_px(int(round(ex)), int(round(ey)) - 1, (255, 165, 75))
+
+        for bx, by, _, _, life, col in self.booms:
+            f = clamp(life * 2.4, 0.0, 1.0)
+            self.canvas.add_px(int(round(bx)), int(round(by)), (int(col[0] * f), int(col[1] * f), int(col[2] * f)))
+
+        return self.canvas.to_lines()
+
+
+# =============================================================================
+# Scene 46: Flying Toasters (Iconic 90s After Dark Tribute!)
+# =============================================================================
+
+class ToastersScene(Scene):
+    key = "toasters"
+    title = "Flying Toasters"
+    description = "Classic 90s flapping chrome toasters & golden toast drifting across space"
+
+    def reset(self) -> None:
+        self.canvas = PixelCanvas(self.w, self.h)
+        pw, ph = self.canvas.pw, self.canvas.ph
+        self.t = 0.0
+        self.stars = [(random.randrange(pw), random.randrange(ph), random.uniform(0, math.tau)) for _ in range(max(30, pw // 3))]
+        n_items = max(6, min(14, (pw * ph) // 360))
+        self.items = [self._spawn_item(anywhere=True) for _ in range(n_items)]
+
+    def _spawn_item(self, anywhere: bool = False) -> Dict[str, Any]:
+        pw, ph = self.canvas.pw, self.canvas.ph
+        is_toaster = random.random() < 0.62
+        if anywhere:
+            x = random.uniform(0, pw)
+            y = random.uniform(0, ph)
+        elif random.random() < 0.65:
+            x = pw + random.uniform(2, 16)
+            y = random.uniform(-6, ph * 0.72)
+        else:
+            x = random.uniform(pw * 0.25, pw + 8)
+            y = -random.uniform(4, 12)
+        spd = random.uniform(10.0, 18.0)
+        return {
+            "kind": "toaster" if is_toaster else "toast",
+            "x": x,
+            "y": y,
+            "vx": -spd,
+            "vy": spd * 0.56,
+            "phase": random.uniform(0.0, math.tau),
+            "flap_spd": random.uniform(6.5, 9.5),
+            "brown": random.uniform(0.0, 1.0),
+        }
+
+    def step(self, dt: float) -> None:
+        self.t += dt
+        pw, ph = self.canvas.pw, self.canvas.ph
+        for i, it in enumerate(self.items):
+            it["x"] += it["vx"] * dt
+            it["y"] += it["vy"] * dt
+            if it["x"] < -14 or it["y"] > ph + 12:
+                self.items[i] = self._spawn_item(anywhere=False)
+
+    def _draw_toaster(self, cx: int, cy: int, flap: float) -> None:
+        # Chrome body (rounded 7x5 rectangle)
+        for dy in range(-2, 3):
+            for dx in range(-3, 4):
+                if abs(dx) == 3 and abs(dy) == 2:
+                    continue
+                if dy == -2 and dx in (-1, 1):
+                    col: RGB = (30, 34, 48)  # Toast slots on top
+                elif dx <= -1 and dy <= 0:
+                    col = (230, 238, 250)    # Bright chrome specular highlight
+                elif dy >= 1:
+                    col = (120, 130, 150)    # Shaded chrome underside
+                else:
+                    col = (182, 192, 210)
+                self.canvas.set_px(cx + dx, cy + dy, col)
+        # Side lever knob
+        self.canvas.set_px(cx + 4, cy, (230, 90, 75))
+
+        # Flapping feathered white wings!
+        wy = int(round(flap * 3.0))
+        wing_pts = (
+            (-4, -1 - wy), (-5, -2 - wy), (-6, -2 - wy), (-5, -1 - wy), (-4, 0 - wy // 2),
+            (2, -3 - wy), (3, -4 - wy), (4, -4 - wy), (3, -3 - wy), (2, -2 - wy // 2),
+        )
+        for wx, wy_o in wing_pts:
+            self.canvas.set_px(cx + wx, cy + wy_o, (245, 248, 255))
+
+    def _draw_toast(self, cx: int, cy: int, brown: float) -> None:
+        crust: RGB = (int(165 - 35 * brown), int(95 - 28 * brown), int(38 - 14 * brown))
+        crumb: RGB = (int(238 - 45 * brown), int(188 - 50 * brown), int(105 - 35 * brown))
+        butter: RGB = (255, 238, 120)
+        for dy in range(-2, 3):
+            for dx in range(-2, 3):
+                if dy == -2 and abs(dx) == 2:
+                    continue
+                is_edge = dy in (-2, 2) or dx in (-2, 2)
+                self.canvas.set_px(cx + dx, cy + dy, crust if is_edge else crumb)
+        self.canvas.set_px(cx, cy, butter)
+
+    def render_lines(self) -> List[str]:
+        self.canvas.clear((5, 7, 18))
+        t = self.t
+        for sx, sy, ph0 in self.stars:
+            v = int(115 + 95 * math.sin(t * 2.2 + ph0))
+            self.canvas.set_px(sx, sy, (v, v, min(255, int(v * 1.15))))
+
+        for it in self.items:
+            ix, iy = int(round(it["x"])), int(round(it["y"]))
+            if it["kind"] == "toaster":
+                flap = math.sin(t * it["flap_spd"] + it["phase"])
+                self._draw_toaster(ix, iy, flap)
+            else:
+                self._draw_toast(ix, iy, it["brown"])
+
+        return self.canvas.to_lines()
+
+
+# =============================================================================
+# Scene 47: 3D Rotating Platonic Polyhedra (Nested Glowing Wireframes)
+# =============================================================================
+
+_PHI = (1.0 + math.sqrt(5.0)) * 0.5
+_POLYHEDRA = (
+    # Cube
+    (
+        [(-1, -1, -1), (1, -1, -1), (1, 1, -1), (-1, 1, -1), (-1, -1, 1), (1, -1, 1), (1, 1, 1), (-1, 1, 1)],
+        [(0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7)],
+    ),
+    # Octahedron
+    (
+        [(1.4, 0, 0), (-1.4, 0, 0), (0, 1.4, 0), (0, -1.4, 0), (0, 0, 1.4), (0, 0, -1.4)],
+        [(0, 2), (0, 3), (0, 4), (0, 5), (1, 2), (1, 3), (1, 4), (1, 5), (2, 4), (4, 3), (3, 5), (5, 2)],
+    ),
+    # Icosahedron
+    (
+        [
+            (-1, _PHI, 0), (1, _PHI, 0), (-1, -_PHI, 0), (1, -_PHI, 0),
+            (0, -1, _PHI), (0, 1, _PHI), (0, -1, -_PHI), (0, 1, -_PHI),
+            (_PHI, 0, -1), (_PHI, 0, 1), (-_PHI, 0, -1), (-_PHI, 0, 1),
+        ],
+        [
+            (0, 1), (0, 5), (0, 7), (0, 10), (0, 11), (1, 5), (1, 7), (1, 8), (1, 9),
+            (2, 3), (2, 4), (2, 6), (2, 10), (2, 11), (3, 4), (3, 6), (3, 8), (3, 9),
+            (4, 5), (4, 9), (4, 11), (5, 9), (5, 11), (6, 7), (6, 8), (6, 10),
+            (7, 8), (7, 10), (8, 9), (10, 11),
+        ],
+    ),
+)
+
+
+class PolyhedraScene(Scene):
+    key = "cube"
+    title = "3D Polyhedra"
+    description = "Nested glowing 3D wireframe Platonic solids orbiting in true-color depth"
+
+    def reset(self) -> None:
+        self.canvas = PixelCanvas(self.w, self.h)
+        self.t = 0.0
+        self.shape_idx = 0
+        self.shape_t = 0.0
+
+    def step(self, dt: float) -> None:
+        self.t += dt
+        self.shape_t += dt
+        if self.shape_t >= 9.0:
+            self.shape_t = 0.0
+            self.shape_idx = (self.shape_idx + 1) % len(_POLYHEDRA)
+
+    def _project_and_draw(self, verts: List[Tuple[float, float, float]], edges: List[Tuple[int, int]],
+                          scale: float, ax: float, ay: float, az: float, hue: float) -> None:
+        pw, ph = self.canvas.pw, self.canvas.ph
+        cx, cy = pw * 0.5, ph * 0.5
+        cx_a, sx_a = math.cos(ax), math.sin(ax)
+        cy_a, sy_a = math.cos(ay), math.sin(ay)
+        cz_a, sz_a = math.cos(az), math.sin(az)
+
+        proj: List[Tuple[int, int, float]] = []
+        for vx, vy, vz in verts:
+            # Rotate X -> Y -> Z
+            y1 = vy * cx_a - vz * sx_a
+            z1 = vy * sx_a + vz * cx_a
+            x2 = vx * cy_a + z1 * sy_a
+            z2 = -vx * sy_a + z1 * cy_a
+            x3 = x2 * cz_a - y1 * sz_a
+            y3 = x2 * sz_a + y1 * cz_a
+            persp = 4.2 / max(1.2, 4.2 - z2)
+            px_s = int(round(cx + x3 * scale * persp))
+            py_s = int(round(cy + y3 * scale * persp))
+            proj.append((px_s, py_s, z2))
+
+        for a, b in edges:
+            x0, y0, z0 = proj[a]
+            x1, y1, z1 = proj[b]
+            depth = clamp((0.5 * (z0 + z1) + 2.0) / 4.0, 0.25, 1.0)
+            col = hsv_to_rgb((hue + depth * 0.14) % 1.0, 0.85, depth)
+            self.canvas.draw_line(x0, y0, x1, y1, col)
+
+        for px_s, py_s, z in proj:
+            if z > -0.2:
+                self.canvas.set_px(px_s, py_s, (255, 255, 255))
+
+    def render_lines(self) -> List[str]:
+        pw, ph = self.canvas.pw, self.canvas.ph
+        self.canvas.clear((4, 6, 15))
+        t = self.t
+        scale = min(pw, ph) * 0.23
+        outer_v, outer_e = _POLYHEDRA[self.shape_idx]
+        inner_v, inner_e = _POLYHEDRA[(self.shape_idx + 1) % len(_POLYHEDRA)]
+        self._project_and_draw(outer_v, outer_e, scale, t * 0.65, t * 0.92, t * 0.35, (t * 0.05) % 1.0)
+        self._project_and_draw(inner_v, inner_e, scale * 0.48, -t * 1.15, -t * 0.78, t * 0.6, (t * 0.05 + 0.5) % 1.0)
+        return self.canvas.to_lines()
+
+
+# =============================================================================
+# Scene 48: Neon Spirograph (Hypotrochoid Precision Gear Art)
+# =============================================================================
+
+class SpirographScene(Scene):
+    key = "spirograph"
+    title = "Spirograph"
+    description = "Precision neon hypotrochoid rose-curves traced with glowing phosphor pens"
+
+    _PRESETS = (
+        (1.0, 0.37, 0.68),
+        (1.0, 0.29, 0.82),
+        (1.0, 0.43, 0.55),
+        (1.0, 0.22, 0.74),
+        (1.0, 0.62, 0.70),
+    )
+
+    def reset(self) -> None:
+        self.canvas = PixelCanvas(self.w, self.h)
+        pw, ph = self.canvas.pw, self.canvas.ph
+        self.buf: List[List[List[float]]] = [[[0.0, 0.0, 0.0] for _ in range(pw)] for _ in range(ph)]
+        self.t = 0.0
+        self.theta = 0.0
+        self.preset_idx = random.randrange(len(self._PRESETS))
+        self.preset_t = 0.0
+        self.prev_pt: Optional[Tuple[float, float]] = None
+
+    def _paint_seg(self, x0: float, y0: float, x1: float, y1: float, col: RGB) -> None:
+        pw, ph = self.canvas.pw, self.canvas.ph
+        steps = max(1, int(max(abs(x1 - x0), abs(y1 - y0)) * 1.4))
+        for i in range(steps + 1):
+            f = i / steps
+            ix = int(round(x0 + (x1 - x0) * f))
+            iy = int(round(y0 + (y1 - y0) * f))
+            if 0 <= ix < pw and 0 <= iy < ph:
+                c = self.buf[iy][ix]
+                c[0] = min(255.0, max(c[0], col[0]))
+                c[1] = min(255.0, max(c[1], col[1]))
+                c[2] = min(255.0, max(c[2], col[2]))
+
+    def step(self, dt: float) -> None:
+        dt = min(dt, 0.05)
+        self.t += dt
+        self.preset_t += dt
+        pw, ph = self.canvas.pw, self.canvas.ph
+
+        decay = math.exp(-dt * 0.24)
+        for y in range(ph):
+            row = self.buf[y]
+            for x in range(pw):
+                c = row[x]
+                if c[0] > 0.5 or c[1] > 0.5 or c[2] > 0.5:
+                    c[0] *= decay
+                    c[1] *= decay
+                    c[2] *= decay
+
+        if self.preset_t >= 14.0:
+            self.preset_t = 0.0
+            self.preset_idx = (self.preset_idx + 1) % len(self._PRESETS)
+            self.prev_pt = None
+
+        R, r, d = self._PRESETS[self.preset_idx]
+        scale = min(pw, ph) * 0.44 / (R - r + d)
+        cx, cy = pw * 0.5, ph * 0.5
+        diff = R - r
+        ratio = diff / r
+
+        for _ in range(10):
+            self.theta += dt * 0.85
+            th = self.theta
+            px_s = cx + (diff * math.cos(th) + d * math.cos(ratio * th)) * scale
+            py_s = cy + (diff * math.sin(th) - d * math.sin(ratio * th)) * scale
+            col = hsv_to_rgb((th * 0.035 + self.preset_idx * 0.2) % 1.0, 0.90, 1.0)
+            if self.prev_pt is not None:
+                self._paint_seg(self.prev_pt[0], self.prev_pt[1], px_s, py_s, col)
+            self.prev_pt = (px_s, py_s)
+
+    def render_lines(self) -> List[str]:
+        pw, ph = self.canvas.pw, self.canvas.ph
+        px = self.canvas.pixels
+        for y in range(ph):
+            brow = self.buf[y]
+            prow = px[y]
+            for x in range(pw):
+                r, g, b = brow[x]
+                prow[x] = (min(255, int(4 + r)), min(255, int(4 + g)), min(255, int(11 + b)))
+        if self.prev_pt is not None:
+            self.canvas.set_px(int(round(self.prev_pt[0])), int(round(self.prev_pt[1])), (255, 255, 255))
+        return self.canvas.to_lines()
+
+
+# =============================================================================
+# Scene 49: Neon Voronoi (Shimmering Crystal Cells)
+# =============================================================================
+
+class VoronoiScene(Scene):
+    key = "voronoi"
+    title = "Neon Voronoi"
+    description = "Drifting crystal Voronoi tessellation with glowing cell borders"
+
+    def reset(self) -> None:
+        self.canvas = PixelCanvas(self.w, self.h)
+        pw, ph = self.canvas.pw, self.canvas.ph
+        self.t = 0.0
+        n_seeds = 10
+        self.seeds = [
+            [
+                random.uniform(4, pw - 4),
+                random.uniform(4, ph - 4),
+                random.uniform(-9.0, 9.0),
+                random.uniform(-6.0, 6.0),
+                (i / n_seeds) % 1.0,
+            ]
+            for i in range(n_seeds)
+        ]
+
+    def step(self, dt: float) -> None:
+        self.t += dt
+        pw, ph = self.canvas.pw, self.canvas.ph
+        for s in self.seeds:
+            s[0] += s[2] * dt
+            s[1] += s[3] * dt
+            if s[0] < 2 or s[0] > pw - 2:
+                s[2] = -s[2]
+                s[0] = clamp(s[0], 2.0, pw - 2.0)
+            if s[1] < 2 or s[1] > ph - 2:
+                s[3] = -s[3]
+                s[1] = clamp(s[1], 2.0, ph - 2.0)
+
+    def render_lines(self) -> List[str]:
+        pw, ph = self.canvas.pw, self.canvas.ph
+        px = self.canvas.pixels
+        t = self.t
+        seed_cols = [hsv_to_rgb((s[4] + t * 0.03) % 1.0, 0.78, 0.85) for s in self.seeds]
+        sx_list = [s[0] for s in self.seeds]
+        sy_list = [s[1] for s in self.seeds]
+        n = len(self.seeds)
+        # 2x1 pairing keeps Voronoi blazing fast even on huge screens
+        x_step = 2 if (pw * ph > 4200) else 1
+
+        for y in range(ph):
+            prow = px[y]
+            dy2 = [(y - sy_list[i]) * (y - sy_list[i]) for i in range(n)]
+            for x in range(0, pw, x_step):
+                d1 = 1e18
+                d2 = 1e18
+                best = 0
+                for i in range(n):
+                    dx = x - sx_list[i]
+                    d = dx * dx + dy2[i]
+                    if d < d1:
+                        d2 = d1
+                        d1 = d
+                        best = i
+                    elif d < d2:
+                        d2 = d
+                # Glowing neon ridge where two cells meet
+                edge = d2 - d1
+                base = seed_cols[best]
+                if edge < 14.0:
+                    glow = 1.0 - edge / 14.0
+                    col: RGB = (
+                        min(255, int(base[0] * 0.5 + 215 * glow)),
+                        min(255, int(base[1] * 0.5 + 235 * glow)),
+                        min(255, int(base[2] * 0.5 + 255 * glow)),
+                    )
+                else:
+                    shade = clamp(1.0 - d1 * 0.00055, 0.30, 0.92)
+                    col = (int(base[0] * shade), int(base[1] * shade), int(base[2] * shade))
+                prow[x] = col
+                if x_step == 2 and x + 1 < pw:
+                    prow[x + 1] = col
+
+        for s in self.seeds:
+            self.canvas.set_px(int(round(s[0])), int(round(s[1])), (255, 255, 255))
+
+        return self.canvas.to_lines()
+
+
+# =============================================================================
+# Scene 50: Morphing Julia Set Fractal
+# =============================================================================
+
+class JuliaScene(Scene):
+    key = "julia"
+    title = "Julia Morph"
+    description = "Continuously morphing 24-bit Julia Set blooming into neon spirals"
+
+    def reset(self) -> None:
+        self.canvas = PixelCanvas(self.w, self.h)
+        self.t = 0.0
+        self.palette: List[RGB] = [
+            hsv_to_rgb((0.56 + (i / 256.0) * 0.85) % 1.0, 0.88, 0.25 + 0.75 * math.sin((i / 256.0) * math.pi))
+            for i in range(256)
+        ]
+
+    def step(self, dt: float) -> None:
+        self.t += dt
+
+    def render_lines(self) -> List[str]:
+        pw, ph = self.canvas.pw, self.canvas.ph
+        px = self.canvas.pixels
+        t = self.t
+        # Orbit c along the iconic cardioid boundary for nonstop dramatic shapes
+        ang = t * 0.38
+        cr = 0.7885 * math.cos(ang)
+        ci = 0.7885 * math.sin(ang)
+        scale_y = 2.7
+        scale_x = scale_y * (pw / max(1, ph)) * 0.92
+        x0 = -scale_x * 0.5
+        y0 = -scale_y * 0.5
+        dx = scale_x / max(1, pw)
+        dy = scale_y / max(1, ph)
+
+        max_iter = 26
+        pal = self.palette
+        shift = int(t * 24.0)
+        x_step = 2 if (pw * ph > 4200) else 1
+
+        for y in range(ph):
+            zi0 = y0 + y * dy
+            row = px[y]
+            for x in range(0, pw, x_step):
+                zr = x0 + x * dx
+                zi = zi0
+                it = 0
+                while it < max_iter:
+                    zr2 = zr * zr
+                    zi2 = zi * zi
+                    if zr2 + zi2 > 4.0:
+                        break
+                    zi = 2.0 * zr * zi + ci
+                    zr = zr2 - zi2 + cr
+                    it += 1
+                col = (5, 5, 16) if it >= max_iter else pal[(it * 9 + shift) & 255]
+                row[x] = col
+                if x_step == 2 and x + 1 < pw:
+                    row[x + 1] = col
+
+        return self.canvas.to_lines()
+
+
+# =============================================================================
+# Scene 51: 3D Undulating Wireframe Mesh Wave
+# =============================================================================
+
+class Wave3DScene(Scene):
+    key = "wave3d"
+    title = "3D Mesh Wave"
+    description = "Perspective 3D wireframe terrain riding glowing neon traveling ripples"
+
+    def reset(self) -> None:
+        self.canvas = PixelCanvas(self.w, self.h)
+        self.t = 0.0
+
+    def step(self, dt: float) -> None:
+        self.t += dt
+
+    def render_lines(self) -> List[str]:
+        pw, ph = self.canvas.pw, self.canvas.ph
+        self.canvas.clear((4, 5, 15))
+        t = self.t
+
+        n_rows = 15
+        n_cols = 20
+        cx = pw * 0.5
+        horizon_y = ph * 0.22
+
+        grid_pts: List[List[Tuple[int, int, float]]] = []
+        for rz in range(n_rows):
+            zf = rz / (n_rows - 1)  # 0 = far, 1 = near
+            z_world = 1.0 + (1.0 - zf) * 3.8
+            persp = 1.0 / z_world
+            row_pts: List[Tuple[int, int, float]] = []
+            for cx_i in range(n_cols):
+                xf = (cx_i / (n_cols - 1)) * 2.0 - 1.0
+                # Traveling 3D dual-wave interference height
+                h = (
+                    math.sin(xf * 4.5 + z_world * 1.9 - t * 2.6) * 0.55
+                    + math.cos(xf * 3.0 - z_world * 2.4 + t * 1.9) * 0.45
+                )
+                sx = int(round(cx + xf * pw * 0.68 * persp * 2.2))
+                sy = int(round(horizon_y + (1.15 - h * 0.32) * ph * 0.72 * persp * 1.7))
+                row_pts.append((sx, sy, h))
+            grid_pts.append(row_pts)
+
+        # Draw back-to-front so nearer waves pop cleanly in front
+        for rz in range(n_rows):
+            zf = rz / (n_rows - 1)
+            row = grid_pts[rz]
+            for ci in range(n_cols):
+                x0, y0, h0 = row[ci]
+                hue = (0.52 + (h0 + 1.0) * 0.20 + t * 0.03) % 1.0
+                bright = 0.28 + 0.72 * zf
+                col = hsv_to_rgb(hue, 0.88, bright)
+                if ci + 1 < n_cols:
+                    x1, y1, _ = row[ci + 1]
+                    self.canvas.draw_line(x0, y0, x1, y1, col)
+                if rz + 1 < n_rows:
+                    x2, y2, _ = grid_pts[rz + 1][ci]
+                    self.canvas.draw_line(x0, y0, x2, y2, (col[0] // 2, col[1] // 2, col[2] // 2))
+
+        return self.canvas.to_lines()
+
+
+# =============================================================================
+# Scene 52: Hex Pulse (Futuristic Glowing Honeycomb Grid)
+# =============================================================================
+
+class HexGridScene(Scene):
+    key = "hexgrid"
+    title = "Hex Pulse"
+    description = "Futuristic glowing honeycomb hex grid with expanding energy shockwaves"
+
+    def reset(self) -> None:
+        self.canvas = PixelCanvas(self.w, self.h)
+        pw, ph = self.canvas.pw, self.canvas.ph
+        self.t = 0.0
+        # Precompute per-pixel hex edge distance & radial distance from center
+        cx, cy = pw * 0.5, ph * 0.5
+        s = 7.5  # Hex scale in pixels
+        sqrt3 = math.sqrt(3.0)
+        self.lut: List[List[Tuple[bool, float, float]]] = []
+        for y in range(ph):
+            row: List[Tuple[bool, float, float]] = []
+            for x in range(pw):
+                # Axial hex tiling distance to nearest hex border
+                px_h = x / s
+                py_h = y / s
+                q = (sqrt3 / 3.0) * px_h - (1.0 / 3.0) * py_h
+                r = (2.0 / 3.0) * py_h
+                # Cube rounding
+                rq, rr = round(q), round(r)
+                rs = round(-q - r)
+                dq, dr, ds = abs(rq - q), abs(rr - r), abs(rs - (-q - r))
+                if dq > dr and dq > ds:
+                    rq = -rr - rs
+                elif dr > ds:
+                    rr = -rq - rs
+                # Center of nearest hex in pixel space
+                hx = s * sqrt3 * (rq + rr * 0.5)
+                hy = s * 1.5 * rr
+                # Distance to hex border (max of 3 axis projections)
+                lx = abs(x - hx)
+                ly = abs(y - hy)
+                hex_d = max(lx * 0.866025 + ly * 0.5, ly) / (s * 0.866025)
+                is_border = hex_d > 0.78
+                rad = math.hypot(hx - cx, hy - cy) / max(1.0, min(pw, ph) * 0.5)
+                ang = math.atan2(hy - cy, hx - cx)
+                row.append((is_border, rad, ang))
+            self.lut.append(row)
+
+    def step(self, dt: float) -> None:
+        self.t += dt
+
+    def render_lines(self) -> List[str]:
+        pw, ph = self.canvas.pw, self.canvas.ph
+        px = self.canvas.pixels
+        t = self.t
+        for y in range(ph):
+            lrow = self.lut[y]
+            prow = px[y]
+            for x in range(pw):
+                is_border, rad, ang = lrow[x]
+                wave = 0.5 + 0.5 * math.sin(rad * 7.5 - t * 3.8)
+                spiral = 0.5 + 0.5 * math.sin(ang * 3.0 + rad * 4.0 - t * 2.1)
+                pulse = (wave ** 2.2) * 0.75 + (spiral ** 3.0) * 0.35
+                hue = (0.50 + rad * 0.16 + t * 0.04) % 1.0
+                if is_border:
+                    prow[x] = hsv_to_rgb(hue, 0.85, clamp(0.18 + 0.82 * pulse, 0.0, 1.0))
+                else:
+                    prow[x] = hsv_to_rgb(hue, 0.75, clamp(0.05 + 0.24 * pulse, 0.0, 0.38))
+        return self.canvas.to_lines()
+
+
+# =============================================================================
+# Scene 53: Winter Snowfall (Cozy Cabin, Pines & Swirling Snow)
+# =============================================================================
+
+class SnowScene(Scene):
+    key = "snow"
+    title = "Winter Snowfall"
+    description = "Peaceful snowy midnight forest with cozy glowing cabin & chimney smoke"
+
+    def reset(self) -> None:
+        self.canvas = PixelCanvas(self.w, self.h)
+        pw, ph = self.canvas.pw, self.canvas.ph
+        self.t = 0.0
+        # Rolling snowy hill height
+        self.hill = [
+            int(ph * 0.78 + math.sin(x * 0.065) * (ph * 0.055) + math.cos(x * 0.03 + 1.0) * (ph * 0.035))
+            for x in range(pw)
+        ]
+        # Cozy cabin position
+        self.cab_x = int(pw * 0.62)
+        self.cab_y = self.hill[clamp_idx := max(0, min(pw - 1, self.cab_x))]
+        # Snow-capped pines on left & far right
+        self.trees: List[Tuple[int, int, int]] = []
+        for tx in range(4, pw - 4, max(7, pw // 12)):
+            if abs(tx - self.cab_x) < 11:
+                continue
+            ty = self.hill[tx]
+            th = random.randint(max(6, ph // 6), max(8, ph // 3))
+            self.trees.append((tx, ty, th))
+
+        n_flakes = max(55, min(140, (pw * ph) // 42))
+        self.flakes = [
+            [random.uniform(0, pw), random.uniform(0, ph), random.uniform(4.0, 12.0), random.uniform(0, math.tau), random.uniform(0.5, 1.0)]
+            for _ in range(n_flakes)
+        ]
+        self.smoke: List[List[float]] = []
+
+    def step(self, dt: float) -> None:
+        self.t += dt
+        pw, ph = self.canvas.pw, self.canvas.ph
+        wind = 4.5 + 3.5 * math.sin(self.t * 0.45)
+        for f in self.flakes:
+            f[0] = (f[0] + (wind * f[4] + math.sin(self.t * 2.2 + f[3]) * 2.2) * dt) % pw
+            f[1] += f[2] * dt
+            if f[1] >= ph:
+                f[1] = 0.0
+                f[0] = random.uniform(0, pw)
+
+        # Chimney smoke puffs
+        if len(self.smoke) < 18 and random.random() < dt * 7.0:
+            self.smoke.append([float(self.cab_x + 3), float(self.cab_y - 9), random.uniform(2.5, 5.0), -random.uniform(3.5, 5.5), 2.2])
+        alive = []
+        for s in self.smoke:
+            s[0] += s[2] * dt
+            s[1] += s[3] * dt
+            s[4] -= dt
+            if s[4] > 0:
+                alive.append(s)
+        self.smoke = alive
+
+    def render_lines(self) -> List[str]:
+        pw, ph = self.canvas.pw, self.canvas.ph
+        px = self.canvas.pixels
+        t = self.t
+
+        # Crisp winter midnight sky & moonlit snowdrifts
+        for y in range(ph):
+            fy = y / max(1, ph - 1)
+            sky: RGB = (int(8 + 14 * fy), int(14 + 22 * fy), int(34 + 34 * fy))
+            prow = px[y]
+            for x in range(pw):
+                if y >= self.hill[x]:
+                    depth = (y - self.hill[x]) / max(1, ph - self.hill[x])
+                    prow[x] = (int(220 - 45 * depth), int(230 - 38 * depth), int(248 - 22 * depth))
+                else:
+                    prow[x] = sky
+
+        # Snow-capped evergreen pines
+        for tx, ty, th in self.trees:
+            for oy in range(th):
+                u = oy / max(1, th - 1)
+                hw = int(u * (th * 0.42))
+                iy = ty - th + oy
+                for ox in range(-hw, hw + 1):
+                    is_snow = (oy % 3 == 0 and abs(ox) >= max(0, hw - 1)) or oy < 2
+                    col: RGB = (210, 224, 242) if is_snow else (16, 46, 38)
+                    self.canvas.set_px(tx + ox, iy, col)
+
+        # Cozy wooden cabin with warm glowing windows & snow roof
+        cx, cy = self.cab_x, self.cab_y
+        # Walls
+        for dy in range(-5, 1):
+            for dx in range(-5, 6):
+                self.canvas.set_px(cx + dx, cy + dy, (78, 48, 32))
+        # Pitched roof + white snow cap
+        for ry in range(4):
+            span = 6 - ry
+            for dx in range(-span, span + 1):
+                self.canvas.set_px(cx + dx, cy - 6 - ry, (230, 238, 250) if ry >= 2 or abs(dx) == span else (62, 34, 26))
+        # Chimney
+        self.canvas.set_px(cx + 3, cy - 8, (95, 55, 45))
+        self.canvas.set_px(cx + 3, cy - 9, (95, 55, 45))
+        # Warm flickering golden windows + ground spill
+        glow = 0.88 + 0.12 * math.sin(t * 7.0)
+        wcol: RGB = (int(255 * glow), int(205 * glow), int(85 * glow))
+        for wx in (-3, -2, 2, 3):
+            self.canvas.set_px(cx + wx, cy - 3, wcol)
+            self.canvas.set_px(cx + wx, cy - 2, wcol)
+        for ox in range(-6, 7):
+            self.canvas.add_px(cx + ox, cy + 1, (int(45 * glow), int(30 * glow), 5))
+
+        # Chimney smoke
+        for sx, sy, _, _, life in self.smoke:
+            a = clamp(life * 0.4, 0.0, 0.7)
+            v = int(155 * a)
+            self.canvas.add_px(int(round(sx)), int(round(sy)), (v, v, int(v * 1.1)))
+
+        # Swirling snowflakes
+        for fx, fy, _, _, br in self.flakes:
+            v = int(165 + 90 * br)
+            self.canvas.set_px(int(fx), int(fy), (v, v, min(255, v + 8)))
+
+        return self.canvas.to_lines()
+
+
+# =============================================================================
+# Scene 54: Midnight Thunderstorm (Forked Lightning & Jagged Mountains)
+# =============================================================================
+
+class LightningScene(Scene):
+    key = "lightning"
+    title = "Thunderstorm"
+    description = "Dramatic midnight storm clouds, slanted rain & branching forked lightning"
+
+    def reset(self) -> None:
+        self.canvas = PixelCanvas(self.w, self.h)
+        pw, ph = self.canvas.pw, self.canvas.ph
+        self.t = 0.0
+        # Jagged mountain ridge silhouette
+        self.ridge = [
+            int(ph * 0.76 - abs(math.sin(x * 0.055) * ph * 0.18 + math.sin(x * 0.13 + 0.7) * ph * 0.09))
+            for x in range(pw)
+        ]
+        self.drops = [
+            [random.uniform(0, pw), random.uniform(0, ph), random.uniform(32.0, 56.0)]
+            for _ in range(max(45, pw))
+        ]
+        self.bolts: List[Tuple[List[Tuple[int, int, int, int]], float]] = []
+        self.flash = 0.0
+        self.bolt_cd = 0.6
+
+    def _spawn_bolt(self) -> None:
+        pw, ph = self.canvas.pw, self.canvas.ph
+        x = random.uniform(pw * 0.15, pw * 0.85)
+        y = float(random.randint(3, max(4, ph // 5)))
+        segs: List[Tuple[int, int, int, int]] = []
+        target_y = float(self.ridge[max(0, min(pw - 1, int(x)))])
+        while y < target_y:
+            nx = x + random.uniform(-4.5, 4.5)
+            ny = y + random.uniform(2.5, 5.5)
+            segs.append((int(round(x)), int(round(y)), int(round(nx)), int(round(ny))))
+            # Forking secondary branch
+            if random.random() < 0.34:
+                bx, by = nx, ny
+                bdir = random.choice((-1.0, 1.0))
+                for _ in range(random.randint(2, 4)):
+                    bnx = bx + bdir * random.uniform(2.0, 4.5)
+                    bny = by + random.uniform(1.8, 3.8)
+                    segs.append((int(round(bx)), int(round(by)), int(round(bnx)), int(round(bny))))
+                    bx, by = bnx, bny
+            x, y = nx, ny
+        self.bolts.append((segs, 0.38))
+        self.flash = 1.0
+
+    def step(self, dt: float) -> None:
+        self.t += dt
+        pw, ph = self.canvas.pw, self.canvas.ph
+        self.flash = max(0.0, self.flash - dt * 3.8)
+        self.bolt_cd -= dt
+        if self.bolt_cd <= 0.0:
+            self._spawn_bolt()
+            self.bolt_cd = random.uniform(1.2, 3.4)
+
+        self.bolts = [(segs, life - dt) for segs, life in self.bolts if life - dt > 0]
+        for d in self.drops:
+            d[0] = (d[0] - d[2] * 0.28 * dt) % pw
+            d[1] += d[2] * dt
+            if d[1] >= ph:
+                d[1] = random.uniform(0, 4)
+                d[0] = random.uniform(0, pw)
+
+    def render_lines(self) -> List[str]:
+        pw, ph = self.canvas.pw, self.canvas.ph
+        px = self.canvas.pixels
+        t = self.t
+        fl = self.flash
+        cloud_h = max(6, int(ph * 0.26))
+
+        for y in range(ph):
+            fy = y / max(1, ph - 1)
+            prow = px[y]
+            for x in range(pw):
+                if y >= self.ridge[x]:
+                    rim = 1.0 if y == self.ridge[x] else 0.0
+                    prow[x] = (
+                        min(255, int(8 + 25 * fl + 120 * rim * fl)),
+                        min(255, int(10 + 30 * fl + 145 * rim * fl)),
+                        min(255, int(20 + 48 * fl + 185 * rim * fl)),
+                    )
+                elif y < cloud_h:
+                    c_wave = 0.5 + 0.5 * math.sin(x * 0.14 + t * 0.9 + y * 0.45)
+                    prow[x] = (
+                        min(255, int(16 + 18 * c_wave + 115 * fl * (0.4 + 0.6 * c_wave))),
+                        min(255, int(20 + 22 * c_wave + 125 * fl * (0.4 + 0.6 * c_wave))),
+                        min(255, int(34 + 32 * c_wave + 155 * fl * (0.4 + 0.6 * c_wave))),
+                    )
+                else:
+                    prow[x] = (
+                        min(255, int(8 + 10 * fy + 75 * fl)),
+                        min(255, int(12 + 14 * fy + 85 * fl)),
+                        min(255, int(26 + 22 * fy + 115 * fl)),
+                    )
+
+        # Slanting rain streaks
+        for dx, dy, _ in self.drops:
+            ix, iy = int(dx), int(dy)
+            self.canvas.add_px(ix, iy, (55, 80, 125))
+            self.canvas.add_px(ix + 1, iy - 1, (28, 42, 70))
+
+        # Blazing forked lightning bolts
+        for segs, life in self.bolts:
+            f = clamp(life / 0.38, 0.0, 1.0)
+            core: RGB = (int(235 * f), int(245 * f), int(255 * f))
+            glow: RGB = (int(110 * f), int(145 * f), int(255 * f))
+            for x0, y0, x1, y1 in segs:
+                self.canvas.draw_line(x0 + 1, y0, x1 + 1, y1, glow)
+                self.canvas.draw_line(x0, y0, x1, y1, core)
+
+        return self.canvas.to_lines()
+
+
+# =============================================================================
+# Scene 55: Pixel Reef Aquarium (Tropical Fish, Kelp & Bubbles)
+# =============================================================================
+
+class AquariumScene(Scene):
+    key = "aquarium"
+    title = "Pixel Reef"
+    description = "Sun-dappled turquoise coral reef with swaying kelp, bubbles & tropical fish"
+
+    def reset(self) -> None:
+        self.canvas = PixelCanvas(self.w, self.h)
+        pw, ph = self.canvas.pw, self.canvas.ph
+        self.t = 0.0
+        self.sand_y = [int(ph - 4 + math.sin(x * 0.12) * 1.4) for x in range(pw)]
+        self.kelps = [
+            (random.randint(3, pw - 4), random.randint(max(6, ph // 5), max(10, ph // 2)), random.uniform(0, math.tau))
+            for _ in range(max(7, pw // 11))
+        ]
+        self.corals = [
+            (random.randint(4, pw - 5), random.randint(3, 6), random.choice(((255, 105, 130), (255, 155, 75), (215, 105, 235))))
+            for _ in range(max(5, pw // 16))
+        ]
+        fish_specs = (
+            ((255, 135, 35), (255, 250, 240)),   # Clownfish
+            ((45, 150, 255), (255, 225, 65)),    # Blue Tang
+            ((255, 215, 60), (45, 50, 75)),      # Butterflyfish
+            ((255, 95, 185), (140, 245, 255)),   # Neon Tetra
+            ((95, 235, 165), (255, 245, 155)),   # Reef Chromis
+        )
+        n_fish = max(6, min(14, pw // 9))
+        self.fish = []
+        for _ in range(n_fish):
+            c1, c2 = random.choice(fish_specs)
+            d = random.choice((-1.0, 1.0))
+            self.fish.append({
+                "x": random.uniform(4, pw - 4),
+                "y": random.uniform(6, ph - 9),
+                "vx": d * random.uniform(6.0, 14.0),
+                "dir": int(d),
+                "c1": c1,
+                "c2": c2,
+                "phase": random.uniform(0, math.tau),
+            })
+        self.bubbles = [[random.uniform(2, pw - 2), random.uniform(2, ph - 4), random.uniform(5.0, 11.0)] for _ in range(18)]
+
+    def step(self, dt: float) -> None:
+        self.t += dt
+        pw, ph = self.canvas.pw, self.canvas.ph
+        for f in self.fish:
+            f["x"] += f["vx"] * dt
+            f["y"] = clamp(f["y"] + math.sin(self.t * 2.1 + f["phase"]) * 2.4 * dt, 5.0, ph - 8.0)
+            if f["x"] < -6:
+                f["x"] = pw + 5
+            elif f["x"] > pw + 6:
+                f["x"] = -5
+        for b in self.bubbles:
+            b[1] -= b[2] * dt
+            b[0] += math.sin(self.t * 3.0 + b[1] * 0.2) * 1.5 * dt
+            if b[1] < 2:
+                b[1] = ph - 5
+                b[0] = random.uniform(4, pw - 4)
+
+    def render_lines(self) -> List[str]:
+        pw, ph = self.canvas.pw, self.canvas.ph
+        px = self.canvas.pixels
+        t = self.t
+
+        # Sun-dappled ocean gradient + sandy reef floor
+        for y in range(ph):
+            fy = y / max(1, ph - 1)
+            prow = px[y]
+            for x in range(pw):
+                if y >= self.sand_y[x]:
+                    grain = 8 if ((x + y) % 3 == 0) else 0
+                    prow[x] = (195 - grain, 172 - grain, 118 - grain)
+                else:
+                    shaft = max(0.0, math.sin((x + y * 0.35) * 0.14 - t * 0.8)) ** 3 * (1.0 - fy) * 0.38
+                    prow[x] = (
+                        min(255, int(6 + 18 * (1.0 - fy) + 65 * shaft)),
+                        min(255, int(42 + 92 * (1.0 - fy) + 85 * shaft)),
+                        min(255, int(86 + 105 * (1.0 - fy) + 60 * shaft)),
+                    )
+
+        # Swaying emerald kelp fronds
+        for kx, kh, kph in self.kelps:
+            base = self.sand_y[max(0, min(pw - 1, kx))]
+            for oy in range(kh):
+                u = oy / max(1, kh - 1)
+                sx = int(round(kx + math.sin(t * 2.2 + kph - u * 3.2) * (1.5 * u)))
+                iy = base - oy
+                col: RGB = (24, int(135 + 65 * u), int(75 + 25 * u))
+                self.canvas.set_px(sx, iy, col)
+                if oy % 2 == 0:
+                    self.canvas.set_px(sx + (1 if (oy // 2) % 2 == 0 else -1), iy, (18, 115, 62))
+
+        # Coral mounds
+        for cx, cr, ccol in self.corals:
+            base = self.sand_y[max(0, min(pw - 1, cx))]
+            for oy in range(cr):
+                span = max(1, cr - oy)
+                for ox in range(-span, span + 1):
+                    if (ox + oy) % 2 == 0 or oy == 0:
+                        self.canvas.set_px(cx + ox, base - oy, ccol)
+
+        # Tropical fish
+        for f in self.fish:
+            fx, fy = int(round(f["x"])), int(round(f["y"]))
+            d = f["dir"]
+            c1, c2 = f["c1"], f["c2"]
+            # Fish body + stripe + fluttering tail
+            for dx in (-2, -1, 0, 1, 2):
+                col = c2 if dx == 0 else c1
+                self.canvas.set_px(fx + dx * d, fy, col)
+                if abs(dx) <= 1:
+                    self.canvas.set_px(fx + dx * d, fy - 1, col)
+                    self.canvas.set_px(fx + dx * d, fy + 1, col)
+            self.canvas.set_px(fx + 1 * d, fy, (15, 20, 30))  # Eye
+            tail_w = 1 if int(t * 7.0 + f["phase"]) % 2 == 0 else 0
+            self.canvas.set_px(fx - 3 * d, fy - 1 + tail_w, c2)
+            self.canvas.set_px(fx - 3 * d, fy + 1 - tail_w, c2)
+
+        # Rising air bubbles
+        for bx, by, _ in self.bubbles:
+            self.canvas.add_px(int(bx), int(by), (130, 195, 225))
+
+        return self.canvas.to_lines()
+
+
+# =============================================================================
+# Scene 56: Tropical Sunset (Golden Sun, Ocean Waves & Silhouetted Palms)
+# =============================================================================
+
+class SunsetScene(Scene):
+    key = "sunset"
+    title = "Tropical Sunset"
+    description = "Glowing tropical horizon with swaying silhouetted palms, waves & seabirds"
+
+    def reset(self) -> None:
+        self.canvas = PixelCanvas(self.w, self.h)
+        pw, ph = self.canvas.pw, self.canvas.ph
+        self.t = 0.0
+        self.horizon = int(ph * 0.56)
+        self.birds = [
+            [random.uniform(0, pw), random.uniform(ph * 0.10, ph * 0.38), random.uniform(5.0, 10.0), random.uniform(0, math.tau)]
+            for _ in range(5)
+        ]
+
+    def step(self, dt: float) -> None:
+        self.t += dt
+        pw = self.canvas.pw
+        for b in self.birds:
+            b[0] = (b[0] + b[2] * dt) % (pw + 8)
+
+    def _draw_palm(self, base_x: float, lean: float) -> None:
+        ph = self.canvas.ph
+        sway = math.sin(self.t * 1.3 + base_x) * 1.2
+        steps = max(12, int(ph * 0.56))
+        tx, ty = base_x, float(ph - 1)
+        for s in range(steps):
+            u = s / steps
+            tx = base_x + (lean * (u ** 1.35) * 10.0) + sway * (u ** 2)
+            ty = (ph - 1) - u * (ph * 0.58)
+            ix, iy = int(round(tx)), int(round(ty))
+            self.canvas.set_px(ix, iy, (14, 9, 18))
+            self.canvas.set_px(ix + 1, iy, (14, 9, 18))
+        # Arching palm fronds radiating from crown
+        for ang in (-2.5, -1.9, -1.1, -0.45, 0.15, 0.65):
+            flen = max(7, int(ph * 0.22))
+            for f in range(1, flen + 1):
+                u = f / flen
+                fx = tx + math.cos(ang) * f * 1.25 + sway * 0.4 * u
+                fy = ty + math.sin(ang) * f * 0.75 + (u * u) * 4.5
+                self.canvas.set_px(int(round(fx)), int(round(fy)), (12, 8, 16))
+                if f % 2 == 0:
+                    self.canvas.set_px(int(round(fx)), int(round(fy)) + 1, (16, 10, 20))
+
+    def render_lines(self) -> List[str]:
+        pw, ph = self.canvas.pw, self.canvas.ph
+        px = self.canvas.pixels
+        t = self.t
+        hz = self.horizon
+        sx = pw * 0.5
+        sy = hz - max(2.0, ph * 0.08)
+        sr = max(5.0, min(pw, ph) * 0.22)
+
+        for y in range(ph):
+            prow = px[y]
+            if y < hz:
+                f = y / max(1, hz - 1)
+                # Deep plum-indigo zenith -> fiery coral -> molten gold horizon
+                r0 = int(38 + 215 * (f ** 1.15))
+                g0 = int(20 + 140 * (f ** 1.85))
+                b0 = int(76 + 48 * math.sin(f * math.pi) - 38 * f)
+                for x in range(pw):
+                    d = math.hypot((x - sx) * 0.88, y - sy)
+                    if d <= sr:
+                        sf = clamp((y - (sy - sr)) / (2.0 * sr), 0.0, 1.0)
+                        prow[x] = (255, int(245 - 115 * sf), int(145 - 105 * sf))
+                    else:
+                        glow = math.exp(-((d - sr) / (sr * 1.2)) ** 2) * 0.35 if d > sr else 0.0
+                        prow[x] = (min(255, int(r0 + 95 * glow)), min(255, int(g0 + 55 * glow)), max(0, min(255, b0)))
+            else:
+                fw = (y - hz) / max(1, ph - hz - 1)
+                wave = math.sin(y * 1.2 - t * 3.4) * (1.5 + 3.2 * fw)
+                half_col = sr * (1.05 - 0.38 * fw)
+                for x in range(pw):
+                    # Dark purple-teal ocean with glittering golden sun path
+                    r_w = int(36 + 52 * (1.0 - fw))
+                    g_w = int(22 + 34 * (1.0 - fw))
+                    b_w = int(52 + 26 * (1.0 - fw))
+                    dist_c = abs(x - (sx + wave))
+                    if dist_c < half_col:
+                        sh = (1.0 - dist_c / half_col) * (0.55 + 0.45 * math.sin(x * 0.7 + y * 1.9 - t * 5.2))
+                        r_w = min(255, int(r_w + 225 * sh))
+                        g_w = min(255, int(g_w + 165 * sh))
+                        b_w = min(255, int(b_w + 55 * sh))
+                    prow[x] = (r_w, g_w, b_w)
+
+        # Gliding silhouetted seabirds
+        for bx, by, _, ph0 in self.birds:
+            ix, iy = int(bx) - 4, int(by)
+            wing = 1 if math.sin(t * 5.5 + ph0) > 0 else -1
+            self.canvas.set_px(ix, iy, (18, 12, 24))
+            self.canvas.set_px(ix - 1, iy - wing, (18, 12, 24))
+            self.canvas.set_px(ix + 1, iy - wing, (18, 12, 24))
+
+        # Silhouetted palm trees framing the beach
+        self._draw_palm(pw * 0.08, 1.0)
+        self._draw_palm(pw * 0.91, -1.0)
+
+        return self.canvas.to_lines()
+
+
+# =============================================================================
+# Scene 57: Firefly Meadow (Warm Summer Twilight Glow)
+# =============================================================================
+
+class FirefliesScene(Scene):
+    key = "fireflies"
+    title = "Firefly Meadow"
+    description = "Summer twilight meadow with swaying tall grass & blinking golden fireflies"
+
+    def reset(self) -> None:
+        self.canvas = PixelCanvas(self.w, self.h)
+        pw, ph = self.canvas.pw, self.canvas.ph
+        self.t = 0.0
+        self.hill = [int(ph * 0.76 + math.sin(x * 0.05 + 0.4) * (ph * 0.06)) for x in range(pw)]
+        self.blades = [(x, random.randint(4, max(6, ph // 5)), random.uniform(0, math.tau)) for x in range(0, pw, 2)]
+        self.stars = [(random.randrange(pw), random.randrange(max(2, ph // 2)), random.uniform(0, math.tau)) for _ in range(max(26, pw // 3))]
+        n_flies = max(22, min(48, (pw * ph) // 130))
+        self.flies = [
+            [
+                random.uniform(2, pw - 2),
+                random.uniform(ph * 0.25, ph * 0.88),
+                random.uniform(-4.0, 4.0),
+                random.uniform(-2.5, 2.5),
+                random.uniform(0.0, math.tau),
+                random.uniform(1.1, 2.4),
+            ]
+            for _ in range(n_flies)
+        ]
+
+    def step(self, dt: float) -> None:
+        self.t += dt
+        pw, ph = self.canvas.pw, self.canvas.ph
+        for f in self.flies:
+            f[2] = clamp(f[2] + random.uniform(-6.0, 6.0) * dt, -5.5, 5.5)
+            f[3] = clamp(f[3] + random.uniform(-4.0, 4.0) * dt, -3.5, 3.5)
+            f[0] = (f[0] + f[2] * dt) % pw
+            f[1] = clamp(f[1] + f[3] * dt, ph * 0.16, ph * 0.92)
+
+    def render_lines(self) -> List[str]:
+        pw, ph = self.canvas.pw, self.canvas.ph
+        px = self.canvas.pixels
+        t = self.t
+
+        for y in range(ph):
+            fy = y / max(1, ph - 1)
+            sky: RGB = (int(6 + 10 * fy), int(10 + 18 * fy), int(28 + 26 * fy))
+            prow = px[y]
+            for x in range(pw):
+                if y >= self.hill[x]:
+                    prow[x] = (8, 18, 14)
+                else:
+                    prow[x] = sky
+
+        for sx, sy, ph0 in self.stars:
+            v = int(90 + 75 * math.sin(t * 1.9 + ph0))
+            self.canvas.add_px(sx, sy, (v // 2, v // 2, v))
+
+        # Gently swaying tall grass silhouettes
+        for gx, gh, gph in self.blades:
+            base = self.hill[gx]
+            for oy in range(gh):
+                u = oy / max(1, gh - 1)
+                sx = int(round(gx + math.sin(t * 1.6 + gph) * 2.0 * (u ** 1.6)))
+                self.canvas.set_px(sx, base - oy, (10, 26, 18))
+
+        # Blinking warm chartreuse-gold fireflies with soft halos
+        for fx, fy, _, _, ph0, freq in self.flies:
+            blink = max(0.0, math.sin(t * freq + ph0)) ** 2.2
+            if blink < 0.06:
+                continue
+            ix, iy = int(round(fx)), int(round(fy))
+            core: RGB = (int(225 * blink), int(255 * blink), int(95 * blink))
+            halo: RGB = (int(95 * blink), int(120 * blink), int(25 * blink))
+            for oy in (-1, 0, 1):
+                for ox in (-1, 0, 1):
+                    if ox == 0 and oy == 0:
+                        self.canvas.add_px(ix, iy, core)
+                    elif abs(ox) + abs(oy) == 1:
+                        self.canvas.add_px(ix + ox, iy + oy, halo)
+
+        return self.canvas.to_lines()
+
+
+# =============================================================================
+# Scene 58: Hyperspace Jump (Cruising -> Light-Speed Warp -> Exit Flash)
+# =============================================================================
+
+class WarpScene(Scene):
+    key = "warp"
+    title = "Hyperspace Jump"
+    description = "Sci-fi light-speed hyperspace jump cycling between cruise & warp streaks"
+
+    def reset(self) -> None:
+        self.canvas = PixelCanvas(self.w, self.h)
+        pw, ph = self.canvas.pw, self.canvas.ph
+        self.t = 0.0
+        self.cycle = 0.0
+        self.stars = [self._spawn_star() for _ in range(max(70, (pw * ph) // 55))]
+
+    def _spawn_star(self) -> List[float]:
+        ang = random.uniform(0.0, math.tau)
+        r = random.uniform(0.08, 1.15)
+        return [math.cos(ang) * r, math.sin(ang) * r, random.uniform(0.25, 1.0), random.random()]
+
+    def step(self, dt: float) -> None:
+        self.t += dt
+        self.cycle = (self.cycle + dt) % 12.0
+        # Phase profile: 0-3s cruise, 3-4.5s jump spool, 4.5-9.5s full hyperspace, 9.5-12s exit
+        if self.cycle < 3.0:
+            spd = 0.35
+        elif self.cycle < 4.5:
+            u = (self.cycle - 3.0) / 1.5
+            spd = 0.35 + 2.85 * (u * u)
+        elif self.cycle < 9.5:
+            spd = 3.2
+        else:
+            u = (self.cycle - 9.5) / 2.5
+            spd = max(0.35, 3.2 * (1.0 - u) ** 1.8)
+        self.warp_factor = clamp((spd - 0.35) / 2.85, 0.0, 1.0)
+
+        for i, s in enumerate(self.stars):
+            s[2] -= spd * dt
+            if s[2] <= 0.04:
+                self.stars[i] = self._spawn_star()
+                self.stars[i][2] = 1.0
+
+    def render_lines(self) -> List[str]:
+        pw, ph = self.canvas.pw, self.canvas.ph
+        wf = getattr(self, "warp_factor", 0.0)
+        # Deep blue hyperspace glow when at full warp
+        self.canvas.clear((int(3 + 8 * wf), int(5 + 16 * wf), int(12 + 44 * wf)))
+        cx, cy = pw * 0.5, ph * 0.5
+        scale = min(pw, ph) * 0.72
+
+        for sx, sy, z, tint in self.stars:
+            x1 = cx + (sx / z) * scale
+            y1 = cy + (sy / z) * scale * 0.85
+            if not (-10 <= x1 < pw + 10 and -10 <= y1 < ph + 10):
+                continue
+            bright = clamp(1.15 - z, 0.25, 1.0)
+            col: RGB = (
+                int((185 + 70 * (1.0 - wf)) * bright),
+                int((220 + 35 * tint) * bright),
+                int(255 * bright),
+            )
+            if wf > 0.08:
+                z_prev = min(1.15, z + 0.04 + 0.24 * wf)
+                x0 = cx + (sx / z_prev) * scale
+                y0 = cy + (sy / z_prev) * scale * 0.85
+                self.canvas.draw_line(int(round(x0)), int(round(y0)), int(round(x1)), int(round(y1)), col)
+            else:
+                self.canvas.set_px(int(round(x1)), int(round(y1)), col)
+
+        return self.canvas.to_lines()
+
+
+# =============================================================================
+# Scene 59: Cosmic Nebula (Hubble-Style Interstellar Gas & Newborn Stars)
+# =============================================================================
+
+class NebulaScene(Scene):
+    key = "nebula"
+    title = "Cosmic Nebula"
+    description = "Billowing deep-space violet, teal & gold gas clouds with bright stars"
+
+    def reset(self) -> None:
+        self.canvas = PixelCanvas(self.w, self.h)
+        pw, ph = self.canvas.pw, self.canvas.ph
+        self.t = 0.0
+        self.stars = [
+            (random.randrange(pw), random.randrange(ph), random.uniform(0.4, 1.0), random.random() < 0.14, random.uniform(0, math.tau))
+            for _ in range(max(45, (pw * ph) // 75))
+        ]
+
+    def step(self, dt: float) -> None:
+        self.t += dt
+
+    def render_lines(self) -> List[str]:
+        pw, ph = self.canvas.pw, self.canvas.ph
+        px = self.canvas.pixels
+        t = self.t * 0.45
+        inv_w = 1.0 / max(1, pw)
+        inv_h = 1.0 / max(1, ph)
+        x_step = 2 if (pw * ph > 5000) else 1
+
+        for y in range(ph):
+            ny = y * inv_h * 3.2
+            sy1 = math.sin(ny * 1.4 - t * 0.6)
+            cy1 = math.cos(ny * 2.1 + t * 0.5)
+            prow = px[y]
+            for x in range(0, pw, x_step):
+                nx = x * inv_w * 4.2
+                # Domain-warped organic nebula gas density
+                wx = nx + 0.55 * math.sin(ny * 1.7 + t * 0.4)
+                wy = ny + 0.55 * math.cos(nx * 1.3 - t * 0.35)
+                cloud1 = 0.5 + 0.5 * math.sin(wx * 1.8 + cy1 + math.cos(wy * 2.2 - t * 0.3))
+                cloud2 = 0.5 + 0.5 * math.cos(wx * 2.4 - wy * 1.6 + sy1 + t * 0.45)
+                ridge = (cloud1 * cloud2) ** 1.35
+                # Rich Hubble palette: deep indigo -> magenta/violet -> cyan/gold filaments
+                r = int(clamp(8 + 165 * (cloud1 ** 2.4) + 125 * ridge, 0, 255))
+                g = int(clamp(6 + 95 * (cloud2 ** 2.6) + 145 * (ridge ** 1.5), 0, 255))
+                b = int(clamp(22 + 175 * (cloud1 ** 1.6) + 115 * (cloud2 ** 2.0), 0, 255))
+                col: RGB = (r, g, b)
+                prow[x] = col
+                if x_step == 2 and x + 1 < pw:
+                    prow[x + 1] = col
+
+        # Newborn stars & 4-point Hubble diffraction spikes
+        for sx, sy, br, is_bright, ph0 in self.stars:
+            tw = br * (0.7 + 0.3 * math.sin(self.t * 2.4 + ph0))
+            v = int(255 * tw)
+            self.canvas.set_px(sx, sy, (v, v, 255))
+            if is_bright:
+                sp = (v // 2, v // 2, min(255, int(v * 0.7)))
+                for d in (1, 2):
+                    self.canvas.add_px(sx + d, sy, sp)
+                    self.canvas.add_px(sx - d, sy, sp)
+                    self.canvas.add_px(sx, sy + d, sp)
+                    self.canvas.add_px(sx, sy - d, sp)
+
+        return self.canvas.to_lines()
+
+
+# =============================================================================
+# Scene 60: Newton's Cradle (Metallic Momentum Transfer Desk Toy)
+# =============================================================================
+
+class NewtonScene(Scene):
+    key = "newton"
+    title = "Newton's Cradle"
+    description = "Gleaming chrome Newton's Cradle swinging with elastic momentum transfer"
+
+    def reset(self) -> None:
+        self.canvas = PixelCanvas(self.w, self.h)
+        self.t = 0.0
+        self.n_balls = 5
+        self.mode = 1        # Number of swinging balls (cycles 1 -> 2 -> 3)
+        self.mode_t = 0.0
+        self.last_sign = 1
+        self.sparks: List[List[float]] = []
+
+    def step(self, dt: float) -> None:
+        self.t += dt
+        self.mode_t += dt
+        if self.mode_t >= 9.0:
+            self.mode_t = 0.0
+            self.mode = (self.mode % 3) + 1
+
+        # Detect zero-crossing impact at center to emit tiny kinetic sparks
+        s = math.sin(self.t * 2.65)
+        cur_sign = 1 if s >= 0 else -1
+        if cur_sign != self.last_sign:
+            self.last_sign = cur_sign
+            pw, ph = self.canvas.pw, self.canvas.ph
+            ball_r = max(2.2, min(pw * 0.045, ph * 0.085))
+            cy = ph * 0.68
+            cx = pw * 0.5
+            for _ in range(10):
+                ang = random.uniform(-math.pi, 0.0)
+                spd = random.uniform(6.0, 20.0)
+                self.sparks.append([cx, cy, math.cos(ang) * spd, math.sin(ang) * spd, 0.35])
+
+        alive = []
+        for sp in self.sparks:
+            sp[0] += sp[2] * dt
+            sp[1] += sp[3] * dt
+            sp[3] += 26.0 * dt
+            sp[4] -= dt
+            if sp[4] > 0:
+                alive.append(sp)
+        self.sparks = alive
+
+    def render_lines(self) -> List[str]:
+        pw, ph = self.canvas.pw, self.canvas.ph
+        px = self.canvas.pixels
+        # Sleek dark studio gradient backdrop
+        for y in range(ph):
+            fy = y / max(1, ph - 1)
+            px[y] = [(int(8 + 10 * fy), int(10 + 14 * fy), int(18 + 22 * fy))] * pw
+
+        cx = pw * 0.5
+        bar_y = max(4, int(ph * 0.18))
+        ball_r = max(2.4, min(pw * 0.048, ph * 0.088))
+        spacing = ball_r * 2.08
+        string_len = max(10.0, ph * 0.48)
+        frame_hw = int(spacing * 3.4)
+        base_y = min(ph - 3, int(bar_y + string_len + ball_r + 4))
+
+        # Brushed steel frame & base
+        steel: RGB = (120, 138, 168)
+        steel_hi: RGB = (185, 205, 230)
+        for x in range(max(1, int(cx - frame_hw)), min(pw - 1, int(cx + frame_hw) + 1)):
+            self.canvas.set_px(x, bar_y, steel_hi)
+            self.canvas.set_px(x, bar_y + 1, steel)
+            self.canvas.set_px(x, base_y, steel_hi)
+            self.canvas.set_px(x, base_y + 1, (70, 82, 108))
+        for y in range(bar_y, base_y + 1):
+            self.canvas.set_px(int(cx - frame_hw), y, steel)
+            self.canvas.set_px(int(cx + frame_hw), y, steel)
+
+        # Compute each sphere's swing angle
+        swing = math.sin(self.t * 2.65) * 0.72
+        for i in range(self.n_balls):
+            anchor_x = cx + (i - 2.0) * spacing
+            ang = 0.0
+            if swing < 0 and i < self.mode:
+                ang = swing
+            elif swing > 0 and i >= self.n_balls - self.mode:
+                ang = swing
+            bx = anchor_x + math.sin(ang) * string_len
+            by = bar_y + math.cos(ang) * string_len
+
+            # Fine suspension wire
+            self.canvas.draw_line(int(round(anchor_x)), bar_y + 1, int(round(bx)), int(round(by)), (95, 112, 145))
+
+            # Gleaming specular chrome sphere
+            ir = int(math.ceil(ball_r))
+            ibx, iby = int(round(bx)), int(round(by))
+            for oy in range(-ir, ir + 1):
+                for ox in range(-ir, ir + 1):
+                    d = math.hypot(ox, oy)
+                    if d <= ball_r:
+                        nx = ox / ball_r
+                        ny = oy / ball_r
+                        nz = math.sqrt(max(0.0, 1.0 - nx * nx - ny * ny))
+                        # Upper-left studio key light + cool rim bounce
+                        diff = clamp(-nx * 0.55 - ny * 0.65 + nz * 0.72, 0.15, 1.0)
+                        spec = max(0.0, -nx * 0.5 - ny * 0.6 + nz * 0.65) ** 7
+                        r = min(255, int(65 + 155 * diff + 120 * spec))
+                        g = min(255, int(82 + 158 * diff + 110 * spec))
+                        b = min(255, int(115 + 135 * diff + 95 * spec))
+                        self.canvas.set_px(ibx + ox, iby + oy, (r, g, b))
+
+        # Subtle kinetic sparks at impact point
+        for sx, sy, _, _, life in self.sparks:
+            f = clamp(life * 2.8, 0.0, 1.0)
+            self.canvas.add_px(int(round(sx)), int(round(sy)), (int(255 * f), int(235 * f), int(145 * f)))
+
+        return self.canvas.to_lines()
+
+
+# =============================================================================
 # Scene Registry & Engine
 # =============================================================================
 
@@ -4842,6 +7036,25 @@ SCENES = [
     KaleidoscopeScene,
     SnakeScene,
     WaveformScene,
+    BreakoutScene,
+    TetrisScene,
+    PacmanScene,
+    InvadersScene,
+    ToastersScene,
+    PolyhedraScene,
+    SpirographScene,
+    VoronoiScene,
+    JuliaScene,
+    Wave3DScene,
+    HexGridScene,
+    SnowScene,
+    LightningScene,
+    AquariumScene,
+    SunsetScene,
+    FirefliesScene,
+    WarpScene,
+    NebulaScene,
+    NewtonScene,
 ]
 SCENE_BY_KEY = {cls.key: idx for idx, cls in enumerate(SCENES)}
 
@@ -4857,13 +7070,14 @@ def render_scene_picker(selected: int) -> str:
     total = len(SCENES)
     num_cols, per_col = _picker_layout(cols)
 
-    out = ["\033[H\033[2J"]
-    out.append(f" \033[1;36m✦ SCREENSAVER — Choose Scene ({total} available)\033[0m  \033[90m[↑↓←→] Move  [Enter] Select  [Esc/g] Cancel\033[0m\n")
-    out.append("\033[90m" + "─" * cols + "\033[0m\n")
-
     max_rows = min(per_col, max(1, rows - 5))
     row_of_sel = selected % per_col
     row_offset = max(0, min(per_col - max_rows, row_of_sel - max_rows // 2))
+    scroll_hint = f"  \033[33m(rows {row_offset + 1}-{min(per_col, row_offset + max_rows)}/{per_col})\033[0m" if per_col > max_rows else ""
+
+    out = ["\033[H\033[2J"]
+    out.append(f" \033[1;36m✦ SCREENSAVER — Choose Scene ({total} available)\033[0m  \033[90m[↑↓←→] Move  [Enter] Select  [Esc/g] Cancel\033[0m{scroll_hint}\n")
+    out.append("\033[90m" + "─" * cols + "\033[0m\n")
 
     col_w = max(36, (cols - 4) // num_cols)
     for r in range(row_offset, min(per_col, row_offset + max_rows)):
