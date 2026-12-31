@@ -121,24 +121,59 @@ END_KEYS = tuple(k for k, _ in END_PRESETS)
 END_LABELS = dict(END_PRESETS)
 
 GEN_ALGOS: Tuple[Tuple[str, str], ...] = (
-    ("dfs",      "Recursive Backtracker (Winding)"),
-    ("prim",     "Randomized Prim's (Branchy)"),
-    ("growing",  "Growing Tree (Hybrid)"),
-    ("hunt",     "Hunt-and-Kill (Long Snakes)"),
-    ("kruskal",  "Randomized Kruskal's (Uniform)"),
-    ("division", "Recursive Division (Chambers)"),
+    ("dfs",        "Recursive Backtracker (Winding)"),
+    ("prim",       "Randomized Prim's (Branchy)"),
+    ("growing",    "Growing Tree (Hybrid)"),
+    ("hunt",       "Hunt-and-Kill (Long Snakes)"),
+    ("kruskal",    "Randomized Kruskal's (Uniform)"),
+    ("division",   "Recursive Division (Chambers)"),
+    ("wilson",     "Wilson's Loop-Erased Walk"),
+    ("aldous",     "Aldous-Broder (Unbiased Walk)"),
+    ("eller",      "Eller's (Row-by-Row Stream)"),
+    ("sidewinder", "Sidewinder (Horizontal Runs)"),
+    ("binary",     "Binary Tree (Diagonal Bias)"),
+    ("spiral",     "Spiral Backtracker (Coiled)"),
+    ("weave",      "Braided Multi-Path (Loopy)"),
+    ("rooms",      "Dungeon Rooms & Corridors"),
 )
 GEN_KEYS = tuple(k for k, _ in GEN_ALGOS)
 GEN_LABELS = dict(GEN_ALGOS)
 
 SOLVER_ALGOS: Tuple[Tuple[str, str, str], ...] = (
-    ("dfs",     "Backtracker",  "Backtracker DFS (Green/Red Classic)"),
-    ("astar",   "A* Heuristic", "A* Heuristic (Smart Guided)"),
-    ("greedy",  "Greedy Best",  "Greedy Best-First (Fast/Risky)"),
-    ("bfs",     "BFS Wave",     "BFS Shortest (Wave Flood)"),
-    ("bi_bfs",  "Bi-Dir BFS",   "Bidirectional BFS (Dual Wave)"),
-    ("wall",    "Wall Follow",  "Right-Hand Wall Follower"),
-    ("tremaux", "Trémaux's",    "Trémaux's Maze Solver"),
+    # Flood-Fill & Micromouse Family (5)
+    ("flood_fill",   "MicromouseFF", "Micromouse Flood-Fill (Goal Potential Wave)"),
+    ("flood_blind",  "Blind Mouse",  "Online Micromouse FF (Discovers Walls Live)"),
+    ("lee_wave",     "Lee Wave",     "VLSI Lee Wavefront (Concentric Layer Ripple)"),
+    ("flood_turn",   "Min-Turn FF",  "Turn-Penalized Flood-Fill (Prefers Straights)"),
+    ("center_flood", "Center-OutFF", "Center-Out Bridge Flood-Fill Guided Sprint"),
+    # Optimal & Smart Heuristic Family (11)
+    ("astar",        "A* Heuristic", "A* Heuristic (Optimal Manhattan Guided)"),
+    ("weighted",     "Weighted A*",  "Weighted A* (Aggressive 2.2x Heuristic)"),
+    ("bi_astar",     "Bi-Dir A*",    "Bidirectional A* (Dual Guided Beams)"),
+    ("euclid_astar", "Euclidean A*", "Euclidean A* + Goal-Bearing Tie-Breaker"),
+    ("chebyshev",    "Chebyshev A*", "Chebyshev L-inf A* + Straight Preference"),
+    ("jps",          "Jump Point",   "Corridor-Skipping Jump Point A*"),
+    ("idastar",      "IDA* Search",  "Iterative Deepening A* Threshold Sweeps"),
+    ("fringe",       "Fringe Srch",  "Fringe Search (Cached Frontier IDA*)"),
+    ("dijkstra",     "Turn Dijkst",  "Turn-Weighted Dijkstra (Low-Bend Optimal)"),
+    ("beam",         "Beam Search",  "Width-4 Elite Beam Search (Fast Pruning)"),
+    ("greedy",       "Greedy Best",  "Greedy Best-First (Pure Heuristic Rocket)"),
+    ("bi_greedy",    "Bi-Dir Greed", "Bidirectional Greedy (Dual Heuristic Rockets)"),
+    # Wavefront, Graph & Corridor Solvers (6)
+    ("bfs",          "BFS Wave",     "BFS Shortest (Breadth-First Wave Flood)"),
+    ("bi_bfs",       "Bi-Dir BFS",   "Bidirectional BFS (Dual Wave Collision)"),
+    ("deadend",      "DeadEnd Fill", "Dead-End Filler (Red Prune -> Green Path)"),
+    ("corridor_dfs", "Junction DFS", "Junction-Skipping Heuristic Corridor DFS"),
+    ("iddfs",        "IterDeep DFS", "Iterative Deepening Depth-First Sweeps"),
+    ("ant_colony",   "Ant Colony",   "Bio-Inspired Ant Colony Pheromone Scouts"),
+    # Classic & Physical Maze Runners (7)
+    ("dfs",          "Backtracker",  "Backtracker DFS (Green/Red Classic)"),
+    ("dfs_guided",   "Guided DFS",   "Heuristic-Guided Backtracker DFS"),
+    ("tremaux",      "Trémaux's",    "Trémaux's 19th-Century Passage-Marking"),
+    ("wall",         "Right-Hand",   "Right-Hand Wall Follower"),
+    ("left_wall",    "Left-Hand",    "Left-Hand Wall Follower"),
+    ("pledge",       "Pledge Algo",  "Pledge Angle-Counting Loop Escaper"),
+    ("random_mouse", "Random Mouse", "Chaotic Random Mouse Explorer"),
 )
 SOLVER_KEYS = tuple(k for k, _, _ in SOLVER_ALGOS)
 SOLVER_SHORT = {k: short for k, short, _ in SOLVER_ALGOS}
@@ -187,6 +222,7 @@ class ChallengeState:
     results: List[ChallengeResult] = None  # type: ignore[assignment]
     active_elapsed: float = 0.0
     hold_until: Optional[float] = None
+    scroll_offset: int = 0
 
     def __post_init__(self) -> None:
         if self.results is None:
@@ -608,6 +644,302 @@ def generate_maze_steps(maze: Maze, algo: str, complexity: str) -> Generator[Non
         maze.active_tip = None
         return
 
+    if algo == "wilson":
+        # Wilson's Loop-Erased Random Walk (unbiased uniform spanning tree!)
+        unvisited = {(x, y) for y in range(rh) for x in range(rw)}
+        root = (0, 0)
+        unvisited.remove(root)
+        in_tree: Set[Pos] = {root}
+        maze.carve_room(root[0], root[1])
+        yield
+
+        while unvisited:
+            start_cell = random.choice(tuple(unvisited))
+            walk: List[Pos] = [start_cell]
+            walk_idx: Dict[Pos, int] = {start_cell: 0}
+            cur = start_cell
+            while cur not in in_tree:
+                nbs = [(cur[0] + dx, cur[1] + dy) for dx, dy in DIRS if maze.in_rooms(cur[0] + dx, cur[1] + dy)]
+                nxt = random.choice(nbs)
+                if nxt in walk_idx:
+                    # Erase loop!
+                    cut = walk_idx[nxt]
+                    for rem in walk[cut + 1:]:
+                        walk_idx.pop(rem, None)
+                    walk = walk[: cut + 1]
+                else:
+                    walk_idx[nxt] = len(walk)
+                    walk.append(nxt)
+                cur = nxt
+            # Carve the surviving loop-free path into the maze
+            for i in range(len(walk) - 1):
+                a, b = walk[i], walk[i + 1]
+                maze.active_tip = maze.carve_between(a, b)
+                in_tree.add(a)
+                unvisited.discard(a)
+                maze.gen_steps += 1
+                yield
+        yield from _apply_braiding(maze, braid_ratio)
+        maze.active_tip = None
+        return
+
+    if algo == "aldous":
+        # Aldous-Broder unbiased drunkard walk (with brisk finish assist on huge boards)
+        visited = {(0, 0)}
+        maze.carve_room(0, 0)
+        total = rw * rh
+        cur = (0, 0)
+        idle = 0
+        while len(visited) < total:
+            nbs = [(cur[0] + dx, cur[1] + dy) for dx, dy in DIRS if maze.in_rooms(cur[0] + dx, cur[1] + dy)]
+            nxt = random.choice(nbs)
+            if nxt not in visited:
+                visited.add(nxt)
+                maze.active_tip = maze.carve_between(cur, nxt)
+                maze.gen_steps += 1
+                idle = 0
+                yield
+            else:
+                idle += 1
+                if idle >= 70 and len(visited) > int(total * 0.92):
+                    # Hop to an existing visited room adjacent to an unvisited room so huge mazes don't stall
+                    for y in range(rh):
+                        found_hop = False
+                        for x in range(rw):
+                            if (x, y) not in visited:
+                                vn = [(x + dx, y + dy) for dx, dy in DIRS if maze.in_rooms(x + dx, y + dy) and (x + dx, y + dy) in visited]
+                                if vn:
+                                    cur = random.choice(vn)
+                                    nxt = (x, y)
+                                    visited.add(nxt)
+                                    maze.active_tip = maze.carve_between(cur, nxt)
+                                    maze.gen_steps += 1
+                                    idle = 0
+                                    found_hop = True
+                                    yield
+                                    break
+                        if found_hop:
+                            break
+            cur = nxt
+        yield from _apply_braiding(maze, braid_ratio)
+        maze.active_tip = None
+        return
+
+    if algo == "eller":
+        # Eller's Algorithm: sleek top-to-bottom row-by-row set-merging stream!
+        next_set = 1
+        row_set: List[int] = [0] * rw
+        join_p = 0.65 if complexity == "simple" else (0.38 if complexity in ("complex", "extreme") else 0.50)
+        drop_p = 0.42 if complexity in ("complex", "extreme") else 0.52
+
+        for y in range(rh):
+            for x in range(rw):
+                if row_set[x] == 0:
+                    row_set[x] = next_set
+                    next_set += 1
+                maze.carve_room(x, y)
+
+            is_last = (y == rh - 1)
+            # Horizontal joins
+            for x in range(rw - 1):
+                if row_set[x] != row_set[x + 1] and (is_last or random.random() < join_p):
+                    old_s, new_s = row_set[x + 1], row_set[x]
+                    for k in range(rw):
+                        if row_set[k] == old_s:
+                            row_set[k] = new_s
+                    maze.active_tip = maze.carve_between((x, y), (x + 1, y))
+                    maze.gen_steps += 1
+                    yield
+
+            if not is_last:
+                # Group columns by set ID and punch at least one vertical link downward per set
+                groups: Dict[int, List[int]] = {}
+                for x, sid in enumerate(row_set):
+                    groups.setdefault(sid, []).append(x)
+                next_row = [0] * rw
+                for sid, cols_g in groups.items():
+                    random.shuffle(cols_g)
+                    carved_any = False
+                    for x in cols_g:
+                        if not carved_any or random.random() < drop_p:
+                            next_row[x] = sid
+                            maze.active_tip = maze.carve_between((x, y), (x, y + 1))
+                            maze.gen_steps += 1
+                            carved_any = True
+                            yield
+                row_set = next_row
+        yield from _apply_braiding(maze, braid_ratio)
+        maze.active_tip = None
+        return
+
+    if algo == "sidewinder":
+        # Sidewinder: horizontal corridor runs with north-punch vertical chutes
+        run_p = 0.72 if complexity == "simple" else (0.35 if complexity in ("complex", "extreme") else 0.55)
+        for y in range(rh):
+            run: List[int] = []
+            for x in range(rw):
+                maze.carve_room(x, y)
+                run.append(x)
+                at_east = (x == rw - 1)
+                at_north = (y == 0)
+                close_run = at_east or (not at_north and random.random() > run_p)
+                if close_run:
+                    if not at_north:
+                        pick_x = random.choice(run)
+                        maze.active_tip = maze.carve_between((pick_x, y), (pick_x, y - 1))
+                        maze.gen_steps += 1
+                        yield
+                    run = []
+                else:
+                    maze.active_tip = maze.carve_between((x, y), (x + 1, y))
+                    maze.gen_steps += 1
+                    yield
+        yield from _apply_braiding(maze, braid_ratio)
+        maze.active_tip = None
+        return
+
+    if algo == "binary":
+        # Binary Tree: iconic diagonal-cascade bias (North or East per room)
+        north_p = 0.30 if complexity == "simple" else 0.50
+        for y in range(rh):
+            for x in range(rw):
+                maze.carve_room(x, y)
+                opts: List[Pos] = []
+                if y > 0:
+                    opts.append((x, y - 1))
+                if x + 1 < rw:
+                    opts.append((x + 1, y))
+                if opts:
+                    nb = opts[0] if (len(opts) == 2 and random.random() < north_p) else opts[-1]
+                    maze.active_tip = maze.carve_between((x, y), nb)
+                    maze.gen_steps += 1
+                    yield
+        yield from _apply_braiding(maze, braid_ratio)
+        maze.active_tip = None
+        return
+
+    if algo == "spiral":
+        # Spiral Backtracker: geometric clockwise-biased coiling labyrinth!
+        visited = {(0, 0)}
+        maze.carve_room(0, 0)
+        stack_sp: List[Tuple[Pos, int, int]] = [((0, 0), 1, 0)]  # (cell, dir_idx, straight_len)
+        max_leg = 6 if complexity == "simple" else (2 if complexity in ("complex", "extreme") else 4)
+        while stack_sp:
+            cur, d_idx, leg = stack_sp[-1]
+            # Prefer straight until leg limit, then turn clockwise!
+            pref_order = [(d_idx + 1) % 4, d_idx, (d_idx + 3) % 4, (d_idx + 2) % 4] if leg >= max_leg else [d_idx, (d_idx + 1) % 4, (d_idx + 3) % 4, (d_idx + 2) % 4]
+            chosen = None
+            for nd_i in pref_order:
+                dx, dy = DIRS[nd_i]
+                nb = (cur[0] + dx, cur[1] + dy)
+                if maze.in_rooms(nb[0], nb[1]) and nb not in visited:
+                    chosen = (nb, nd_i)
+                    break
+            if chosen is not None:
+                nb, nd_i = chosen
+                visited.add(nb)
+                maze.active_tip = maze.carve_between(cur, nb)
+                stack_sp.append((nb, nd_i, leg + 1 if nd_i == d_idx else 1))
+                maze.gen_steps += 1
+                yield
+            else:
+                stack_sp.pop()
+        yield from _apply_braiding(maze, braid_ratio)
+        maze.active_tip = None
+        return
+
+    if algo == "weave":
+        # Braided Multi-Path Labyrinth: complex spanning tree + strategic multi-route loops!
+        yield from generate_maze_steps(maze, "growing", complexity)
+        extra_braid = 0.42 if complexity == "simple" else (0.28 if complexity == "medium" else 0.20)
+        yield from _apply_braiding(maze, extra_braid)
+        maze.active_tip = None
+        return
+
+    if algo == "rooms":
+        # Dungeon Rooms & Corridors: carve rectangular open chambers, wind corridors around, then connect all regions!
+        region: Dict[Pos, int] = {}
+        next_reg = 1
+        n_rooms = max(2, min(9, (rw * rh) // 28))
+        placed_boxes: List[Tuple[int, int, int, int]] = []
+        for _ in range(n_rooms * 4):
+            if len(placed_boxes) >= n_rooms:
+                break
+            bw = random.randint(2, max(2, min(4, rw // 3)))
+            bh = random.randint(2, max(2, min(3, rh // 3)))
+            bx = random.randint(0, max(0, rw - bw))
+            by = random.randint(0, max(0, rh - bh))
+            # Avoid overlapping existing rooms (leave 1-room margin)
+            if any(not (bx + bw + 1 <= ox or ox + ow + 1 <= bx or by + bh + 1 <= oy or oy + oh + 1 <= by) for ox, oy, ow, oh in placed_boxes):
+                continue
+            placed_boxes.append((bx, by, bw, bh))
+            rid = next_reg
+            next_reg += 1
+            for ry in range(by, by + bh):
+                for rx in range(bx, bx + bw):
+                    region[(rx, ry)] = rid
+                    gx, gy = maze.carve_room(rx, ry)
+                    if rx + 1 < bx + bw:
+                        maze.grid[gy][gx + 1] = OPEN
+                    if ry + 1 < by + bh:
+                        maze.grid[gy + 1][gx] = OPEN
+                    if rx + 1 < bx + bw and ry + 1 < by + bh:
+                        maze.grid[gy + 1][gx + 1] = OPEN
+                    maze.active_tip = (gx, gy)
+                    maze.gen_steps += 1
+            yield
+
+        # Fill all remaining cells with winding DFS corridors
+        for sy in range(rh):
+            for sx in range(rw):
+                if (sx, sy) in region:
+                    continue
+                rid = next_reg
+                next_reg += 1
+                region[(sx, sy)] = rid
+                maze.carve_room(sx, sy)
+                st_r: List[Pos] = [(sx, sy)]
+                while st_r:
+                    cur = st_r[-1]
+                    nbs = [(cur[0] + dx, cur[1] + dy) for dx, dy in DIRS
+                           if maze.in_rooms(cur[0] + dx, cur[1] + dy) and (cur[0] + dx, cur[1] + dy) not in region]
+                    if nbs:
+                        nb = random.choice(nbs)
+                        region[nb] = rid
+                        maze.active_tip = maze.carve_between(cur, nb)
+                        st_r.append(nb)
+                        maze.gen_steps += 1
+                        yield
+                    else:
+                        st_r.pop()
+
+        # Connect all separate room/corridor regions with Kruskal doorways (guaranteeing 100% solvability!)
+        par_r: Dict[int, int] = {i: i for i in range(1, next_reg)}
+
+        def find_r(u: int) -> int:
+            while par_r[u] != u:
+                par_r[u] = par_r[par_r[u]]
+                u = par_r[u]
+            return u
+
+        connectors: List[Tuple[Pos, Pos]] = []
+        for y in range(rh):
+            for x in range(rw):
+                if x + 1 < rw and region[(x, y)] != region[(x + 1, y)]:
+                    connectors.append(((x, y), (x + 1, y)))
+                if y + 1 < rh and region[(x, y)] != region[(x, y + 1)]:
+                    connectors.append(((x, y), (x, y + 1)))
+        random.shuffle(connectors)
+        for a, b in connectors:
+            ra, rb = find_r(region[a]), find_r(region[b])
+            if ra != rb or (complexity == "simple" and random.random() < 0.08):
+                par_r[ra] = rb
+                maze.active_tip = maze.carve_between(a, b)
+                maze.gen_steps += 1
+                yield
+        maze.active_tip = None
+        return
+
     # Default: Recursive Backtracker (DFS) with straight/turn complexity control
     visited = {(0, 0)}
     maze.carve_room(0, 0)
@@ -671,8 +1003,9 @@ def solve_maze_steps(maze: Maze, algo: str) -> Generator[None, None, None]:
     maze.clear_solve()
     start, goal = maze.start, maze.end
 
-    # 1. Backtracker DFS (Iconic GREEN forward -> RED backtrack on every wrong branch!)
-    if algo == "dfs":
+    # 1 & 2. Backtracker DFS & Heuristic-Guided DFS
+    if algo in ("dfs", "dfs_guided"):
+        guided = (algo == "dfs_guided")
         visited: Set[Pos] = {start}
         stack: List[Pos] = [start]
         advancing = True
@@ -687,7 +1020,10 @@ def solve_maze_steps(maze: Maze, algo: str) -> Generator[None, None, None]:
                 return
             unvisited = [nb for nb in maze.open_neighbors(cur) if nb not in visited]
             if unvisited:
-                random.shuffle(unvisited)
+                if guided:
+                    unvisited.sort(key=lambda p: abs(p[0] - goal[0]) + abs(p[1] - goal[1]))
+                else:
+                    random.shuffle(unvisited)
                 nxt = unvisited[0]
                 visited.add(nxt)
                 stack.append(nxt)
@@ -697,7 +1033,6 @@ def solve_maze_steps(maze: Maze, algo: str) -> Generator[None, None, None]:
                 maze.solve_steps += 1
                 yield
             else:
-                # WRONG TURN / DEAD END -> turn crimson RED as we backtrack!
                 if advancing:
                     maze.dead_ends += 1
                     advancing = False
@@ -710,14 +1045,15 @@ def solve_maze_steps(maze: Maze, algo: str) -> Generator[None, None, None]:
         maze.solved = True
         return
 
-    # 2 & 3. A* Heuristic Search & Greedy Best-First Search
-    if algo in ("astar", "greedy"):
+    # 3, 4 & 5. A* Heuristic, Weighted A* (2.2x h) & Greedy Best-First Search
+    if algo in ("astar", "weighted", "greedy"):
         is_greedy = (algo == "greedy")
+        weight = 2.2 if algo == "weighted" else 1.0
 
         def h(p: Pos) -> int:
             return abs(p[0] - goal[0]) + abs(p[1] - goal[1])
 
-        pq: List[Tuple[int, int, int, Pos]] = [(h(start), 0, 0, start)]
+        pq: List[Tuple[float, int, int, Pos]] = [(float(h(start)), 0, 0, start)]
         g_score: Dict[Pos, int] = {start: 0}
         parent: Dict[Pos, Optional[Pos]] = {start: None}
         closed: Set[Pos] = set()
@@ -764,13 +1100,105 @@ def solve_maze_steps(maze: Maze, algo: str) -> Generator[None, None, None]:
                     g_score[nb] = ng
                     parent[nb] = cur
                     tie += 1
-                    prio = h(nb) if is_greedy else (ng + h(nb))
+                    prio = float(h(nb)) if is_greedy else (ng + weight * h(nb))
                     heapq.heappush(pq, (prio, tie, ng, nb))
                     has_next = True
             if not has_next:
                 maze.dead_ends += 1
                 maze.mark_red(cur)
                 maze.backtracks += 1
+        maze.solved = True
+        return
+
+    # 6. Bidirectional A* (Dual Heuristic-Guided Beams racing from Start & End!)
+    if algo == "bi_astar":
+        def h_to(p: Pos, tgt: Pos) -> int:
+            return abs(p[0] - tgt[0]) + abs(p[1] - tgt[1])
+
+        pq_a: List[Tuple[int, int, int, Pos]] = [(h_to(start, goal), 0, 0, start)]
+        pq_b: List[Tuple[int, int, int, Pos]] = [(h_to(goal, start), 0, 0, goal)]
+        ga: Dict[Pos, int] = {start: 0}
+        gb: Dict[Pos, int] = {goal: 0}
+        pa: Dict[Pos, Optional[Pos]] = {start: None}
+        pb: Dict[Pos, Optional[Pos]] = {goal: None}
+        ca: Set[Pos] = set()
+        cb: Set[Pos] = set()
+        tie = 0
+        maze.mark_green(start)
+        maze.mark_green(goal)
+
+        def link_path(meet: Pos) -> List[Pos]:
+            lp: List[Pos] = []
+            u: Optional[Pos] = meet
+            while u is not None:
+                lp.append(u)
+                u = pa[u]
+            lp.reverse()
+            rp: List[Pos] = []
+            v: Optional[Pos] = pb[meet]
+            while v is not None:
+                rp.append(v)
+                v = pb[v]
+            return lp + rp
+
+        turn_a = True
+        while pq_a and pq_b:
+            use_a = turn_a or not pq_b
+            turn_a = not turn_a
+            if use_a:
+                _, _, g_cur, cur = heapq.heappop(pq_a)
+                if cur in ca:
+                    continue
+                ca.add(cur)
+                maze.mark_green(cur)
+                maze.active_tip = cur
+                maze.solve_steps += 1
+                yield
+                if cur in cb or cur in pb:
+                    yield from _finalize_solution(maze, link_path(cur))
+                    return
+                has_n = False
+                for nb in maze.open_neighbors(cur):
+                    if nb in ca:
+                        continue
+                    ng = g_cur + 1
+                    if ng < ga.get(nb, 10**9):
+                        ga[nb] = ng
+                        pa[nb] = cur
+                        tie += 1
+                        heapq.heappush(pq_a, (ng + h_to(nb, goal), tie, ng, nb))
+                        has_n = True
+                if not has_n:
+                    maze.dead_ends += 1
+                    maze.mark_red(cur)
+                    maze.backtracks += 1
+            else:
+                _, _, g_cur, cur = heapq.heappop(pq_b)
+                if cur in cb:
+                    continue
+                cb.add(cur)
+                maze.mark_green(cur)
+                maze.active_tip = cur
+                maze.solve_steps += 1
+                yield
+                if cur in ca or cur in pa:
+                    yield from _finalize_solution(maze, link_path(cur))
+                    return
+                has_n = False
+                for nb in maze.open_neighbors(cur):
+                    if nb in cb:
+                        continue
+                    ng = g_cur + 1
+                    if ng < gb.get(nb, 10**9):
+                        gb[nb] = ng
+                        pb[nb] = cur
+                        tie += 1
+                        heapq.heappush(pq_b, (ng + h_to(nb, start), tie, ng, nb))
+                        has_n = True
+                if not has_n:
+                    maze.dead_ends += 1
+                    maze.mark_red(cur)
+                    maze.backtracks += 1
         maze.solved = True
         return
 
@@ -907,21 +1335,77 @@ def solve_maze_steps(maze: Maze, algo: str) -> Generator[None, None, None]:
         maze.solved = True
         return
 
-    # 6. Right-Hand Wall Follower (Physical runner: GREEN forward, RED when doubling back!)
-    if algo == "wall":
+    # 9. Dead-End Filling (Floods every dead end RED from tips inward until only GREEN solution remains!)
+    if algo == "deadend":
+        deg: Dict[Pos, int] = {}
+        tips: deque[Pos] = deque()
+        for y in range(maze.gh):
+            for x in range(maze.gw):
+                if maze.grid[y][x] != WALL:
+                    p = (x, y)
+                    nbs = maze.open_neighbors(p)
+                    deg[p] = len(nbs)
+                    if p != start and p != goal and deg[p] <= 1:
+                        tips.append(p)
+        maze.dead_ends = len(tips)
+        pruned: Set[Pos] = set()
+        while tips:
+            cur = tips.popleft()
+            if cur in pruned or cur == start or cur == goal:
+                continue
+            pruned.add(cur)
+            maze.mark_red(cur)
+            maze.backtracks += 1
+            maze.active_tip = cur
+            maze.solve_steps += 1
+            for nb in maze.open_neighbors(cur):
+                if nb not in pruned and nb != start and nb != goal:
+                    deg[nb] = deg.get(nb, 1) - 1
+                    if deg[nb] <= 1:
+                        tips.append(nb)
+            yield
+
+        # Trace shortest surviving GREEN corridor from Start to End through unpruned cells
+        q_de: deque[Pos] = deque([start])
+        par_de: Dict[Pos, Optional[Pos]] = {start: None}
+        while q_de:
+            cur = q_de.popleft()
+            if cur == goal:
+                break
+            for nb in maze.open_neighbors(cur):
+                if nb not in pruned and nb not in par_de:
+                    par_de[nb] = cur
+                    maze.mark_green(nb)
+                    maze.solve_steps += 1
+                    q_de.append(nb)
+        if goal in par_de:
+            path_de: List[Pos] = []
+            u: Optional[Pos] = goal
+            while u is not None:
+                path_de.append(u)
+                u = par_de[u]
+            path_de.reverse()
+            yield from _finalize_solution(maze, path_de)
+        else:
+            maze.solved = True
+        return
+
+    # 10 & 11. Right-Hand & Left-Hand Wall Followers
+    if algo in ("wall", "left_wall"):
+        turn_order = (3, 0, 1, 2) if algo == "left_wall" else (1, 0, 3, 2)
         cur = start
         facing = 1  # East
         path_stack: List[Pos] = [start]
         maze.mark_green(start)
         maze.active_tip = start
         yield
-        max_steps = maze.gw * maze.gh * 6
+        max_steps = maze.gw * maze.gh * 5
         steps = 0
         while cur != goal and steps < max_steps:
             steps += 1
             moved = False
             chosen_turn = 0
-            for turn in (1, 0, 3, 2):
+            for turn in turn_order:
                 nd = (facing + turn) % 4
                 dx, dy = DIRS[nd]
                 nxt = (cur[0] + dx, cur[1] + dy)
@@ -948,10 +1432,1019 @@ def solve_maze_steps(maze: Maze, algo: str) -> Generator[None, None, None]:
         if cur == goal:
             yield from _finalize_solution(maze, path_stack)
         else:
+            maze.solved = False
+        return
+
+    # 12. Pledge Algorithm (Compass-heading + turn-angle counter to escape island loops!)
+    if algo == "pledge":
+        cur = start
+        pref_dir = 1 if (goal[0] - start[0]) >= abs(goal[1] - start[1]) else (2 if goal[1] >= start[1] else 0)
+        facing = pref_dir
+        turn_sum = 0
+        path_p: List[Pos] = [start]
+        maze.mark_green(start)
+        maze.active_tip = start
+        yield
+        max_steps = maze.gw * maze.gh * 5
+        steps = 0
+        while cur != goal and steps < max_steps:
+            steps += 1
+            moved = False
+            if turn_sum == 0:
+                dx, dy = DIRS[pref_dir]
+                nxt = (cur[0] + dx, cur[1] + dy)
+                if 0 <= nxt[0] < maze.gw and 0 <= nxt[1] < maze.gh and maze.grid[nxt[1]][nxt[0]] != WALL:
+                    facing = pref_dir
+                    cur = nxt
+                    moved = True
+            if not moved:
+                # Hug right wall while tracking net angle (right=+1, straight=0, left=-1, back=+2)
+                for turn, delta_ang in ((1, 1), (0, 0), (3, -1), (2, 2)):
+                    nd = (facing + turn) % 4
+                    dx, dy = DIRS[nd]
+                    nxt = (cur[0] + dx, cur[1] + dy)
+                    if 0 <= nxt[0] < maze.gw and 0 <= nxt[1] < maze.gh and maze.grid[nxt[1]][nxt[0]] != WALL:
+                        facing = nd
+                        turn_sum += delta_ang
+                        if turn == 2:
+                            maze.dead_ends += 1
+                        cur = nxt
+                        moved = True
+                        break
+            if not moved:
+                break
+            if len(path_p) >= 2 and path_p[-2] == cur:
+                wrong = path_p.pop()
+                maze.mark_red(wrong)
+                maze.backtracks += 1
+            else:
+                path_p.append(cur)
+                maze.mark_green(cur)
+            maze.active_tip = cur
+            maze.solve_steps += 1
+            yield
+        if cur == goal:
+            yield from _finalize_solution(maze, path_p)
+        else:
+            maze.solved = False
+        return
+
+    # 13. Random Mouse (Memoryless-leaning chaotic wanderer — hilarious in Challenge Mode!)
+    if algo == "random_mouse":
+        cur = start
+        prev_m: Optional[Pos] = None
+        path_m: List[Pos] = [start]
+        maze.mark_green(start)
+        maze.active_tip = start
+        yield
+        max_steps = min(4500, maze.gw * maze.gh * 4)
+        steps = 0
+        while cur != goal and steps < max_steps:
+            steps += 1
+            nbs = maze.open_neighbors(cur)
+            if not nbs:
+                break
+            forward = [nb for nb in nbs if nb != prev_m]
+            if forward:
+                nxt = random.choice(forward)
+            else:
+                maze.dead_ends += 1
+                nxt = nbs[0]
+            prev_m = cur
+            cur = nxt
+            if len(path_m) >= 2 and path_m[-2] == cur:
+                wrong = path_m.pop()
+                maze.mark_red(wrong)
+                maze.backtracks += 1
+            else:
+                path_m.append(cur)
+                maze.mark_green(cur)
+            maze.active_tip = cur
+            maze.solve_steps += 1
+            yield
+        if cur == goal:
+            yield from _finalize_solution(maze, path_m)
+        else:
+            maze.solved = False
+        return
+
+    # -------------------------------------------------------------------------
+    # FLOOD-FILL & MICROMOUSE FAMILY (5 Solvers)
+    # -------------------------------------------------------------------------
+
+    # 15. Classic Micromouse Flood-Fill (Reverse Goal Potential Wave -> Gradient Descent Sprint!)
+    if algo == "flood_fill":
+        dist_map: Dict[Pos, int] = {goal: 0}
+        q_ff: deque[Pos] = deque([goal])
+        maze.mark_green(goal)
+        while q_ff:
+            cur = q_ff.popleft()
+            maze.active_tip = cur
+            maze.solve_steps += 1
+            if cur == start:
+                break
+            nbs = [nb for nb in maze.open_neighbors(cur) if nb not in dist_map]
+            if not nbs:
+                maze.dead_ends += 1
+                maze.mark_red(cur)
+                maze.backtracks += 1
+            else:
+                nd = dist_map[cur] + 1
+                for nb in nbs:
+                    dist_map[nb] = nd
+                    maze.mark_green(nb)
+                    q_ff.append(nb)
+            yield
+
+        # Sprint downhill from Start -> Goal following steepest potential drop
+        if start in dist_map:
+            path_ff: List[Pos] = [start]
+            cur = start
+            while cur != goal:
+                cands = [nb for nb in maze.open_neighbors(cur) if nb in dist_map]
+                if not cands:
+                    break
+                cur = min(cands, key=lambda p: dist_map[p])
+                path_ff.append(cur)
+                maze.active_tip = cur
+                maze.solve_steps += 1
+                yield
+            yield from _finalize_solution(maze, path_ff)
+        else:
             maze.solved = True
         return
 
-    # 7. Trémaux's Maze Solver (19th-century passage-marking algorithm: 1 mark=GREEN, 2 marks=RED)
+    # 16. Online Blind Micromouse Flood-Fill (Starts knowing ZERO walls; discovers & re-floods live!)
+    if algo == "flood_blind":
+        known_walls: Set[Pos] = set()
+        # Outer boundary is known
+        for x in range(maze.gw):
+            known_walls.add((x, 0))
+            known_walls.add((x, maze.gh - 1))
+        for y in range(maze.gh):
+            known_walls.add((0, y))
+            known_walls.add((maze.gw - 1, y))
+
+        def compute_flood() -> Dict[Pos, int]:
+            dm: Dict[Pos, int] = {goal: 0}
+            qf: deque[Pos] = deque([goal])
+            gw, gh = maze.gw, maze.gh
+            while qf:
+                cx, cy = qf.popleft()
+                nd = dm[(cx, cy)] + 1
+                for dx, dy in DIRS:
+                    nx, ny = cx + dx, cy + dy
+                    if 0 <= nx < gw and 0 <= ny < gh:
+                        np = (nx, ny)
+                        if np not in dm and np not in known_walls:
+                            dm[np] = nd
+                            qf.append(np)
+            return dm
+
+        cur = start
+        path_b: List[Pos] = [start]
+        visited_b: Set[Pos] = {start}
+        # Sense adjacent walls from start
+        for dx, dy in DIRS:
+            nx, ny = cur[0] + dx, cur[1] + dy
+            if 0 <= nx < maze.gw and 0 <= ny < maze.gh and maze.grid[ny][nx] == WALL:
+                known_walls.add((nx, ny))
+        dm = compute_flood()
+        maze.mark_green(start)
+        maze.active_tip = start
+        yield
+
+        max_steps = maze.gw * maze.gh * 5
+        steps = 0
+        advancing = True
+        while cur != goal and steps < max_steps:
+            steps += 1
+            # Sense all 4 neighboring cells around current robot position
+            wall_discovered = False
+            for dx, dy in DIRS:
+                nx, ny = cur[0] + dx, cur[1] + dy
+                if 0 <= nx < maze.gw and 0 <= ny < maze.gh and maze.grid[ny][nx] == WALL:
+                    if (nx, ny) not in known_walls:
+                        known_walls.add((nx, ny))
+                        wall_discovered = True
+            if wall_discovered:
+                dm = compute_flood()
+
+            nbs = maze.open_neighbors(cur)
+            if not nbs:
+                break
+            unvis = [nb for nb in nbs if nb not in visited_b]
+            if unvis:
+                nxt = min(unvis, key=lambda p: (dm.get(p, 10**9), abs(p[0] - goal[0]) + abs(p[1] - goal[1])))
+                advancing = True
+                visited_b.add(nxt)
+                path_b.append(nxt)
+                maze.mark_green(nxt)
+                cur = nxt
+            else:
+                if advancing:
+                    maze.dead_ends += 1
+                    advancing = False
+                if len(path_b) >= 2:
+                    wrong = path_b.pop()
+                    maze.mark_red(wrong)
+                    maze.backtracks += 1
+                    cur = path_b[-1]
+                else:
+                    nxt = min(nbs, key=lambda p: dm.get(p, 10**9))
+                    cur = nxt
+                    path_b.append(cur)
+            maze.active_tip = cur
+            maze.solve_steps += 1
+            yield
+
+        if cur == goal:
+            yield from _finalize_solution(maze, path_b)
+        else:
+            maze.solved = False
+        return
+
+    # 17. Lee's Wavefront Router (Concentric layer-by-layer wave + minimum-bend backtrace!)
+    if algo == "lee_wave":
+        dist_l: Dict[Pos, int] = {start: 0}
+        layer: List[Pos] = [start]
+        maze.mark_green(start)
+        found_goal = False
+        while layer and not found_goal:
+            next_layer: List[Pos] = []
+            for cur in layer:
+                maze.active_tip = cur
+                maze.solve_steps += 1
+                if cur == goal:
+                    found_goal = True
+                    break
+                nbs = [nb for nb in maze.open_neighbors(cur) if nb not in dist_l]
+                if not nbs:
+                    maze.dead_ends += 1
+                    maze.mark_red(cur)
+                    maze.backtracks += 1
+                else:
+                    nd = dist_l[cur] + 1
+                    for nb in nbs:
+                        dist_l[nb] = nd
+                        maze.mark_green(nb)
+                        next_layer.append(nb)
+            layer = next_layer
+            yield
+
+        if goal in dist_l:
+            # Backtrace preferring straight runs (minimum bends!)
+            path_l: List[Pos] = [goal]
+            cur = goal
+            last_dir: Optional[Pos] = None
+            while cur != start:
+                target_d = dist_l[cur] - 1
+                cands = [nb for nb in maze.open_neighbors(cur) if dist_l.get(nb) == target_d]
+                if not cands:
+                    break
+                nxt = cands[0]
+                if last_dir is not None:
+                    for c in cands:
+                        if (c[0] - cur[0], c[1] - cur[1]) == last_dir:
+                            nxt = c
+                            break
+                last_dir = (nxt[0] - cur[0], nxt[1] - cur[1])
+                cur = nxt
+                path_l.append(cur)
+            path_l.reverse()
+            yield from _finalize_solution(maze, path_l)
+        else:
+            maze.solved = True
+        return
+
+    # 18. Turn-Penalized Flood-Fill (Minimizes distance + 3*turns from Goal -> Start!)
+    if algo == "flood_turn":
+        pq_ft: List[Tuple[int, int, Pos, int]] = [(0, 0, goal, -1)]  # (cost, tie, pos, dir_idx)
+        best_c: Dict[Tuple[Pos, int], int] = {(goal, -1): 0}
+        par_ft: Dict[Tuple[Pos, int], Optional[Tuple[Pos, int]]] = {(goal, -1): None}
+        tie = 0
+        hit_state: Optional[Tuple[Pos, int]] = None
+        maze.mark_green(goal)
+
+        while pq_ft:
+            cost, _, cur, d_in = heapq.heappop(pq_ft)
+            if cost > best_c.get((cur, d_in), 10**9):
+                continue
+            maze.mark_green(cur)
+            maze.active_tip = cur
+            maze.solve_steps += 1
+            yield
+            if cur == start:
+                hit_state = (cur, d_in)
+                break
+            pushed = False
+            for di, (dx, dy) in enumerate(DIRS):
+                nx, ny = cur[0] + dx, cur[1] + dy
+                if 0 <= nx < maze.gw and 0 <= ny < maze.gh and maze.grid[ny][nx] != WALL:
+                    nb = (nx, ny)
+                    turn_pen = 0 if (d_in == -1 or d_in == di) else 3
+                    nc = cost + 1 + turn_pen
+                    st_nb = (nb, di)
+                    if nc < best_c.get(st_nb, 10**9):
+                        best_c[st_nb] = nc
+                        par_ft[st_nb] = (cur, d_in)
+                        tie += 1
+                        heapq.heappush(pq_ft, (nc, tie, nb, di))
+                        pushed = True
+            if not pushed and len(maze.open_neighbors(cur)) <= 1:
+                maze.dead_ends += 1
+                maze.mark_red(cur)
+                maze.backtracks += 1
+
+        if hit_state is not None:
+            path_ft: List[Pos] = []
+            st_cur: Optional[Tuple[Pos, int]] = hit_state
+            while st_cur is not None:
+                path_ft.append(st_cur[0])
+                st_cur = par_ft[st_cur]
+            yield from _finalize_solution(maze, path_ft)
+        else:
+            maze.solved = True
+        return
+
+    # 19. Center-Out Bridge Flood-Fill (Maps centrality from center, then guides fast Start->End sprint!)
+    if algo == "center_flood":
+        # Pick nearest open cell to geometric center
+        mid = maze.room_to_grid(maze.rw // 2, maze.rh // 2)
+        if maze.grid[mid[1]][mid[0]] == WALL:
+            mid = start
+        c_dist: Dict[Pos, int] = {mid: 0}
+        qc: deque[Pos] = deque([mid])
+        # Quick radial flood from center (capped to ~35% of rooms for visual flourish!)
+        max_c = max(25, (maze.rw * maze.rh) // 2)
+        while qc and len(c_dist) < max_c:
+            cur = qc.popleft()
+            maze.mark_green(cur)
+            maze.active_tip = cur
+            maze.solve_steps += 1
+            nbs = [nb for nb in maze.open_neighbors(cur) if nb not in c_dist]
+            if not nbs:
+                maze.dead_ends += 1
+                maze.mark_red(cur)
+                maze.backtracks += 1
+            else:
+                for nb in nbs:
+                    c_dist[nb] = c_dist[cur] + 1
+                    qc.append(nb)
+            if len(c_dist) % 2 == 0:
+                yield
+
+        # Guided A* biased toward central corridors (avoids outer dead-end pockets)
+        def h_cf(p: Pos) -> float:
+            mh = abs(p[0] - goal[0]) + abs(p[1] - goal[1])
+            bonus = -0.35 if p in c_dist else 0.25
+            return mh + bonus
+
+        pq_cf: List[Tuple[float, int, int, Pos]] = [(h_cf(start), 0, 0, start)]
+        g_cf: Dict[Pos, int] = {start: 0}
+        par_cf: Dict[Pos, Optional[Pos]] = {start: None}
+        cl_cf: Set[Pos] = set()
+        tie = 0
+        while pq_cf:
+            _, _, gc, cur = heapq.heappop(pq_cf)
+            if cur in cl_cf:
+                continue
+            cl_cf.add(cur)
+            maze.mark_green(cur)
+            maze.active_tip = cur
+            maze.solve_steps += 1
+            yield
+            if cur == goal:
+                path_cf: List[Pos] = []
+                u: Optional[Pos] = goal
+                while u is not None:
+                    path_cf.append(u)
+                    u = par_cf[u]
+                path_cf.reverse()
+                yield from _finalize_solution(maze, path_cf)
+                return
+            has_n = False
+            for nb in maze.open_neighbors(cur):
+                if nb in cl_cf:
+                    continue
+                ng = gc + 1
+                if ng < g_cf.get(nb, 10**9):
+                    g_cf[nb] = ng
+                    par_cf[nb] = cur
+                    tie += 1
+                    heapq.heappush(pq_cf, (ng + h_cf(nb), tie, ng, nb))
+                    has_n = True
+            if not has_n:
+                maze.dead_ends += 1
+                maze.mark_red(cur)
+                maze.backtracks += 1
+        maze.solved = True
+        return
+
+    # -------------------------------------------------------------------------
+    # SMARTER HEURISTIC, GRAPH & BIO-INSPIRED SOLVERS (11 Solvers)
+    # -------------------------------------------------------------------------
+
+    # 20 & 21. Euclidean A* (with Goal-Bearing Cross Tie-Break) & Chebyshev L-inf A*
+    if algo in ("euclid_astar", "chebyshev"):
+        use_euclid = (algo == "euclid_astar")
+        sdx = start[0] - goal[0]
+        sdy = start[1] - goal[1]
+
+        def h_adv(p: Pos) -> float:
+            dx = abs(p[0] - goal[0])
+            dy = abs(p[1] - goal[1])
+            if use_euclid:
+                # Cross-product tie-breaker nudges straight along the start->goal line!
+                cross = abs((p[0] - goal[0]) * sdy - sdx * (p[1] - goal[1]))
+                return math.hypot(dx, dy) + cross * 0.0015
+            return float(max(dx, dy)) * 1.15 + 0.15 * min(dx, dy)
+
+        pq_a2: List[Tuple[float, int, int, Pos]] = [(h_adv(start), 0, 0, start)]
+        g_a2: Dict[Pos, int] = {start: 0}
+        par_a2: Dict[Pos, Optional[Pos]] = {start: None}
+        cl_a2: Set[Pos] = set()
+        act_a2: Set[Pos] = {start}
+        tie = 0
+        maze.mark_green(start)
+
+        while pq_a2:
+            _, _, gc, cur = heapq.heappop(pq_a2)
+            if cur in cl_a2:
+                continue
+            cl_a2.add(cur)
+            chain: List[Pos] = []
+            u: Optional[Pos] = cur
+            while u is not None:
+                chain.append(u)
+                u = par_a2[u]
+            chain.reverse()
+            new_c = set(chain)
+            for p in act_a2 - new_c:
+                maze.mark_red(p)
+                maze.backtracks += 1
+            for p in new_c - act_a2:
+                maze.mark_green(p)
+            act_a2 = new_c
+            maze.active_tip = cur
+            maze.solve_steps += 1
+            yield
+            if cur == goal:
+                yield from _finalize_solution(maze, chain)
+                return
+            has_n = False
+            for nb in maze.open_neighbors(cur):
+                if nb in cl_a2:
+                    continue
+                ng = gc + 1
+                if ng < g_a2.get(nb, 10**9):
+                    g_a2[nb] = ng
+                    par_a2[nb] = cur
+                    tie += 1
+                    heapq.heappush(pq_a2, (ng + h_adv(nb), tie, ng, nb))
+                    has_n = True
+            if not has_n:
+                maze.dead_ends += 1
+                maze.mark_red(cur)
+                maze.backtracks += 1
+        maze.solved = True
+        return
+
+    # 22. Corridor-Skipping Jump Point Search (JPS-style junction hopper!)
+    if algo == "jps":
+        def h_j(p: Pos) -> int:
+            return abs(p[0] - goal[0]) + abs(p[1] - goal[1])
+
+        def jump_corridor(frm: Pos, first: Pos) -> Tuple[Pos, List[Pos], bool]:
+            """Sprint straight through non-branching hallway cells until a junction, goal, or dead end."""
+            seg = [first]
+            prev_p, cur_p = frm, first
+            while cur_p != goal:
+                nbs = [nb for nb in maze.open_neighbors(cur_p) if nb != prev_p]
+                if len(nbs) == 0:
+                    return cur_p, seg, True   # Dead end!
+                if len(nbs) >= 2:
+                    return cur_p, seg, False  # Junction!
+                prev_p, cur_p = cur_p, nbs[0]
+                seg.append(cur_p)
+            return cur_p, seg, False
+
+        pq_j: List[Tuple[int, int, int, Pos]] = [(h_j(start), 0, 0, start)]
+        g_j: Dict[Pos, int] = {start: 0}
+        par_j: Dict[Pos, Optional[Pos]] = {start: None}
+        edge_cells: Dict[Pos, List[Pos]] = {start: [start]}
+        cl_j: Set[Pos] = set()
+        tie = 0
+        maze.mark_green(start)
+
+        while pq_j:
+            _, _, gc, cur = heapq.heappop(pq_j)
+            if cur in cl_j:
+                continue
+            cl_j.add(cur)
+            for c_seg in edge_cells.get(cur, [cur]):
+                maze.mark_green(c_seg)
+            maze.active_tip = cur
+            maze.solve_steps += 1
+            yield
+            if cur == goal:
+                full_p: List[Pos] = []
+                nodes: List[Pos] = []
+                u: Optional[Pos] = goal
+                while u is not None:
+                    nodes.append(u)
+                    u = par_j[u]
+                nodes.reverse()
+                full_p.append(start)
+                for nd_p in nodes[1:]:
+                    full_p.extend(edge_cells[nd_p])
+                yield from _finalize_solution(maze, full_p)
+                return
+
+            for nb in maze.open_neighbors(cur):
+                if nb in cl_j:
+                    continue
+                j_end, seg, is_dead = jump_corridor(cur, nb)
+                if is_dead:
+                    maze.dead_ends += 1
+                    for c_seg in seg:
+                        maze.mark_red(c_seg)
+                        maze.backtracks += 1
+                    maze.active_tip = j_end
+                    maze.solve_steps += 1
+                    yield
+                    continue
+                if j_end in cl_j:
+                    continue
+                ng = gc + len(seg)
+                if ng < g_j.get(j_end, 10**9):
+                    g_j[j_end] = ng
+                    par_j[j_end] = cur
+                    edge_cells[j_end] = seg
+                    tie += 1
+                    heapq.heappush(pq_j, (ng + h_j(j_end), tie, ng, j_end))
+        maze.solved = True
+        return
+
+    # 23. IDA* (Iterative Deepening A* Threshold Sweeps)
+    if algo == "idastar":
+        def h_id(p: Pos) -> int:
+            return abs(p[0] - goal[0]) + abs(p[1] - goal[1])
+
+        threshold = h_id(start)
+        max_iters = 45
+        for _ in range(max_iters):
+            next_thresh = 10**9
+            path_id: List[Pos] = [start]
+            in_path: Set[Pos] = {start}
+            # Iterative stack simulating recursive IDA*: (node, g, neighbor_list, nb_idx)
+            n0 = sorted(maze.open_neighbors(start), key=h_id)
+            stk: List[Tuple[Pos, int, List[Pos], int]] = [(start, 0, n0, 0)]
+            maze.mark_green(start)
+            while stk:
+                cur, gc, nbs, idx = stk[-1]
+                if cur == goal:
+                    yield from _finalize_solution(maze, path_id)
+                    return
+                if idx < len(nbs):
+                    nxt = nbs[idx]
+                    stk[-1] = (cur, gc, nbs, idx + 1)
+                    if nxt in in_path:
+                        continue
+                    f_val = gc + 1 + h_id(nxt)
+                    if f_val > threshold:
+                        if f_val < next_thresh:
+                            next_thresh = f_val
+                        continue
+                    in_path.add(nxt)
+                    path_id.append(nxt)
+                    maze.mark_green(nxt)
+                    maze.active_tip = nxt
+                    maze.solve_steps += 1
+                    nxt_nbs = sorted([p for p in maze.open_neighbors(nxt) if p not in in_path], key=h_id)
+                    stk.append((nxt, gc + 1, nxt_nbs, 0))
+                    yield
+                else:
+                    stk.pop()
+                    dead = path_id.pop()
+                    in_path.discard(dead)
+                    if dead != start:
+                        if not nbs:
+                            maze.dead_ends += 1
+                        maze.mark_red(dead)
+                        maze.backtracks += 1
+                        maze.active_tip = path_id[-1] if path_id else start
+                        maze.solve_steps += 1
+                        yield
+            if next_thresh >= 10**9:
+                break
+            # Raise threshold in crisp steps so large mazes finish briskly
+            threshold = max(next_thresh, threshold + 6)
+        # Fallback if cap hit
+        yield from solve_maze_steps(maze, "astar")
+        return
+
+    # 24. Fringe Search (Cached-frontier IDA* — faster & zero root re-expansion!)
+    if algo == "fringe":
+        def h_fr(p: Pos) -> int:
+            return abs(p[0] - goal[0]) + abs(p[1] - goal[1])
+
+        fringe: List[Pos] = [start]
+        g_fr: Dict[Pos, int] = {start: 0}
+        par_fr: Dict[Pos, Optional[Pos]] = {start: None}
+        f_limit = h_fr(start)
+        maze.mark_green(start)
+
+        while fringe:
+            f_min = 10**9
+            next_fringe: List[Pos] = []
+            i = 0
+            while i < len(fringe):
+                cur = fringe[i]
+                i += 1
+                gc = g_fr[cur]
+                fc = gc + h_fr(cur)
+                if fc > f_limit:
+                    if fc < f_min:
+                        f_min = fc
+                    next_fringe.append(cur)
+                    continue
+                maze.mark_green(cur)
+                maze.active_tip = cur
+                maze.solve_steps += 1
+                yield
+                if cur == goal:
+                    path_fr: List[Pos] = []
+                    u: Optional[Pos] = goal
+                    while u is not None:
+                        path_fr.append(u)
+                        u = par_fr[u]
+                    path_fr.reverse()
+                    yield from _finalize_solution(maze, path_fr)
+                    return
+                expanded_any = False
+                for nb in sorted(maze.open_neighbors(cur), key=h_fr):
+                    ng = gc + 1
+                    if ng < g_fr.get(nb, 10**9):
+                        g_fr[nb] = ng
+                        par_fr[nb] = cur
+                        fringe.append(nb)
+                        expanded_any = True
+                if not expanded_any:
+                    maze.dead_ends += 1
+                    maze.mark_red(cur)
+                    maze.backtracks += 1
+            if not next_fringe:
+                break
+            fringe = next_fringe
+            f_limit = max(f_min, f_limit + 4)
+        maze.solved = True
+        return
+
+    # 25. Turn-Weighted Dijkstra (Forward shortest path minimizing bends: straight=1.0, turn=1.6)
+    if algo == "dijkstra":
+        pq_d: List[Tuple[float, int, Pos, int]] = [(0.0, 0, start, -1)]
+        best_d: Dict[Tuple[Pos, int], float] = {(start, -1): 0.0}
+        par_d: Dict[Tuple[Pos, int], Optional[Tuple[Pos, int]]] = {(start, -1): None}
+        tie = 0
+        hit_d: Optional[Tuple[Pos, int]] = None
+        maze.mark_green(start)
+
+        while pq_d:
+            cost, _, cur, d_in = heapq.heappop(pq_d)
+            if cost > best_d.get((cur, d_in), 1e18):
+                continue
+            maze.mark_green(cur)
+            maze.active_tip = cur
+            maze.solve_steps += 1
+            yield
+            if cur == goal:
+                hit_d = (cur, d_in)
+                break
+            pushed = False
+            for di, (dx, dy) in enumerate(DIRS):
+                nx, ny = cur[0] + dx, cur[1] + dy
+                if 0 <= nx < maze.gw and 0 <= ny < maze.gh and maze.grid[ny][nx] != WALL:
+                    nb = (nx, ny)
+                    nc = cost + (1.0 if (d_in == -1 or d_in == di) else 1.6)
+                    st_nb = (nb, di)
+                    if nc < best_d.get(st_nb, 1e18):
+                        best_d[st_nb] = nc
+                        par_d[st_nb] = (cur, d_in)
+                        tie += 1
+                        heapq.heappush(pq_d, (nc, tie, nb, di))
+                        pushed = True
+            if not pushed and len(maze.open_neighbors(cur)) <= 1:
+                maze.dead_ends += 1
+                maze.mark_red(cur)
+                maze.backtracks += 1
+
+        if hit_d is not None:
+            path_d: List[Pos] = []
+            st_c: Optional[Tuple[Pos, int]] = hit_d
+            while st_c is not None:
+                path_d.append(st_c[0])
+                st_c = par_d[st_c]
+            path_d.reverse()
+            yield from _finalize_solution(maze, path_d)
+        else:
+            maze.solved = True
+        return
+
+    # 26. Width-4 Beam Search (Keeps top-4 heuristic candidates per wave; prunes losers RED, keeps reserve!)
+    if algo == "beam":
+        def h_bm(p: Pos) -> int:
+            return abs(p[0] - goal[0]) + abs(p[1] - goal[1])
+
+        beam_w = 4
+        beam_layer: List[Pos] = [start]
+        reserve: List[Tuple[int, Pos]] = []
+        par_bm: Dict[Pos, Optional[Pos]] = {start: None}
+        seen_bm: Set[Pos] = {start}
+        maze.mark_green(start)
+
+        while beam_layer or reserve:
+            if not beam_layer:
+                # Pull best pruned backup branches from reserve if active beam dead-ended!
+                while reserve and len(beam_layer) < beam_w:
+                    _, rp = heapq.heappop(reserve)
+                    beam_layer.append(rp)
+            cands: List[Tuple[int, Pos]] = []
+            for cur in beam_layer:
+                maze.active_tip = cur
+                maze.solve_steps += 1
+                if cur == goal:
+                    path_bm: List[Pos] = []
+                    u: Optional[Pos] = goal
+                    while u is not None:
+                        path_bm.append(u)
+                        u = par_bm[u]
+                    path_bm.reverse()
+                    yield from _finalize_solution(maze, path_bm)
+                    return
+                nbs = [nb for nb in maze.open_neighbors(cur) if nb not in seen_bm]
+                if not nbs:
+                    maze.dead_ends += 1
+                    maze.mark_red(cur)
+                    maze.backtracks += 1
+                else:
+                    for nb in nbs:
+                        seen_bm.add(nb)
+                        par_bm[nb] = cur
+                        cands.append((h_bm(nb), nb))
+            cands.sort(key=lambda x: x[0])
+            beam_layer = [p for _, p in cands[:beam_w]]
+            for p in beam_layer:
+                maze.mark_green(p)
+            for sc, p in cands[beam_w:]:
+                maze.mark_red(p)
+                maze.backtracks += 1
+                heapq.heappush(reserve, (sc, p))
+            yield
+        maze.solved = True
+        return
+
+    # 27. Bidirectional Greedy Best-First (Dual fearless heuristic rockets racing to meet!)
+    if algo == "bi_greedy":
+        def h_bg(p: Pos, tgt: Pos) -> int:
+            return abs(p[0] - tgt[0]) + abs(p[1] - tgt[1])
+
+        pq_ga: List[Tuple[int, int, Pos]] = [(h_bg(start, goal), 0, start)]
+        pq_gb: List[Tuple[int, int, Pos]] = [(h_bg(goal, start), 0, goal)]
+        pa_g: Dict[Pos, Optional[Pos]] = {start: None}
+        pb_g: Dict[Pos, Optional[Pos]] = {goal: None}
+        ca_g: Set[Pos] = set()
+        cb_g: Set[Pos] = set()
+        tie = 0
+        maze.mark_green(start)
+        maze.mark_green(goal)
+
+        def link_bg(meet: Pos) -> List[Pos]:
+            lp: List[Pos] = []
+            u: Optional[Pos] = meet
+            while u is not None:
+                lp.append(u)
+                u = pa_g[u]
+            lp.reverse()
+            rp: List[Pos] = []
+            v: Optional[Pos] = pb_g[meet]
+            while v is not None:
+                rp.append(v)
+                v = pb_g[v]
+            return lp + rp
+
+        turn_a = True
+        while pq_ga and pq_gb:
+            use_a = turn_a or not pq_gb
+            turn_a = not turn_a
+            if use_a:
+                _, _, cur = heapq.heappop(pq_ga)
+                if cur in ca_g:
+                    continue
+                ca_g.add(cur)
+                maze.mark_green(cur)
+                maze.active_tip = cur
+                maze.solve_steps += 1
+                yield
+                if cur in cb_g or cur in pb_g:
+                    yield from _finalize_solution(maze, link_bg(cur))
+                    return
+                nbs = [nb for nb in maze.open_neighbors(cur) if nb not in pa_g]
+                if not nbs:
+                    maze.dead_ends += 1
+                    maze.mark_red(cur)
+                    maze.backtracks += 1
+                for nb in nbs:
+                    pa_g[nb] = cur
+                    tie += 1
+                    heapq.heappush(pq_ga, (h_bg(nb, goal), tie, nb))
+            else:
+                _, _, cur = heapq.heappop(pq_gb)
+                if cur in cb_g:
+                    continue
+                cb_g.add(cur)
+                maze.mark_green(cur)
+                maze.active_tip = cur
+                maze.solve_steps += 1
+                yield
+                if cur in ca_g or cur in pa_g:
+                    yield from _finalize_solution(maze, link_bg(cur))
+                    return
+                nbs = [nb for nb in maze.open_neighbors(cur) if nb not in pb_g]
+                if not nbs:
+                    maze.dead_ends += 1
+                    maze.mark_red(cur)
+                    maze.backtracks += 1
+                for nb in nbs:
+                    pb_g[nb] = cur
+                    tie += 1
+                    heapq.heappush(pq_gb, (h_bg(nb, start), tie, nb))
+        maze.solved = True
+        return
+
+    # 28. Iterative Deepening DFS (Depth-limited sweeps expanding by +10 per wave!)
+    if algo == "iddfs":
+        def h_id2(p: Pos) -> int:
+            return abs(p[0] - goal[0]) + abs(p[1] - goal[1])
+
+        limit = max(12, h_id2(start))
+        max_depth = maze.gw * maze.gh
+        while limit <= max_depth:
+            visited_wave: Set[Pos] = {start}
+            path_w: List[Pos] = [start]
+            stk_w: List[Tuple[Pos, List[Pos], int]] = [(start, sorted(maze.open_neighbors(start), key=h_id2), 0)]
+            maze.mark_green(start)
+            while stk_w:
+                cur, nbs, idx = stk_w[-1]
+                if cur == goal:
+                    yield from _finalize_solution(maze, path_w)
+                    return
+                if idx < len(nbs) and len(path_w) <= limit:
+                    nxt = nbs[idx]
+                    stk_w[-1] = (cur, nbs, idx + 1)
+                    if nxt in visited_wave:
+                        continue
+                    visited_wave.add(nxt)
+                    path_w.append(nxt)
+                    maze.mark_green(nxt)
+                    maze.active_tip = nxt
+                    maze.solve_steps += 1
+                    nxt_nbs = sorted([p for p in maze.open_neighbors(nxt) if p not in visited_wave], key=h_id2)
+                    stk_w.append((nxt, nxt_nbs, 0))
+                    yield
+                else:
+                    stk_w.pop()
+                    dead = path_w.pop()
+                    if dead != start:
+                        if not nbs:
+                            maze.dead_ends += 1
+                        maze.mark_red(dead)
+                        maze.backtracks += 1
+                        maze.active_tip = path_w[-1] if path_w else start
+                        maze.solve_steps += 1
+                        yield
+            limit += max(12, (maze.rw + maze.rh) // 2)
+        maze.solved = True
+        return
+
+    # 29. Junction-Skipping Heuristic Corridor DFS (Zips down straight hallways in single jumps!)
+    if algo == "corridor_dfs":
+        def h_cd(p: Pos) -> int:
+            return abs(p[0] - goal[0]) + abs(p[1] - goal[1])
+
+        visited_c: Set[Pos] = {start}
+        # Stack of (junction_pos, corridor_segment_cells)
+        stk_c: List[Tuple[Pos, List[Pos]]] = [(start, [start])]
+        maze.mark_green(start)
+        maze.active_tip = start
+        yield
+
+        while stk_c:
+            cur_j, _ = stk_c[-1]
+            if cur_j == goal:
+                sol_c: List[Pos] = []
+                for _, seg in stk_c:
+                    sol_c.extend(seg)
+                yield from _finalize_solution(maze, sol_c)
+                return
+            unvis = sorted([nb for nb in maze.open_neighbors(cur_j) if nb not in visited_c], key=h_cd)
+            if unvis:
+                # Zip all the way through the corridor until next junction, dead end, or goal!
+                nxt = unvis[0]
+                seg = [nxt]
+                visited_c.add(nxt)
+                maze.mark_green(nxt)
+                c_p = nxt
+                while c_p != goal:
+                    f_nbs = [nb for nb in maze.open_neighbors(c_p) if nb not in visited_c]
+                    if len(f_nbs) != 1:
+                        break
+                    c_p = f_nbs[0]
+                    visited_c.add(c_p)
+                    seg.append(c_p)
+                    maze.mark_green(c_p)
+                stk_c.append((c_p, seg))
+                maze.active_tip = c_p
+                maze.solve_steps += 1
+                yield
+            else:
+                # Entire corridor segment was a dead end -> flush it crimson RED in one bold sweep!
+                dead_j, dead_seg = stk_c.pop()
+                maze.dead_ends += 1
+                for p_d in reversed(dead_seg):
+                    maze.mark_red(p_d)
+                    maze.backtracks += 1
+                maze.active_tip = stk_c[-1][0] if stk_c else start
+                maze.solve_steps += 1
+                yield
+        maze.solved = True
+        return
+
+    # 30. Ant Colony Optimization (Bio-inspired scouts laying GREEN trails & RED repellent on dead ends!)
+    if algo == "ant_colony":
+        def h_ac(p: Pos) -> int:
+            return abs(p[0] - goal[0]) + abs(p[1] - goal[1])
+
+        pheromone: Dict[Pos, float] = {}
+        repellent: Set[Pos] = set()
+        max_ants = 18
+        for _ in range(max_ants):
+            cur = start
+            path_a: List[Pos] = [start]
+            visited_a: Set[Pos] = {start}
+            advancing_a = True
+            maze.mark_green(start)
+            while cur != goal:
+                nbs = [nb for nb in maze.open_neighbors(cur) if nb not in visited_a and nb not in repellent]
+                if nbs:
+                    advancing_a = True
+                    # Probabilistic heuristic + pheromone attraction!
+                    weights = []
+                    for nb in nbs:
+                        tau = 1.0 + pheromone.get(nb, 0.0) * 2.5
+                        eta = 1.0 / (1.0 + h_ac(nb) * 0.45)
+                        weights.append(tau * (eta ** 2.2))
+                    total_w = sum(weights)
+                    r_pick = random.random() * total_w
+                    acc = 0.0
+                    nxt = nbs[0]
+                    for nb, w_v in zip(nbs, weights):
+                        acc += w_v
+                        if acc >= r_pick:
+                            nxt = nb
+                            break
+                    visited_a.add(nxt)
+                    path_a.append(nxt)
+                    maze.mark_green(nxt)
+                    cur = nxt
+                    maze.active_tip = cur
+                    maze.solve_steps += 1
+                    yield
+                else:
+                    # Dead end! Mark negative repellent pheromone RED so future ants NEVER enter here!
+                    if advancing_a:
+                        maze.dead_ends += 1
+                        advancing_a = False
+                    dead = path_a.pop()
+                    if dead != start:
+                        repellent.add(dead)
+                        maze.mark_red(dead)
+                        maze.backtracks += 1
+                    if not path_a:
+                        break
+                    cur = path_a[-1]
+                    maze.active_tip = cur
+                    maze.solve_steps += 1
+                    yield
+            if cur == goal:
+                for p_s in path_a:
+                    pheromone[p_s] = pheromone.get(p_s, 0.0) + 2.0
+                yield from _finalize_solution(maze, path_a)
+                return
+        maze.solved = True
+        return
+
+    # 14. Trémaux's Maze Solver (19th-century passage-marking algorithm: 1 mark=GREEN, 2 marks=RED)
     marks: Dict[Pos, int] = {start: 1}
     stack_t: List[Pos] = [start]
     cur = start
@@ -1049,7 +2542,7 @@ def build_challenge_panel(
 
     done_n = len(challenge.results)
     tot_n = len(challenge.queue)
-    title = f" ★ CHALLENGE MODE ({done_n}/{tot_n})"
+    title = f" ★ CHALLENGE ({done_n}/{tot_n})"
     p_row(f"{BOLD}{fg((255, 220, 75))}{title[:inner_w]}{RESET}", min(len(title), inner_w))
     p_row(f"{fg((55, 75, 115))}{'─' * inner_w}{RESET}", inner_w)
 
@@ -1085,9 +2578,29 @@ def build_challenge_panel(
         hdr = " #  SOLVER        TIME    DE  PATH"
     p_row(f"{BOLD}{fg((120, 215, 255))}{hdr[:inner_w]}{RESET}", min(len(hdr), inner_w))
 
-    # Ranked finished solvers (updates dynamically after every solver!)
+    # Ranked finished solvers + active + queued (scrollable with ↑/↓ when > panel height!)
     ranked = challenge.ranked()
-    for r_i, res in enumerate(ranked, 1):
+    done_algos = {r.algo for r in challenge.results}
+    queued_algos = [a for a in challenge.queue if a not in done_algos and not (a == cur_algo and phase != "generating")]
+    has_active_row = (cur_algo is not None and cur_algo not in done_algos and phase != "generating")
+    reserve_bot = 4 if challenge.results else 3
+    max_table_rows = max(4, panel_h - len(lines) - reserve_bot)
+
+    rows_rendered = 0
+    show_ranked_limit = max_table_rows - (1 if has_active_row else 0)
+    max_scroll = max(0, len(ranked) - max(1, show_ranked_limit - 1))
+    challenge.scroll_offset = max(0, min(challenge.scroll_offset, max_scroll))
+
+    if len(ranked) > show_ranked_limit and show_ranked_limit >= 2:
+        win_sz = show_ranked_limit - 1
+        start_i = challenge.scroll_offset
+        visible_ranked = list(enumerate(ranked[start_i: start_i + win_sz], start_i + 1))
+        has_scroll_hint = True
+    else:
+        visible_ranked = list(enumerate(ranked[: max(0, show_ranked_limit)], 1))
+        has_scroll_hint = False
+
+    for r_i, res in visible_ranked:
         rc: RGB = (255, 225, 75) if r_i == 1 else ((210, 225, 245) if r_i == 2 else ((235, 165, 105) if r_i == 3 else (155, 190, 225)))
         t_str = f"{res.elapsed_s:5.2f}s" if res.solved else "  DNF "
         if compact:
@@ -1096,10 +2609,16 @@ def build_challenge_panel(
             row_s = f" {r_i:<2} {res.short_name[:12]:<12} {t_str}  {res.dead_ends:>3}  {res.path_len:>4}"
         st = BOLD if r_i == 1 else ""
         p_row(f"{st}{fg(rc)}{row_s[:inner_w]}{RESET}", min(len(row_s), inner_w))
+        rows_rendered += 1
 
-    # Currently running solver (if not yet recorded in results)
-    done_algos = {r.algo for r in challenge.results}
-    if cur_algo is not None and cur_algo not in done_algos and phase != "generating":
+    if has_scroll_hint:
+        end_i = visible_ranked[-1][0] if visible_ranked else 0
+        beg_i = visible_ranked[0][0] if visible_ranked else 0
+        more_r = f"   ↑↓ Ranks {beg_i}-{end_i} of {len(ranked)} ([↑↓] scroll)"
+        p_row(f"{fg((120, 150, 190))}{more_r[:inner_w]}", min(len(more_r), inner_w))
+        rows_rendered += 1
+
+    if has_active_row and cur_algo is not None:
         nm = SOLVER_SHORT[cur_algo]
         t_str = f"{challenge.active_elapsed:5.2f}s"
         if compact:
@@ -1107,17 +2626,26 @@ def build_challenge_panel(
         else:
             row_s = f" ▶  {nm[:12]:<12} {t_str}  {maze.dead_ends:>3}   ..."
         p_row(f"{BOLD}{fg((75, 245, 255))}{row_s[:inner_w]}{RESET}", min(len(row_s), inner_w))
+        rows_rendered += 1
 
-    # Remaining queued solvers
-    for algo in challenge.queue:
-        if algo in done_algos or (algo == cur_algo and phase != "generating"):
-            continue
-        nm = SOLVER_SHORT[algo]
-        if compact:
-            row_s = f" ·  {nm[:11]:<11}   --    --"
+    slots_left = max_table_rows - rows_rendered
+    if queued_algos and slots_left > 0:
+        if len(queued_algos) > slots_left and slots_left >= 2:
+            show_q = queued_algos[: slots_left - 1]
+            hidden_q = len(queued_algos) - len(show_q)
         else:
-            row_s = f" ·  {nm[:12]:<12}   --    --    --"
-        p_row(f"{fg((95, 110, 140))}{row_s[:inner_w]}", min(len(row_s), inner_w))
+            show_q = queued_algos[:slots_left]
+            hidden_q = len(queued_algos) - len(show_q)
+        for algo in show_q:
+            nm = SOLVER_SHORT[algo]
+            if compact:
+                row_s = f" ·  {nm[:11]:<11}   --    --"
+            else:
+                row_s = f" ·  {nm[:12]:<12}   --    --    --"
+            p_row(f"{fg((95, 110, 140))}{row_s[:inner_w]}", min(len(row_s), inner_w))
+        if hidden_q > 0 and len(lines) < panel_h - reserve_bot:
+            more_q = f" ·  +{hidden_q} more queued..."
+            p_row(f"{fg((95, 110, 140))}{more_q[:inner_w]}", min(len(more_q), inner_w))
 
     # Awards & Legend footer inside the panel
     if len(lines) < panel_h - 2:
@@ -1205,7 +2733,7 @@ def render_maze(
             sb_w = 0
 
     panel_lines: List[str] = []
-    panel_h = max(maze.gh, 20)
+    panel_h = max(maze.gh, min(rows - 2, len(SOLVER_KEYS) + 11))
     if challenge is not None and sb_w >= 30:
         panel_lines = build_challenge_panel(maze, challenge, phase, sb_w, min(max(15, rows - 2), panel_h))
 
@@ -1304,9 +2832,9 @@ def render_maze(
     if pick_mode is not None:
         foot = " [WASD/Arrows] Move Target  [Enter/Space] Place & Re-Solve  [Esc] Cancel"
     elif challenge is not None:
-        foot = " [x] Exit Challenge  [e] Move End  [s] Move Start  [1-4] Size  [c] Complexity  [f] Fast-Finish  [r] Re-Run  [n] New  [+/-] Speed  [m] Menu  [q] Quit"
+        foot = " [x] Exit  [↑↓] Scroll Ranks  [f] Skip 1  [F] Finish All  [e] End  [g] Gen  [r] Re-Run  [n] New  [+/-] Speed  [m] Menu  [q] Quit"
     else:
-        foot = " [x] Challenge Mode  [e] Move End  [s] Move Start  [1-4] Size  [c] Complexity  [a] Solver  [r] Re-Solve  [n] New  [f] Skip  [+/-] Speed  [m] Menu  [q] Quit"
+        foot = f" [x] Challenge({len(SOLVER_KEYS)})  [e] End  [g] Gen({len(GEN_KEYS)})  [a] Solver({len(SOLVER_KEYS)})  [1-4] Size  [c] Complex  [r] Re-Solve  [n] New  [m] Menu  [q] Quit"
     out.append(f"{bg((16, 22, 38))}{fg((155, 185, 220))}{foot[:cols].ljust(cols)}{RESET}")
     return "".join(out)
 
@@ -1322,17 +2850,17 @@ def render_menu(cfg: MazeConfig, cursor: int) -> str:
     out.append(f"{fg((60, 85, 130))}{'─' * cols}{RESET}\n")
 
     items = [
-        ("Mode",           "CHALLENGE (Race All 7 Solvers + Live Ranking!)" if cfg.challenge else "Single Solver"),
+        ("Mode",           f"CHALLENGE (Race All {len(SOLVER_KEYS)} Solvers + Live Ranking!)" if cfg.challenge else "Single Solver"),
         ("Maze Size",      f"{SIZE_LABELS[cfg.size]}  [{rw}×{rh}]"),
         ("Complexity",     COMPLEXITY_LABELS[cfg.complexity]),
         ("End Location",   END_LABELS.get(cfg.end_mode, f"Custom {cfg.custom_end}")),
-        ("Generator",      GEN_LABELS[cfg.gen_algo]),
-        ("Solver",         "ALL 7 SOLVERS (Challenge Mode)" if cfg.challenge else SOLVER_LABELS[cfg.solver_algo]),
+        (f"Generator ({len(GEN_KEYS)})", GEN_LABELS[cfg.gen_algo]),
+        (f"Solver ({len(SOLVER_KEYS)})", f"ALL {len(SOLVER_KEYS)} SOLVERS (Challenge Mode)" if cfg.challenge else SOLVER_LABELS[cfg.solver_algo]),
         ("Anim Speed",     f"{cfg.speed.upper()} ({int(SPEED_MAP[cfg.speed])} steps/s)"),
         ("Instant Carve",  "ON (Jump straight to solving)" if cfg.instant_gen else "OFF (Watch maze carve live)"),
         ("Auto-Loop",      "ON (Endless generate → solve)" if cfg.auto_loop else "OFF (Pause when solved)"),
         ("▶ START CHALLENGE" if cfg.challenge else "▶ GENERATE & SOLVE",
-         "Race all 7 solvers head-to-head with live side rankings!" if cfg.challenge else "Carve the maze and watch it solve!"),
+         f"Race all {len(SOLVER_KEYS)} solvers head-to-head with live side rankings!" if cfg.challenge else "Carve the maze and watch it solve!"),
     ]
 
     for idx, (label, val) in enumerate(items):
@@ -1480,7 +3008,7 @@ def parse_args() -> argparse.Namespace:
         description="True-color terminal maze generator & solver (green active path, red wrong turns).",
     )
     p.add_argument("-x", "--challenge", action="store_true",
-                   help="Challenge Mode: race all 7 solvers on the same maze with live times, dead ends & rankings.")
+                   help=f"Challenge Mode: race all {len(SOLVER_KEYS)} solvers on the same maze with live times, dead ends & rankings.")
     p.add_argument("--quick", action="store_true", help="Skip the setup menu and start generating immediately.")
     p.add_argument("-s", "--size", choices=("small", "medium", "big", "large", "full"), default="medium",
                    help="Maze size: small, medium (default), big/large, or full (fills window).")
@@ -1489,9 +3017,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("-e", "--end", default="corner",
                    help="End goal location: corner, center, farthest, top-right, bottom-left, random, or X,Y.")
     p.add_argument("-g", "--gen", choices=GEN_KEYS, default="dfs",
-                   help="Generation algorithm: dfs (default), prim, growing, hunt, kruskal, division.")
+                   help=f"Generation algorithm ({len(GEN_KEYS)} available): {', '.join(GEN_KEYS)}.")
     p.add_argument("-a", "--solver", choices=SOLVER_KEYS, default="dfs",
-                   help="Solving algorithm: dfs (default), astar, greedy, bfs, bi_bfs, wall, tremaux.")
+                   help=f"Solving algorithm ({len(SOLVER_KEYS)} available): {', '.join(SOLVER_KEYS)}.")
+    p.add_argument("--list", action="store_true", help="List all 14 generators and 14 solvers and exit.")
     p.add_argument("--speed", choices=SPEED_KEYS, default="normal", help="Animation speed (default: normal).")
     p.add_argument("--instant-gen", action="store_true", help="Skip generation animation and jump straight to solving.")
     p.add_argument("--loop", action="store_true", help="Automatically generate and solve new mazes endlessly.")
@@ -1501,6 +3030,15 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
+    if args.list:
+        print(f"Maze Generators ({len(GEN_ALGOS)}):")
+        for i, (k, desc) in enumerate(GEN_ALGOS, 1):
+            print(f"  [{i:>2}] {k:<12} — {desc}")
+        print(f"\nMaze Solvers ({len(SOLVER_ALGOS)}):")
+        for i, (k, short, desc) in enumerate(SOLVER_ALGOS, 1):
+            print(f"  [{i:>2}] {k:<13} ({short:<12}) — {desc}")
+        return 0
+
     end_mode, custom_end = parse_end_arg(args.end)
     size_norm = "big" if args.size == "large" else args.size
 
@@ -1531,11 +3069,13 @@ def main() -> int:
                 for _ in solve_maze_steps(m, algo):
                     pass
                 dt_s = time.perf_counter() - t0
-                assert m.solved and len(m.solution_path) >= 2 and m.solution_path[-1] == m.end
+                if algo not in ("random_mouse", "wall", "left_wall", "pledge"):
+                    assert m.solved and len(m.solution_path) >= 2 and m.solution_path[-1] == m.end
                 ch.results.append(ChallengeResult(algo, SOLVER_SHORT[algo], dt_s, m.dead_ends, m.wrong_cells, m.solve_steps, len(m.solution_path), m.solved))
             ch.current_idx = len(ch.queue)
             for i, r in enumerate(ch.ranked(), 1):
-                print(f"  #{i} {r.short_name:<12} time={r.elapsed_s*1000:6.2f}ms  DE={r.dead_ends:>3}  steps={r.steps:>4}  path={r.path_len}")
+                st = f"{r.elapsed_s*1000:6.2f}ms" if r.solved else "   DNF  "
+                print(f"  #{i:>2} {r.short_name:<12} time={st}  DE={r.dead_ends:>3}  steps={r.steps:>4}  path={r.path_len}")
             return 0
         for _ in solve_maze_steps(m, cfg.solver_algo):
             pass
@@ -1563,7 +3103,7 @@ def main() -> int:
     old_termios = None
     is_tty = sys.stdout.isatty()
 
-    speed_mults = [0.25, 0.5, 1.0, 2.0, 4.0, 8.0]
+    speed_mults = [0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0]
     speed_idx = 2
 
     try:
@@ -1841,8 +3381,32 @@ def main() -> int:
                 elif key in ("r", "R"):
                     if maze is not None and phase != "generating":
                         restart_solve()
-                elif key in ("f", "F"):
+                elif key == "f":
                     finish_phase_now()
+                elif key == "F":
+                    # Shift+F: fast-complete the entire remaining Challenge immediately!
+                    if challenge is not None and maze is not None:
+                        if phase == "generating":
+                            finish_phase_now()
+                        while not challenge.done:
+                            if challenge.hold_until is not None:
+                                challenge.current_idx += 1
+                                begin_challenge_solver()
+                            if stepper is not None:
+                                for _ in stepper:
+                                    pass
+                                record_challenge_finish(fast_skipped=True)
+                        # Display the #1 winner's green/red solution path on the maze!
+                        ranked_w = challenge.ranked()
+                        if ranked_w:
+                            for _ in solve_maze_steps(maze, ranked_w[0].algo):
+                                pass
+                    else:
+                        finish_phase_now()
+                elif key in ("UP", "k", "K") and challenge is not None:
+                    challenge.scroll_offset = max(0, challenge.scroll_offset - 1)
+                elif key in ("DOWN", "j", "J") and challenge is not None:
+                    challenge.scroll_offset += 1
                 elif key in (" ", "p", "P"):
                     paused = not paused
                 elif key in ("+", "=", "]"):
@@ -1855,6 +3419,10 @@ def main() -> int:
                     break
                 elif key in ("c", "C"):
                     cfg.complexity = COMPLEXITY_KEYS[(COMPLEXITY_KEYS.index(cfg.complexity) + 1) % len(COMPLEXITY_KEYS)]
+                    start_new_maze()
+                    break
+                elif key in ("g", "G"):
+                    cfg.gen_algo = GEN_KEYS[(GEN_KEYS.index(cfg.gen_algo) + 1) % len(GEN_KEYS)]
                     start_new_maze()
                     break
                 elif key in ("a", "A") and not cfg.challenge:
