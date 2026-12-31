@@ -308,7 +308,7 @@ _BLUEPRINT_WALLS: Tuple[str, ...] = (
 @dataclass
 class MazeConfig:
     mode: str = "single"            # single, challenge, play, race
-    challenge_pack: str = "all"     # all, flood, smart, classic
+    challenge_pack: str = "all"     # all, elite, flood, smart, classic
     size: str = "medium"            # small, medium, big, full
     complexity: str = "medium"      # simple, medium, complex, extreme
     end_mode: str = "corner"        # corner, center, farthest, top-right, bottom-left, random, custom
@@ -319,12 +319,218 @@ class MazeConfig:
     theme: str = "cyber"            # cyber, matrix, amber, nord, vapor
     blueprint_walls: bool = False   # False = Solid blocks, True = Neon Blueprint lines
     show_info: bool = True          # Live right-hand solver logic & telemetry panel
+    speed_run: bool = True          # Micromouse competition Start->Finish physics speed sprint
+    rank_by: str = "search"         # Challenge ranking: "search" (solve time) or "run" (MM speed run)
     instant_gen: bool = False
     auto_loop: bool = False
 
     @property
     def challenge(self) -> bool:
         return self.mode == "challenge"
+
+
+@dataclass
+class SpeedRunProfile:
+    """IEEE Micromouse physics trajectory along a solved Start -> Finish path."""
+    path: List[Pos]
+    cell_speeds: List[float]
+    cell_times: List[float]
+    cell_states: List[str]
+    total_time_s: float
+    peak_speed: float
+    avg_speed: float
+    turns_90: int
+    diagonals: int
+    longest_straight: int
+    total_dist_m: float
+
+
+@dataclass
+class SpeedRunState:
+    """Live animation state for the Micromouse Start -> Finish speed sprint."""
+    profile: SpeedRunProfile
+    sim_time: float = 0.0
+    cell_idx: int = 0
+    trail_speeds: Dict[Pos, float] = None  # type: ignore[assignment]
+    done: bool = False
+
+    def __post_init__(self) -> None:
+        if self.trail_speeds is None:
+            self.trail_speeds = {}
+        if self.profile.path:
+            self.trail_speeds[self.profile.path[0]] = self.profile.cell_speeds[0]
+
+    @property
+    def pos(self) -> Pos:
+        return self.profile.path[min(self.cell_idx, len(self.profile.path) - 1)]
+
+    @property
+    def current_speed(self) -> float:
+        return self.profile.cell_speeds[min(self.cell_idx, len(self.profile.cell_speeds) - 1)]
+
+    @property
+    def current_state(self) -> str:
+        return self.profile.cell_states[min(self.cell_idx, len(self.profile.cell_states) - 1)]
+
+
+# IEEE Micromouse competition physics constants (18 cm room pitch = 2 grid steps of 9 cm)
+MM_CELL_M = 0.09
+MM_DIAG_M = MM_CELL_M * math.sqrt(0.5)
+MM_V_MAX = 4.60        # Top straightaway speed (m/s)
+MM_V_DIAG = 2.85       # 45-degree diagonal slalom speed (m/s)
+MM_V_TURN = 0.95       # Sharp 90-degree cornering speed (m/s)
+MM_V_UTURN = 0.35      # 180-degree reversal speed (m/s)
+MM_A_ACCEL = 7.20      # Launch acceleration (m/s^2)
+MM_A_BRAKE = 9.00      # Braking deceleration (m/s^2)
+MM_TURN_DWELL = 0.032  # Rotational settle time on sharp 90-deg turns (s)
+
+
+def compute_speed_run_profile(path: List[Pos]) -> SpeedRunProfile:
+    """Compute optimal forward-backward Micromouse velocity & lap-time profile along a path."""
+    n = len(path)
+    if n < 2:
+        return SpeedRunProfile(
+            path=list(path),
+            cell_speeds=[0.0] * n,
+            cell_times=[0.0] * n,
+            cell_states=["FINISH"] * n,
+            total_time_s=0.0,
+            peak_speed=0.0,
+            avg_speed=0.0,
+            turns_90=0,
+            diagonals=0,
+            longest_straight=0,
+            total_dist_m=0.0,
+        )
+
+    # Compute per-step direction vectors and turn cross products
+    step_dirs: List[Pos] = [(path[i + 1][0] - path[i][0], path[i + 1][1] - path[i][1]) for i in range(n - 1)]
+    crosses: List[int] = [0] * n
+    is_uturn: List[bool] = [False] * n
+    turn_indices: List[int] = []
+    for i in range(1, n - 1):
+        dx1, dy1 = step_dirs[i - 1]
+        dx2, dy2 = step_dirs[i]
+        crosses[i] = dx1 * dy2 - dy1 * dx2
+        if dx1 == -dx2 and dy1 == -dy2:
+            is_uturn[i] = True
+        elif crosses[i] != 0:
+            turn_indices.append(i)
+
+    # Classify each turn: 45-deg alternating diagonal slalom (opposite turns 1..2 grid cells apart) vs sharp 90-deg!
+    is_diag: List[bool] = [False] * n
+    is_sharp_turn: List[bool] = [False] * n
+    for k, idx in enumerate(turn_indices):
+        prev_alt = (
+            k > 0
+            and (idx - turn_indices[k - 1]) <= 2
+            and crosses[idx] * crosses[turn_indices[k - 1]] < 0
+        )
+        next_alt = (
+            k + 1 < len(turn_indices)
+            and (turn_indices[k + 1] - idx) <= 2
+            and crosses[idx] * crosses[turn_indices[k + 1]] < 0
+        )
+        if prev_alt or next_alt:
+            is_diag[idx] = True
+            # Also mark the 1-cell bridge between alternating turns as part of the 45-deg diagonal run
+            if prev_alt and (idx - turn_indices[k - 1]) == 2:
+                is_diag[idx - 1] = True
+        else:
+            is_sharp_turn[idx] = True
+
+    # Effective physical distances and per-cell speed ceilings
+    ds: List[float] = [0.0] * n
+    v_cap: List[float] = [MM_V_MAX] * n
+    v_cap[0] = 0.0  # Standing start
+    for i in range(1, n):
+        # Diagonal staircase step covers 45-deg chord (~12.7 cm instead of 18 cm)
+        ds[i] = MM_DIAG_M if (is_diag[i] or is_diag[i - 1]) else MM_CELL_M
+        if i < n - 1:
+            if is_uturn[i]:
+                v_cap[i] = MM_V_UTURN
+            elif is_sharp_turn[i]:
+                v_cap[i] = MM_V_TURN
+            elif is_diag[i]:
+                v_cap[i] = MM_V_DIAG
+            else:
+                v_cap[i] = MM_V_MAX
+    v_cap[-1] = min(MM_V_MAX, 2.20)  # Flying finish gate deceleration cap
+
+    # 1. Forward pass: motor acceleration limit
+    v: List[float] = [0.0] * n
+    for i in range(1, n):
+        v[i] = min(v_cap[i], math.sqrt(v[i - 1] * v[i - 1] + 2.0 * MM_A_ACCEL * ds[i]))
+
+    # 2. Backward pass: braking distance limit so mouse brakes BEFORE every corner
+    for i in range(n - 2, 0, -1):
+        v_brake = math.sqrt(v[i + 1] * v[i + 1] + 2.0 * MM_A_BRAKE * ds[i + 1])
+        if v_brake < v[i]:
+            v[i] = v_brake
+
+    # 3. Integrate exact lap time & classify live telemetry states
+    times: List[float] = [0.0] * n
+    states: List[str] = ["START"] * n
+    total_dist = 0.0
+    for i in range(1, n):
+        total_dist += ds[i]
+        v_avg_seg = max(0.30, 0.5 * (v[i - 1] + v[i]))
+        seg_dt = (ds[i] / v_avg_seg) + (MM_TURN_DWELL if is_sharp_turn[i] else 0.0)
+        times[i] = times[i - 1] + seg_dt
+        if i == n - 1:
+            states[i] = "FINISH"
+        elif is_uturn[i]:
+            states[i] = "U-TURN"
+        elif is_sharp_turn[i]:
+            states[i] = "90° TURN"
+        elif is_diag[i]:
+            states[i] = "45° DIAG"
+        elif v[i] >= 3.85:
+            states[i] = "MAX SPD"
+        elif i + 1 < n and v[i + 1] < v[i] - 0.12:
+            states[i] = "BRAKE"
+        else:
+            states[i] = "ACCEL"
+
+    # Compute longest uninterrupted straightaway
+    cur_str = 0
+    max_str = 0
+    for i in range(1, n - 1):
+        if crosses[i] == 0 and not is_uturn[i]:
+            cur_str += 1
+            if cur_str > max_str:
+                max_str = cur_str
+        else:
+            cur_str = 0
+
+    tot_t = times[-1]
+    peak_v = max(v) if v else 0.0
+    avg_v = (total_dist / tot_t) if tot_t > 1e-6 else 0.0
+    return SpeedRunProfile(
+        path=list(path),
+        cell_speeds=v,
+        cell_times=times,
+        cell_states=states,
+        total_time_s=tot_t,
+        peak_speed=peak_v,
+        avg_speed=avg_v,
+        turns_90=sum(1 for t in is_sharp_turn if t),
+        diagonals=sum(1 for d in is_diag if d),
+        longest_straight=max_str + 1 if max_str > 0 else 1,
+        total_dist_m=total_dist,
+    )
+
+
+def speed_to_color(v: float) -> RGB:
+    """Map Micromouse velocity (0..4.6 m/s) to a vivid telemetry heat color."""
+    if v <= 1.25:
+        t = max(0.0, min(1.0, v / 1.25))
+        return blend((45, 130, 255), (55, 230, 255), t)
+    if v <= 2.85:
+        t = max(0.0, min(1.0, (v - 1.25) / 1.60))
+        return blend((55, 230, 255), (95, 255, 140), t)
+    t = max(0.0, min(1.0, (v - 2.85) / 1.75))
+    return blend((95, 255, 140), (255, 225, 65), t)
 
 
 @dataclass
@@ -337,6 +543,10 @@ class ChallengeResult:
     steps: int
     path_len: int
     solved: bool
+    run_time_s: float = 0.0
+    peak_speed: float = 0.0
+    turns_90: int = 0
+    diagonals: int = 0
 
 
 @dataclass
@@ -350,6 +560,7 @@ class ChallengeState:
     selected_rank: int = 0          # Highlighted rank (0-indexed) for post-race Enter replay!
     last_finished_algo: Optional[str] = None
     inspecting_algo: Optional[str] = None
+    rank_by: str = "search"         # "search" (solve time) or "run" (MM Start->Finish speed run)
 
     def __post_init__(self) -> None:
         if self.results is None:
@@ -366,6 +577,11 @@ class ChallengeState:
         return None
 
     def ranked(self) -> List[ChallengeResult]:
+        if self.rank_by == "run":
+            return sorted(
+                self.results,
+                key=lambda r: (not r.solved, r.run_time_s if r.run_time_s > 0 else 1e9, r.turns_90, r.elapsed_s),
+            )
         return sorted(self.results, key=lambda r: (not r.solved, r.elapsed_s, r.dead_ends, r.steps))
 
 
@@ -429,6 +645,7 @@ class Maze:
         self.flash_red: Dict[Pos, int] = {}      # Recent wrong cells flashing bright red
         self.flash_green: Dict[Pos, int] = {}    # Recent forward cells flashing bright green
         self.solution_path: List[Pos] = []
+        self.speed_profile: Optional[SpeedRunProfile] = None
 
         # Live stats
         self.gen_steps = 0
@@ -448,11 +665,27 @@ class Maze:
         self.flash_red.clear()
         self.flash_green.clear()
         self.solution_path.clear()
+        self.speed_profile = None
         self.solve_steps = 0
         self.wrong_cells = 0
         self.dead_ends = 0
         self.backtracks = 0
         self.solved = False
+
+    def loop_count(self) -> int:
+        """Exact cyclomatic loop count (0 = single-path tree, >0 = multipath maze)."""
+        verts = 0
+        deg_sum = 0
+        for y in range(1, self.gh - 1):
+            row = self.grid[y]
+            for x in range(1, self.gw - 1):
+                if row[x] != WALL:
+                    verts += 1
+                    if row[x + 1] != WALL:
+                        deg_sum += 1
+                    if self.grid[y + 1][x] != WALL:
+                        deg_sum += 1
+        return max(0, deg_sum - verts + 1)
 
     def room_to_grid(self, rx: int, ry: int) -> Pos:
         return (rx * 2 + 1, ry * 2 + 1)
@@ -1131,6 +1364,7 @@ def _finalize_solution(maze: Maze, path: List[Pos]) -> Generator[None, None, Non
             if maze.grid[y][x] == GREEN and (x, y) not in sol_set:
                 maze.mark_red((x, y))
     maze.solution_path = list(path)
+    maze.speed_profile = compute_speed_run_profile(maze.solution_path)
     for p in path:
         maze.grid[p[1]][p[0]] = SOLUTION
         maze.flash_green[p] = 5
@@ -3355,8 +3589,9 @@ def build_info_panel(
     theme: ThemeDef,
     human: Optional[HumanPlayState] = None,
     solve_elapsed: float = 0.0,
+    speed_run: Optional[SpeedRunState] = None,
 ) -> List[str]:
-    """Render the live right-hand Solver Logic & Telemetry explainer panel."""
+    """Render the live right-hand Solver Logic, Micromouse Speed-Run & Telemetry panel."""
     inner_w = panel_w - 2
     border_c = theme.border
     p_bg = theme.panel_bg
@@ -3386,7 +3621,8 @@ def build_info_panel(
         p_row(f"{BOLD}{fg((85, 245, 255))}{hdr}{' ' * gap}{fg((255, 215, 90))}{tag}{RESET}", min(inner_w, len(hdr) + gap + len(tag)))
         p_row(f"{fg((55, 75, 115))}{'─' * inner_w}{RESET}", inner_w)
         p_row(f"{BOLD}{fg((95, 250, 175))} HOW IT WORKS{RESET}", 13)
-        for wl in textwrap.wrap(logic_txt, width=max(16, inner_w - 2)):
+        max_logic_rows = 4 if panel_h >= 24 else 3
+        for wl in textwrap.wrap(logic_txt, width=max(16, inner_w - 2))[:max_logic_rows]:
             if len(lines) < panel_h - 6:
                 p_row(f" {fg((205, 222, 242))}{wl}", len(wl) + 1)
 
@@ -3403,14 +3639,45 @@ def build_info_panel(
             sol_len = len(maze.solution_path)
             visited_tot = max(1, sol_len + maze.wrong_cells)
             eff = f"{int(100 * sol_len / visited_tot)}%" if maze.solved else "--"
-            t_s = f" Time: {solve_elapsed:5.2f}s   Steps: {maze.solve_steps}"
-            d_s = f" Dead Ends: {maze.dead_ends:<3}  Red Cells: {maze.wrong_cells}"
-            e_s = f" Path: {sol_len if maze.solved else '--':<5}   Efficiency: {eff}"
+            t_s = f" Search: {solve_elapsed:5.2f}s  Steps: {maze.solve_steps}"
+            d_s = f" Dead Ends: {maze.dead_ends:<3}  Red: {maze.wrong_cells}"
+            e_s = f" Path: {sol_len if maze.solved else '--':<4}  Eff: {eff:<4} Loops:{maze.loop_count()}"
             p_row(f"{fg((220, 232, 245))}{t_s[:inner_w]}", min(len(t_s), inner_w))
             if len(lines) < panel_h - 2:
                 p_row(f"{fg((255, 145, 155))}{d_s[:inner_w]}", min(len(d_s), inner_w))
             if len(lines) < panel_h - 2:
                 p_row(f"{fg((110, 245, 175))}{e_s[:inner_w]}", min(len(e_s), inner_w))
+
+    # Micromouse Competition Speed-Run Telemetry Box!
+    prof = speed_run.profile if speed_run is not None else maze.speed_profile
+    if prof is not None and prof.total_time_s > 0.0 and len(lines) < panel_h - 4:
+        p_row(f"{fg((55, 75, 115))}{'─' * inner_w}{RESET}", inner_w)
+        if phase == "speedrun" and speed_run is not None:
+            v_now = speed_run.current_speed
+            st_now = speed_run.current_state
+            hdr_mm = f" MM SPEED RUN  [{st_now}]"
+            p_row(f"{BOLD}{fg((255, 220, 65))}{hdr_mm[:inner_w]}{RESET}", min(len(hdr_mm), inner_w))
+            bar_w = max(8, inner_w - 14)
+            fill_n = int(round(min(1.0, v_now / MM_V_MAX) * bar_w))
+            v_col = speed_to_color(v_now)
+            sp_txt = f" {v_now:4.2f}m/s"
+            p_row(
+                f" {fg(v_col)}{'█' * fill_n}{fg((55, 70, 95))}{'░' * (bar_w - fill_n)}{BOLD}{fg((255, 245, 195))}{sp_txt}{RESET}",
+                1 + bar_w + len(sp_txt),
+            )
+            if len(lines) < panel_h - 2:
+                clk = f" Run: {min(speed_run.sim_time, prof.total_time_s):5.2f}s / {prof.total_time_s:4.2f}s  Pk:{prof.peak_speed:3.1f}"
+                p_row(f"{fg((220, 232, 245))}{clk[:inner_w]}", min(len(clk), inner_w))
+        else:
+            p_row(f"{BOLD}{fg((255, 220, 65))} MM SPEED RUN (18cm cells){RESET}", 27)
+            r1 = f" Time: {prof.total_time_s:5.2f}s  Peak: {prof.peak_speed:4.2f}m/s"
+            r2 = f" Avg:  {prof.avg_speed:4.2f}m/s  Dist: {prof.total_dist_m:4.1f}m"
+            r3 = f" 90°:{prof.turns_90:<3} 45°:{prof.diagonals:<3} Str:{prof.longest_straight}"
+            p_row(f"{BOLD}{fg((110, 250, 175))}{r1[:inner_w]}{RESET}", min(len(r1), inner_w))
+            if len(lines) < panel_h - 2:
+                p_row(f"{fg((180, 225, 250))}{r2[:inner_w]}", min(len(r2), inner_w))
+            if len(lines) < panel_h - 2:
+                p_row(f"{fg((235, 200, 120))}{r3[:inner_w]}", min(len(r3), inner_w))
 
     # Map & Color Legend
     if len(lines) < panel_h - 4:
@@ -3418,13 +3685,10 @@ def build_info_panel(
         g_line = f" Gen: {cfg.gen_algo.upper()} ({cfg.complexity})"
         p_row(f"{fg((165, 195, 228))}{g_line[:inner_w]}", min(len(g_line), inner_w))
     if len(lines) < panel_h - 3:
-        leg1 = " ■ Green = Active / Winning Path"
-        p_row(f"{fg(theme.green)}{leg1[:inner_w]}", min(len(leg1), inner_w))
-    if len(lines) < panel_h - 2:
-        leg2 = " ■ Red   = Dead End / Wrong Turn"
-        p_row(f"{fg(theme.red_fl)}{leg2[:inner_w]}", min(len(leg2), inner_w))
+        leg1 = " ■ Gold=Fast ■ Cyan=Brake ■ Red=Trap"
+        p_row(f"{fg((255, 215, 85))}{leg1[:inner_w]}", min(len(leg1), inner_w))
     if len(lines) < panel_h - 1:
-        leg3 = " [a] Pick 36 Solvers  [i] Hide Info"
+        leg3 = " [a] Solvers [v] SpeedRun [i] Info"
         p_row(f"{fg((120, 145, 180))}{leg3[:inner_w]}", min(len(leg3), inner_w))
 
     while len(lines) < panel_h - 1:
@@ -3441,8 +3705,9 @@ def build_challenge_panel(
     panel_w: int,
     panel_h: int,
     theme: ThemeDef,
+    speed_run: Optional[SpeedRunState] = None,
 ) -> List[str]:
-    """Render the live right-hand Challenge Mode ranking, progress bar, live solver logic & replay."""
+    """Render the live right-hand Challenge Mode ranking, MM Speed-Run times, live solver logic & replay."""
     inner_w = panel_w - 2
     border_c = theme.border
     p_bg = theme.panel_bg
@@ -3471,6 +3736,15 @@ def build_challenge_panel(
     if phase == "generating":
         a_txt = " Carving shared maze..."
         p_row(f"{fg((85, 235, 255))}{a_txt[:inner_w]}", min(len(a_txt), inner_w))
+    elif phase == "speedrun" and speed_run is not None:
+        active_nm = SOLVER_SHORT.get(challenge.inspecting_algo or cur_algo or "", "Mouse")
+        explain_algo = challenge.inspecting_algo or cur_algo
+        v_now = speed_run.current_speed
+        st_now = speed_run.current_state
+        l1 = f" ▶ SPRINT {active_nm} [{st_now}]"
+        p_row(f"{BOLD}{fg((255, 220, 65))}{l1[:inner_w]}{RESET}", min(len(l1), inner_w))
+        l2 = f"   {v_now:4.2f}m/s │ {min(speed_run.sim_time, speed_run.profile.total_time_s):4.2f}s/{speed_run.profile.total_time_s:4.2f}s │ 90°:{speed_run.profile.turns_90}"
+        p_row(f"{fg(speed_to_color(v_now))}{l2[:inner_w]}", min(len(l2), inner_w))
     elif cur_algo is not None and not challenge.done:
         explain_algo = cur_algo
         name = SOLVER_SHORT[cur_algo]
@@ -3491,7 +3765,10 @@ def build_challenge_panel(
             else:
                 l1 = f" ★ WINNER: {champ.short_name}"
                 p_row(f"{BOLD}{fg((255, 225, 75))}{l1[:inner_w]}{RESET}", min(len(l1), inner_w))
-            l2 = f"   #1 {champ.short_name} {champ.elapsed_s:.2f}s │ {champ.dead_ends} DE"
+            if challenge.rank_by == "run":
+                l2 = f"   #1 {champ.short_name} Run:{champ.run_time_s:.2f}s ({champ.peak_speed:.1f}m/s)"
+            else:
+                l2 = f"   #1 {champ.short_name} {champ.elapsed_s:.2f}s │ Run:{champ.run_time_s:.2f}s"
             p_row(f"{fg((110, 250, 170))}{l2[:inner_w]}", min(len(l2), inner_w))
 
     # Live Logic Explanation of the Running (or Highlighted) Solver!
@@ -3500,7 +3777,7 @@ def build_challenge_panel(
         if challenge.done:
             hl = f" ✦ {SOLVER_SHORT[explain_algo]} [{cat_e}]"
             p_row(f"{BOLD}{fg((95, 250, 175))}{hl[:inner_w]}{RESET}", min(len(hl), inner_w))
-        max_logic_lines = 3 if panel_h >= 24 else 2
+        max_logic_lines = 3 if panel_h >= 25 else 2
         wrapped = textwrap.wrap(logic_txt, width=max(16, inner_w - 2))[:max_logic_lines]
         for wl in wrapped:
             p_row(f" {fg((175, 205, 232))}{wl}", len(wl) + 1)
@@ -3508,8 +3785,12 @@ def build_challenge_panel(
     p_row(f"{fg((55, 75, 115))}{'─' * inner_w}{RESET}", inner_w)
 
     compact = inner_w < 36
-    hdr = " #  SOLVER       TIME   DE" if compact else " #  SOLVER        TIME    DE  PATH"
-    p_row(f"{BOLD}{fg((120, 215, 255))}{hdr[:inner_w]}{RESET}", min(len(hdr), inner_w))
+    by_run = (challenge.rank_by == "run")
+    if compact:
+        hdr = " #  SOLVER      MMRUN  TRN" if by_run else " #  SOLVER      SRCH   DE"
+    else:
+        hdr = " #  SOLVER      MMRUN* SRCH   DE" if by_run else " #  SOLVER      SRCH*  MMRUN  DE"
+    p_row(f"{BOLD}{fg((255, 220, 75) if by_run else (120, 215, 255))}{hdr[:inner_w]}{RESET}", min(len(hdr), inner_w))
 
     ranked = ranked_all
     done_algos = {r.algo for r in challenge.results}
@@ -3544,11 +3825,18 @@ def build_challenge_panel(
         is_new = (not challenge.done and res.algo == challenge.last_finished_algo)
         rc: RGB = (255, 225, 75) if r_i == 1 else ((210, 225, 245) if r_i == 2 else ((235, 165, 105) if r_i == 3 else (155, 190, 225)))
         t_str = f"{res.elapsed_s:5.2f}s" if res.solved else "  DNF "
+        rt_str = f"{res.run_time_s:5.2f}s" if (res.solved and res.run_time_s > 0) else "   -- "
         mark = "▶" if is_sel_done else ("*" if is_new else " ")
         if compact:
-            row_s = f"{mark}{r_i:<2} {res.short_name[:11]:<11} {t_str} {res.dead_ends:>3}"
+            if by_run:
+                row_s = f"{mark}{r_i:<2} {res.short_name[:11]:<11} {rt_str} {res.turns_90:>3}"
+            else:
+                row_s = f"{mark}{r_i:<2} {res.short_name[:11]:<11} {t_str} {res.dead_ends:>3}"
         else:
-            row_s = f"{mark}{r_i:<2} {res.short_name[:12]:<12} {t_str}  {res.dead_ends:>3}  {res.path_len:>4}"
+            if by_run:
+                row_s = f"{mark}{r_i:<2} {res.short_name[:11]:<11} {rt_str} {t_str} {res.dead_ends:>3}"
+            else:
+                row_s = f"{mark}{r_i:<2} {res.short_name[:11]:<11} {t_str} {rt_str} {res.dead_ends:>3}"
         if is_sel_done:
             p_row(f"{bg((36, 78, 122))}{BOLD}{fg((255, 255, 255))}{row_s[:inner_w]:<{inner_w}}{RESET}", inner_w)
         else:
@@ -3559,19 +3847,23 @@ def build_challenge_panel(
     if has_scroll_hint:
         end_i = visible_ranked[-1][0] if visible_ranked else 0
         beg_i = visible_ranked[0][0] if visible_ranked else 0
-        hint_s = f" ↑↓ {beg_i}-{end_i}/{len(ranked)} " + ("[Enter] Replay" if challenge.done else "([↑↓] scroll)")
+        hint_s = f" ↑↓ {beg_i}-{end_i}/{len(ranked)} " + ("[Enter] Sprint" if challenge.done else "([o] Rank)")
         p_row(f"{fg((120, 155, 195))}{hint_s[:inner_w]}", min(len(hint_s), inner_w))
         rows_rendered += 1
     elif challenge.done and ranked and len(lines) < panel_h - reserve_bot:
-        hint_s = " [↑↓] Select  [Enter] Replay Map"
+        hint_s = " [↑↓] Pick [Enter] Replay [o] Rank"
         p_row(f"{fg((120, 155, 195))}{hint_s[:inner_w]}", min(len(hint_s), inner_w))
         rows_rendered += 1
 
     if has_active_row and cur_algo is not None:
         nm = SOLVER_SHORT[cur_algo]
         t_str = f"{challenge.active_elapsed:5.2f}s"
-        row_s = f" ▶  {nm[:11]:<11} {t_str} {maze.dead_ends:>3}" if compact else f" ▶  {nm[:12]:<12} {t_str}  {maze.dead_ends:>3}   ..."
-        p_row(f"{BOLD}{fg((75, 245, 255))}{row_s[:inner_w]}{RESET}", min(len(row_s), inner_w))
+        rt_cur = f"{speed_run.sim_time:5.2f}s" if (phase == "speedrun" and speed_run is not None) else "  ... "
+        if compact:
+            row_s = f" ▶  {nm[:11]:<11} {rt_cur if by_run else t_str} {maze.dead_ends:>3}"
+        else:
+            row_s = f" ▶  {nm[:11]:<11} {rt_cur if by_run else t_str} {t_str if by_run else rt_cur} {maze.dead_ends:>3}"
+        p_row(f"{BOLD}{fg((255, 220, 65) if phase == 'speedrun' else (75, 245, 255))}{row_s[:inner_w]}{RESET}", min(len(row_s), inner_w))
         rows_rendered += 1
 
     slots_left = max_table_rows - rows_rendered
@@ -3584,30 +3876,33 @@ def build_challenge_panel(
             hidden_q = len(queued_algos) - len(show_q)
         for algo in show_q:
             nm = SOLVER_SHORT[algo]
-            row_s = f" ·  {nm[:11]:<11}   --    --" if compact else f" ·  {nm[:12]:<12}   --    --    --"
+            row_s = f" ·  {nm[:11]:<11}   --    --" if compact else f" ·  {nm[:11]:<11}   --     --    --"
             p_row(f"{fg((95, 110, 140))}{row_s[:inner_w]}", min(len(row_s), inner_w))
         if hidden_q > 0 and len(lines) < panel_h - reserve_bot:
             more_q = f" ·  +{hidden_q} more queued..."
             p_row(f"{fg((95, 110, 140))}{more_q[:inner_w]}", min(len(more_q), inner_w))
 
-    # Awards footer
+    # Awards & Ranking Mode footer
     if len(lines) < panel_h - 2:
         p_row(f"{fg((55, 75, 115))}{'─' * inner_w}{RESET}", inner_w)
         if challenge.results:
             solved_res = [r for r in challenge.results if r.solved] or challenge.results
+            fast_run = min(solved_res, key=lambda r: (r.run_time_s if r.run_time_s > 0 else 1e9, r.turns_90))
             cleanest = min(solved_res, key=lambda r: (r.dead_ends, r.wrong_cells))
-            most_de = max(challenge.results, key=lambda r: (r.dead_ends, r.wrong_cells))
-            c1 = f" Cleanest: {cleanest.short_name} ({cleanest.dead_ends} DE)"
-            p_row(f"{fg((85, 245, 155))}{c1[:inner_w]}", min(len(c1), inner_w))
-            if len(challenge.results) >= 2 and len(lines) < panel_h - 1:
-                c2 = f" Most Traps: {most_de.short_name} ({most_de.dead_ends} DE)"
-                p_row(f"{fg((255, 110, 125))}{c2[:inner_w]}", min(len(c2), inner_w))
+            c1 = f" Fastest Run: {fast_run.short_name} ({fast_run.run_time_s:.2f}s)"
+            p_row(f"{fg((255, 220, 75))}{c1[:inner_w]}", min(len(c1), inner_w))
+            if len(lines) < panel_h - 1:
+                c2 = f" Cleanest: {cleanest.short_name} ({cleanest.dead_ends} DE)"
+                p_row(f"{fg((85, 245, 155))}{c2[:inner_w]}", min(len(c2), inner_w))
         else:
-            hint = " Ranked by Time, then Dead Ends"
+            loops = maze.loop_count()
+            m_tag = f"Multipath ({loops} loops)" if loops > 0 else "Tree (1 path)"
+            hint = f" Map: {m_tag}  [o] Flip Rank"
             p_row(f"{fg((130, 160, 195))}{hint[:inner_w]}", min(len(hint), inner_w))
         if len(lines) < panel_h - 1:
-            leg = " DE = Dead Ends Hit (Red Traps)"
-            p_row(f"{fg((130, 150, 180))}{leg[:inner_w]}", min(len(leg), inner_w))
+            rk_lbl = "MM SPEED RUN" if by_run else "SEARCH TIME"
+            leg = f" Sort: {rk_lbl} ([o] Switch)"
+            p_row(f"{fg((130, 155, 195))}{leg[:inner_w]}", min(len(leg), inner_w))
 
     while len(lines) < panel_h - 1:
         p_row("", 0)
@@ -3672,6 +3967,7 @@ def render_maze(
     challenge: Optional[ChallengeState] = None,
     human: Optional[HumanPlayState] = None,
     solve_elapsed: float = 0.0,
+    speed_run: Optional[SpeedRunState] = None,
 ) -> str:
     cols, rows = get_term_size()
     theme = THEME_BY_KEY.get(cfg.theme, THEMES[0])
@@ -3690,6 +3986,14 @@ def render_maze(
     elif phase == "generating":
         phase_str = f"CARVING ({cfg.gen_algo.upper()})"
         pcol = (80, 235, 255)
+    elif phase == "speedrun" and speed_run is not None:
+        sr_algo = (challenge.inspecting_algo or challenge.current_algo) if challenge is not None else cfg.solver_algo
+        sr_name = SOLVER_SHORT.get(sr_algo or cfg.solver_algo, "Mouse")
+        phase_str = (
+            f"MM SPEED RUN ({sr_name}) │ {speed_run.current_speed:4.2f}m/s [{speed_run.current_state}] │ "
+            f"{min(speed_run.sim_time, speed_run.profile.total_time_s):4.2f}s"
+        )
+        pcol = (255, 225, 70)
     elif human is not None:
         if human.won_race == "YOU":
             eff = int(100 * human.optimal_len / max(1, len(human.path))) if human.optimal_len else 100
@@ -3707,7 +4011,13 @@ def render_maze(
     elif challenge is not None:
         if challenge.done:
             champ = challenge.ranked()[0] if challenge.results else None
-            phase_str = f"CHALLENGE DONE! #1 {champ.short_name} ({champ.elapsed_s:.2f}s, {champ.dead_ends} DE)" if champ else "CHALLENGE DONE!"
+            if champ:
+                if challenge.rank_by == "run":
+                    phase_str = f"CHALLENGE DONE! #1 {champ.short_name} (MM Run {champ.run_time_s:.2f}s · {champ.peak_speed:.1f}m/s)"
+                else:
+                    phase_str = f"CHALLENGE DONE! #1 {champ.short_name} ({champ.elapsed_s:.2f}s · Run {champ.run_time_s:.2f}s)"
+            else:
+                phase_str = "CHALLENGE DONE!"
             pcol = (255, 225, 75)
         else:
             cur_a = challenge.current_algo or cfg.solver_algo
@@ -3720,7 +4030,8 @@ def render_maze(
         sol_len = len(maze.solution_path)
         visited_tot = max(1, sol_len + maze.wrong_cells)
         eff = int(100 * sol_len / visited_tot)
-        phase_str = f"SOLVED! Path:{sol_len} │ DE:{maze.dead_ends} │ Wrong:{maze.wrong_cells} │ Eff:{eff}%"
+        mm_s = f" │ MM Run:{maze.speed_profile.total_time_s:.2f}s ({maze.speed_profile.peak_speed:.1f}m/s)" if maze.speed_profile else ""
+        phase_str = f"SOLVED! Path:{sol_len} │ DE:{maze.dead_ends} │ Eff:{eff}%{mm_s}"
         pcol = (95, 255, 165)
 
     meta = f" {cfg.size.upper()}({maze.rw}×{maze.rh}) │ {cfg.complexity.upper()} │ {theme.key.upper()} │ {speed_mult:.1f}x "
@@ -3743,11 +4054,11 @@ def render_maze(
     panel_lines: List[str] = []
     if sb_w >= 30:
         if challenge is not None:
-            panel_h = max(maze.gh, min(rows - 2, len(challenge.queue) + 14))
-            panel_lines = build_challenge_panel(maze, challenge, phase, sb_w, min(max(18, rows - 2), panel_h), theme)
+            panel_h = max(maze.gh, min(rows - 2, len(challenge.queue) + 16))
+            panel_lines = build_challenge_panel(maze, challenge, phase, sb_w, min(max(19, rows - 2), panel_h), theme, speed_run)
         elif cfg.show_info:
-            panel_h = max(maze.gh, min(rows - 2, 18))
-            panel_lines = build_info_panel(maze, cfg, phase, sb_w, min(max(15, rows - 2), panel_h), theme, human, solve_elapsed)
+            panel_h = max(maze.gh, min(rows - 2, 22))
+            panel_lines = build_info_panel(maze, cfg, phase, sb_w, min(max(17, rows - 2), panel_h), theme, human, solve_elapsed, speed_run)
 
     content_h = max(maze.gh, len(panel_lines))
     total_w = board_w + (1 + sb_w if panel_lines else 0)
@@ -3762,6 +4073,8 @@ def render_maze(
     start = maze.start
     end = maze.end
     tip = maze.active_tip
+    sr_pos = speed_run.pos if (speed_run is not None and phase == "speedrun") else None
+    sr_trail = speed_run.trail_speeds if (speed_run is not None and (phase == "speedrun" or speed_run.done)) else None
     human_pos = human.pos if human is not None else None
     human_trail = set(human.path) if (human is not None and cfg.mode == "race") else set()
     grid = maze.grid
@@ -3786,6 +4099,10 @@ def render_maze(
                     c_bg = (255, 215, 55) if pick_mode == "end" else (55, 235, 255)
                     c_fg = (12, 16, 28)
                     glyph = "◎ "
+                elif sr_pos is not None and pos == sr_pos:
+                    c_bg = (255, 248, 175)
+                    c_fg = (18, 12, 6)
+                    glyph = "◆ "
                 elif human_pos is not None and pos == human_pos and phase != "generating":
                     c_bg = (65, 245, 255)
                     c_fg = (10, 16, 28)
@@ -3829,6 +4146,11 @@ def render_maze(
                         c_bg = theme.wall_a if ((x + y) & 1) == 0 else theme.wall_b
                         c_fg = c_bg
                         glyph = "  "
+                elif sr_trail is not None and pos in sr_trail:
+                    v_cell = sr_trail[pos]
+                    c_bg = speed_to_color(v_cell)
+                    c_fg = (14, 24, 34)
+                    glyph = "· " if ((x & 1) == 1 and (y & 1) == 1) else "  "
                 elif pos in human_trail:
                     c_bg = (35, 215, 235)
                     c_fg = (12, 48, 60)
@@ -3880,9 +4202,9 @@ def render_maze(
     elif human is not None:
         foot = " [WASD/Arrows] Move  [i] Info  [t] Theme  [w] Walls  [e] End  [r] Retry  [n] New  [x] Challenge  [m] Menu  [q] Quit"
     elif challenge is not None:
-        foot = " [↑↓] Select/Scroll  [Enter] Replay  [f] Skip  [F] Finish All  [t] Theme  [w] Walls  [e] End  [x] Exit  [m] Menu  [q] Quit"
+        foot = " [↑↓] Pick [Enter] Sprint [o] Rank:Run/Srch [v] SpeedRun [f] Skip [F] Finish [t] Theme [e] End [m] Menu [q] Quit"
     else:
-        foot = f" [x] Challenge  [a] Solvers({len(SOLVER_KEYS)})  [g] Gens({len(GEN_KEYS)})  [i] Info  [t] Theme  [w] Walls  [e] End  [1-4] Size  [m] Menu  [q] Quit"
+        foot = f" [x] Challenge [a] Solvers({len(SOLVER_KEYS)}) [g] Gens({len(GEN_KEYS)}) [v] SpeedRun [i] Info [t] Theme [w] Walls [e] End [m] Menu [q] Quit"
     out.append(f"{bg(theme.panel_bg)}{fg((155, 185, 220))}{foot[:cols].ljust(cols)}{RESET}")
     return "".join(out)
 
@@ -3894,7 +4216,7 @@ def render_menu(cfg: MazeConfig, cursor: int) -> str:
     out: List[str] = ["\033[H\033[2J"]
     out.append(
         f" {BOLD}{fg((85, 245, 255))}✦ TERMINAL MAZE LAB{RESET}  "
-        f"{fg((155, 185, 220))}Window {cols}×{rows} → {rw}×{rh} rooms • {len(GEN_KEYS)} Generators • {len(SOLVER_KEYS)} Solvers • 5 Themes{RESET}\n"
+        f"{fg((155, 185, 220))}Window {cols}×{rows} → {rw}×{rh} rooms • {len(GEN_KEYS)} Generators • {len(SOLVER_KEYS)} Solvers • MM Speed Run{RESET}\n"
     )
     out.append(f"{fg(theme.border)}{'─' * cols}{RESET}\n")
 
@@ -3907,6 +4229,7 @@ def render_menu(cfg: MazeConfig, cursor: int) -> str:
         "race":      "▶ START AI RACE",
     }.get(cfg.mode, "▶ GENERATE & SOLVE")
 
+    rk_txt = "MM Speed Run" if cfg.rank_by == "run" else "Search Time"
     items = [
         ("Mode",            GAME_MODE_LABELS[cfg.mode]),
         ("Challenge Pack",  PACK_LABELS[cfg.challenge_pack] if cfg.mode == "challenge" else "(Only in Challenge Mode)"),
@@ -3917,6 +4240,7 @@ def render_menu(cfg: MazeConfig, cursor: int) -> str:
         (f"Solver ({len(SOLVER_KEYS)})",  solver_val),
         ("Color Theme",     f"{theme.name} ({theme.key})  │  Walls: {'Blueprint Lines' if cfg.blueprint_walls else 'Solid Blocks'}"),
         ("Anim Speed",      f"{cfg.speed.upper()} ({int(SPEED_MAP[cfg.speed])} steps/s)  │  Instant Carve: {'ON' if cfg.instant_gen else 'OFF'}"),
+        ("MM Speed Run",    f"{'ON (Physics sprint)' if cfg.speed_run else 'OFF (Search only)'}  │  Challenge Rank: {rk_txt}"),
         ("Auto-Loop",       "ON (Endless generate → solve)" if cfg.auto_loop else "OFF (Pause when finished)"),
         (go_label,          "Launch straight into the Neon Maze Lab!"),
     ]
@@ -3926,14 +4250,14 @@ def render_menu(cfg: MazeConfig, cursor: int) -> str:
         is_go = (idx == len(items) - 1)
         if is_sel:
             bcol = (155, 110, 22) if (is_go and cfg.challenge) else ((30, 135, 90) if is_go else (35, 78, 125))
-            out.append(f" {bg(bcol)}{BOLD}{fg((255, 255, 255))} ▶ {label:<18}  {val:<52} {RESET}\033[K\n")
+            out.append(f" {bg(bcol)}{BOLD}{fg((255, 255, 255))} ▶ {label:<18}  {val:<54} {RESET}\033[K\n")
         else:
             lcol = (255, 215, 75) if (is_go and cfg.challenge) else ((85, 255, 165) if is_go else (165, 200, 235))
             out.append(f"    {fg(lcol)}{label:<18}{RESET}  {fg((220, 230, 245))}{val}{RESET}\033[K\n")
 
     out.append(f"\n{fg(theme.border)}{'─' * cols}{RESET}\n")
     out.append(f" {fg((135, 175, 215))}[↑↓/WS] Navigate   [←→/AD/Space/Enter] Change Option   [w] Toggle Walls   [Enter on START] Go   [q] Quit{RESET}\n")
-    out.append(f" {fg((110, 145, 180))}Live Keys: [a] 30-Solver Picker  [g] 14-Generator Picker  [t] Theme  [w] Blueprint Walls  [e] Move End  [x] Challenge{RESET}\n")
+    out.append(f" {fg((110, 145, 180))}Live Keys: [a] {len(SOLVER_KEYS)}-Solver Picker  [g] {len(GEN_KEYS)}-Gen Picker  [v] MM Speed Run  [o] Rank:Run/Srch  [i] Info  [x] Challenge{RESET}\n")
     return "".join(out)
 
 
@@ -4085,6 +4409,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--theme", choices=THEME_KEYS, default="cyber",
                    help="Visual theme: cyber (default), matrix, amber, nord, vapor.")
     p.add_argument("--blueprint", action="store_true", help="Render connected neon blueprint wireframe walls.")
+    p.add_argument("--no-speedrun", action="store_true",
+                   help="Disable the post-solve Micromouse Start->Finish physics speed sprint.")
+    p.add_argument("--rank-by", choices=("search", "run"), default="search",
+                   help="Challenge ranking metric: search (solve time, default) or run (MM Start->Finish speed run).")
     p.add_argument("--list", action="store_true", help="List all 14 generators and 36 solvers and exit.")
     p.add_argument("--speed", choices=SPEED_KEYS, default="normal", help="Animation speed (default: normal).")
     p.add_argument("--instant-gen", action="store_true", help="Skip generation animation and jump straight to solving.")
@@ -4136,6 +4464,8 @@ def main() -> int:
         speed=args.speed,
         theme=args.theme,
         blueprint_walls=args.blueprint,
+        speed_run=(not args.no_speedrun),
+        rank_by=args.rank_by,
         instant_gen=args.instant_gen,
         auto_loop=args.loop,
     )
@@ -4148,7 +4478,7 @@ def main() -> int:
             pass
         m.place_end_by_mode(cfg.end_mode, cfg.custom_end)
         if cfg.challenge:
-            ch = ChallengeState(list(PACK_SOLVERS[cfg.challenge_pack]))
+            ch = ChallengeState(list(PACK_SOLVERS[cfg.challenge_pack]), rank_by=cfg.rank_by)
             for algo in ch.queue:
                 t0 = time.perf_counter()
                 for _ in solve_maze_steps(m, algo):
@@ -4156,17 +4486,35 @@ def main() -> int:
                 dt_s = time.perf_counter() - t0
                 if algo not in ("random_mouse", "wall", "left_wall", "pledge"):
                     assert m.solved and len(m.solution_path) >= 2 and m.solution_path[-1] == m.end
-                ch.results.append(ChallengeResult(algo, SOLVER_SHORT[algo], dt_s, m.dead_ends, m.wrong_cells, m.solve_steps, len(m.solution_path), m.solved))
+                prof = m.speed_profile
+                ch.results.append(ChallengeResult(
+                    algo=algo,
+                    short_name=SOLVER_SHORT[algo],
+                    elapsed_s=dt_s,
+                    dead_ends=m.dead_ends,
+                    wrong_cells=m.wrong_cells,
+                    steps=m.solve_steps,
+                    path_len=len(m.solution_path),
+                    solved=m.solved,
+                    run_time_s=prof.total_time_s if prof else 0.0,
+                    peak_speed=prof.peak_speed if prof else 0.0,
+                    turns_90=prof.turns_90 if prof else 0,
+                    diagonals=prof.diagonals if prof else 0,
+                ))
             ch.current_idx = len(ch.queue)
+            print(f"Map: {cfg.gen_algo}/{cfg.complexity} ({rw}x{rh}, loops={m.loop_count()})  RankBy={ch.rank_by}")
             for i, r in enumerate(ch.ranked(), 1):
                 st = f"{r.elapsed_s*1000:6.2f}ms" if r.solved else "   DNF  "
-                print(f"  #{i:>2} {r.short_name:<12} time={st}  DE={r.dead_ends:>3}  steps={r.steps:>4}  path={r.path_len}")
+                rt = f"{r.run_time_s:5.2f}s" if (r.solved and r.run_time_s > 0) else "  DNF "
+                print(f"  #{i:>2} {r.short_name:<12} srch={st}  mmrun={rt} ({r.peak_speed:3.1f}m/s, 90°={r.turns_90:>2}, 45°={r.diagonals:>2})  DE={r.dead_ends:>3}  path={r.path_len}")
             return 0
         for _ in solve_maze_steps(m, cfg.solver_algo):
             pass
         assert m.solved and len(m.solution_path) >= 2 and m.solution_path[0] == m.start and m.solution_path[-1] == m.end
-        print(f"OK size={cfg.size}({rw}x{rh}) complexity={cfg.complexity} gen={cfg.gen_algo} solver={cfg.solver_algo} "
-              f"end={m.end} path={len(m.solution_path)} de={m.dead_ends} wrong={m.wrong_cells}")
+        prof = m.speed_profile
+        mm_txt = f" mmrun={prof.total_time_s:.2f}s peak={prof.peak_speed:.2f}m/s turns={prof.turns_90} diag={prof.diagonals}" if prof else ""
+        print(f"OK size={cfg.size}({rw}x{rh}) loops={m.loop_count()} complexity={cfg.complexity} gen={cfg.gen_algo} solver={cfg.solver_algo} "
+              f"end={m.end} path={len(m.solution_path)} de={m.dead_ends} wrong={m.wrong_cells}{mm_txt}")
         return 0
 
     running = True
@@ -4201,13 +4549,14 @@ def main() -> int:
 
         cli_direct = args.quick or args.challenge or args.play or args.race or len(sys.argv) > 1
         in_menu = not cli_direct
-        menu_cursor = 10
+        menu_cursor = 11
 
         maze: Optional[Maze] = None
-        phase = "generating"  # "generating", "solving", "done"
+        phase = "generating"  # "generating", "solving", "speedrun", "done"
         stepper: Optional[Generator[None, None, None]] = None
         challenge: Optional[ChallengeState] = None
         human: Optional[HumanPlayState] = None
+        speed_run: Optional[SpeedRunState] = None
         overlay_picker: Optional[str] = None  # None, "solver", "gen"
         picker_idx = 0
         paused = False
@@ -4227,10 +4576,20 @@ def main() -> int:
                 return max(4.0, (SPEED_MAP[cfg.speed] * 0.22) * speed_mults[speed_idx])
             return SPEED_MAP[cfg.speed] * speed_mults[speed_idx] * area_boost
 
+        def launch_speed_run() -> bool:
+            nonlocal phase, speed_run, dirty
+            if maze is None or maze.speed_profile is None or len(maze.speed_profile.path) < 2:
+                return False
+            speed_run = SpeedRunState(maze.speed_profile)
+            phase = "speedrun"
+            dirty = True
+            return True
+
         def begin_challenge_solver() -> None:
-            nonlocal phase, stepper, solved_at, step_accum, dirty
+            nonlocal phase, stepper, solved_at, step_accum, dirty, speed_run
             if maze is None or challenge is None:
                 return
+            speed_run = None
             algo = challenge.current_algo
             if algo is None:
                 phase = "done"
@@ -4247,7 +4606,7 @@ def main() -> int:
             dirty = True
 
         def record_challenge_finish(fast_skipped: bool = False) -> None:
-            nonlocal phase, stepper, solved_at, dirty
+            nonlocal phase, stepper, solved_at, dirty, speed_run
             if maze is None or challenge is None:
                 return
             algo = challenge.current_algo
@@ -4258,6 +4617,7 @@ def main() -> int:
                 rate = max(1.0, current_rate(maze, "solving"))
                 elapsed = max(elapsed, maze.solve_steps / rate)
                 challenge.active_elapsed = elapsed
+            prof = maze.speed_profile
             challenge.last_finished_algo = algo
             challenge.results.append(ChallengeResult(
                 algo=algo,
@@ -4268,10 +4628,15 @@ def main() -> int:
                 steps=maze.solve_steps,
                 path_len=len(maze.solution_path),
                 solved=maze.solved and bool(maze.solution_path),
+                run_time_s=prof.total_time_s if prof else 0.0,
+                peak_speed=prof.peak_speed if prof else 0.0,
+                turns_90=prof.turns_90 if prof else 0,
+                diagonals=prof.diagonals if prof else 0,
             ))
             stepper = None
             if challenge.current_idx + 1 < len(challenge.queue):
-                challenge.hold_until = time.monotonic() + (0.28 if fast_skipped else 1.0)
+                challenge.hold_until = time.monotonic() + (0.28 if fast_skipped else 0.75)
+                phase = "solving"
             else:
                 challenge.current_idx += 1
                 challenge.hold_until = None
@@ -4281,17 +4646,18 @@ def main() -> int:
             dirty = True
 
         def start_play_or_solve() -> None:
-            nonlocal phase, stepper, challenge, human, paused, solved_at, step_accum, dirty, single_elapsed
+            nonlocal phase, stepper, challenge, human, speed_run, paused, solved_at, step_accum, dirty, single_elapsed
             if maze is None:
                 return
             paused = False
             solved_at = None
             single_elapsed = 0.0
             step_accum = 0.0
+            speed_run = None
             maze.clear_solve()
             if cfg.mode == "challenge":
                 human = None
-                challenge = ChallengeState(list(PACK_SOLVERS[cfg.challenge_pack]))
+                challenge = ChallengeState(list(PACK_SOLVERS[cfg.challenge_pack]), rank_by=cfg.rank_by)
                 begin_challenge_solver()
             elif cfg.mode == "play":
                 challenge = None
@@ -4314,13 +4680,14 @@ def main() -> int:
             dirty = True
 
         def start_new_maze() -> None:
-            nonlocal maze, phase, stepper, challenge, human, paused, pick_mode, solved_at, dirty, step_accum, last_term_size, single_elapsed
+            nonlocal maze, phase, stepper, challenge, human, speed_run, paused, pick_mode, solved_at, dirty, step_accum, last_term_size, single_elapsed
             cols_now, rows_now = get_term_size()
             last_term_size = (cols_now, rows_now)
             rw, rh = compute_room_dims(cols_now, rows_now, cfg.size, cfg.challenge or cfg.show_info)
             maze = Maze(rw, rh)
-            challenge = ChallengeState(list(PACK_SOLVERS[cfg.challenge_pack])) if cfg.challenge else None
+            challenge = ChallengeState(list(PACK_SOLVERS[cfg.challenge_pack]), rank_by=cfg.rank_by) if cfg.challenge else None
             human = None
+            speed_run = None
             paused = False
             pick_mode = None
             solved_at = None
@@ -4349,8 +4716,22 @@ def main() -> int:
             start_play_or_solve()
 
         def finish_phase_now() -> None:
-            nonlocal phase, stepper, solved_at, dirty
+            nonlocal phase, stepper, solved_at, dirty, speed_run
             if maze is None:
+                return
+            if phase == "speedrun" and speed_run is not None:
+                prof = speed_run.profile
+                speed_run.sim_time = prof.total_time_s
+                speed_run.cell_idx = max(0, len(prof.path) - 1)
+                for p_sr, v_sr in zip(prof.path, prof.cell_speeds):
+                    speed_run.trail_speeds[p_sr] = v_sr
+                speed_run.done = True
+                if challenge is not None and not challenge.done:
+                    record_challenge_finish(fast_skipped=True)
+                else:
+                    phase = "done"
+                    solved_at = time.monotonic()
+                dirty = True
                 return
             if challenge is not None and challenge.hold_until is not None:
                 challenge.current_idx += 1
@@ -4367,9 +4748,12 @@ def main() -> int:
                 if challenge is not None:
                     record_challenge_finish(fast_skipped=True)
                 else:
-                    phase = "done"
                     stepper = None
-                    solved_at = time.monotonic()
+                    if cfg.speed_run and launch_speed_run():
+                        pass
+                    else:
+                        phase = "done"
+                        solved_at = time.monotonic()
             dirty = True
 
         if not in_menu:
@@ -4442,9 +4826,9 @@ def main() -> int:
                         cfg.blueprint_walls = not cfg.blueprint_walls
                         continue
                     if key in ("UP", "k", "K", "w", "W"):
-                        menu_cursor = (menu_cursor - 1) % 11
+                        menu_cursor = (menu_cursor - 1) % 12
                     elif key in ("DOWN", "j", "J", "s", "S"):
-                        menu_cursor = (menu_cursor + 1) % 11
+                        menu_cursor = (menu_cursor + 1) % 12
                     elif key in ("LEFT", "h", "H", "a", "A", "RIGHT", "l", "L", "d", "D", " ", "\r", "\n"):
                         delta = -1 if key in ("LEFT", "h", "H", "a", "A") else 1
                         if menu_cursor == 0:
@@ -4484,8 +4868,13 @@ def main() -> int:
                             else:
                                 cfg.speed = SPEED_KEYS[(SPEED_KEYS.index(cfg.speed) + delta) % len(SPEED_KEYS)]
                         elif menu_cursor == 9:
+                            if key == " ":
+                                cfg.rank_by = "run" if cfg.rank_by == "search" else "search"
+                            else:
+                                cfg.speed_run = not cfg.speed_run
+                        elif menu_cursor == 10:
                             cfg.auto_loop = not cfg.auto_loop
-                        elif menu_cursor == 10 and key in ("\r", "\n", " "):
+                        elif menu_cursor == 11 and key in ("\r", "\n", " "):
                             in_menu = False
                             start_new_maze()
                     continue
@@ -4589,6 +4978,16 @@ def main() -> int:
                     cfg.show_info = not cfg.show_info
                     if is_tty:
                         sys.stdout.write("\033[2J\033[H")
+                elif key in ("o", "O") and challenge is not None:
+                    cfg.rank_by = "run" if cfg.rank_by == "search" else "search"
+                    challenge.rank_by = cfg.rank_by
+                    challenge.selected_rank = 0
+                    challenge.scroll_offset = 0
+                elif key in ("v", "V") and human is None:
+                    if maze is not None and phase == "done" and maze.speed_profile is not None:
+                        launch_speed_run()
+                    else:
+                        cfg.speed_run = not cfg.speed_run
                 elif key in ("w", "W") and human is None:
                     cfg.blueprint_walls = not cfg.blueprint_walls
                 elif key in ("x", "X"):
@@ -4617,6 +5016,8 @@ def main() -> int:
                     if challenge is not None and maze is not None:
                         if phase == "generating":
                             finish_phase_now()
+                        if phase == "speedrun":
+                            finish_phase_now()
                         while not challenge.done:
                             if challenge.hold_until is not None:
                                 challenge.current_idx += 1
@@ -4625,6 +5026,7 @@ def main() -> int:
                                 for _ in stepper:
                                     pass
                                 record_challenge_finish(fast_skipped=True)
+                        speed_run = None
                         ranked_w = challenge.ranked()
                         if ranked_w:
                             challenge.inspecting_algo = ranked_w[0].algo
@@ -4643,13 +5045,16 @@ def main() -> int:
                     else:
                         challenge.scroll_offset += 1
                 elif key in ("\r", "\n") and challenge is not None and challenge.done and maze is not None:
-                    # Replay / Inspect the selected solver from the 30-rank leaderboard!
+                    # Replay / Inspect the selected solver & launch its live MM Speed Run!
                     ranked_list = challenge.ranked()
                     if 0 <= challenge.selected_rank < len(ranked_list):
                         sel_algo = ranked_list[challenge.selected_rank].algo
                         challenge.inspecting_algo = sel_algo
+                        speed_run = None
                         for _ in solve_maze_steps(maze, sel_algo):
                             pass
+                        if cfg.speed_run:
+                            launch_speed_run()
                 elif key in (" ", "p", "P"):
                     paused = not paused
                 elif key in ("+", "=", "]"):
@@ -4721,6 +5126,25 @@ def main() -> int:
                     challenge.current_idx += 1
                     begin_challenge_solver()
 
+            if not paused and pick_mode is None and phase == "speedrun" and speed_run is not None:
+                prof = speed_run.profile
+                # Advance real-time Micromouse physics sprint (scaled by user speed_mult!)
+                speed_run.sim_time += dt * max(0.5, speed_mults[speed_idx])
+                last_idx = len(prof.path) - 1
+                while speed_run.cell_idx < last_idx and prof.cell_times[speed_run.cell_idx + 1] <= speed_run.sim_time:
+                    speed_run.cell_idx += 1
+                    speed_run.trail_speeds[prof.path[speed_run.cell_idx]] = prof.cell_speeds[speed_run.cell_idx]
+                dirty = True
+                if speed_run.cell_idx >= last_idx or speed_run.sim_time >= prof.total_time_s:
+                    speed_run.cell_idx = last_idx
+                    speed_run.trail_speeds[prof.path[last_idx]] = prof.cell_speeds[last_idx]
+                    speed_run.done = True
+                    if challenge is not None and not challenge.done:
+                        record_challenge_finish(fast_skipped=False)
+                    else:
+                        phase = "done"
+                        solved_at = now
+
             if not paused and pick_mode is None and stepper is not None:
                 if phase == "solving":
                     if challenge is not None and challenge.hold_until is None:
@@ -4742,22 +5166,29 @@ def main() -> int:
                                 start_play_or_solve()
                             else:
                                 if challenge is not None:
-                                    record_challenge_finish(fast_skipped=False)
+                                    stepper = None
+                                    if cfg.speed_run and launch_speed_run():
+                                        pass
+                                    else:
+                                        record_challenge_finish(fast_skipped=False)
                                 elif human is not None and cfg.mode == "race":
                                     if human.won_race is None:
                                         human.won_race = "AI"
                                     stepper = None
                                 else:
-                                    phase = "done"
                                     stepper = None
-                                    solved_at = now
+                                    if cfg.speed_run and launch_speed_run():
+                                        pass
+                                    else:
+                                        phase = "done"
+                                        solved_at = now
                             break
 
             if phase == "done" and cfg.auto_loop and solved_at is not None and (now - solved_at) >= 3.2:
                 start_new_maze()
 
             if is_tty and dirty:
-                sys.stdout.write(render_maze(maze, cfg, phase, paused, speed_mults[speed_idx], pick_mode, pick_cursor, tick, challenge, human, single_elapsed))
+                sys.stdout.write(render_maze(maze, cfg, phase, paused, speed_mults[speed_idx], pick_mode, pick_cursor, tick, challenge, human, single_elapsed, speed_run))
                 sys.stdout.flush()
                 dirty = False
 
