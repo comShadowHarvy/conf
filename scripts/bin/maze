@@ -188,19 +188,93 @@ SPEED_PRESETS: Tuple[Tuple[str, float], ...] = (
 SPEED_KEYS = tuple(k for k, _ in SPEED_PRESETS)
 SPEED_MAP = dict(SPEED_PRESETS)
 
+GAME_MODES: Tuple[Tuple[str, str], ...] = (
+    ("single",    "Watch Single Solver"),
+    ("challenge", "Challenge Mode (Live Ranked Race!)"),
+    ("play",      "Play Yourself (Human vs Maze)"),
+    ("race",      "Race vs AI (Human vs Chosen Solver!)"),
+)
+GAME_MODE_KEYS = tuple(k for k, _ in GAME_MODES)
+GAME_MODE_LABELS = dict(GAME_MODES)
+
+CHALLENGE_PACKS: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
+    ("all",     "All 30 Solvers Grand Prix",       SOLVER_KEYS),
+    ("flood",   "Flood-Fill & Micromouse (5)",     ("flood_fill", "flood_blind", "lee_wave", "flood_turn", "center_flood")),
+    ("smart",   "Smart & Heuristic Elite (12)",    ("astar", "weighted", "bi_astar", "euclid_astar", "chebyshev", "jps", "idastar", "fringe", "dijkstra", "beam", "greedy", "bi_greedy")),
+    ("classic", "Classic & Physical Runners (7)",  ("dfs", "dfs_guided", "tremaux", "wall", "left_wall", "pledge", "random_mouse")),
+)
+PACK_KEYS = tuple(k for k, _, _ in CHALLENGE_PACKS)
+PACK_LABELS = {k: lbl for k, lbl, _ in CHALLENGE_PACKS}
+PACK_SOLVERS = {k: lst for k, _, lst in CHALLENGE_PACKS}
+
+
+@dataclass(frozen=True)
+class ThemeDef:
+    key: str
+    name: str
+    wall_a: RGB
+    wall_b: RGB
+    wall_line: RGB
+    floor: RGB
+    green: RGB
+    green_fl: RGB
+    sol: RGB
+    red: RGB
+    red_fl: RGB
+    border: RGB
+    panel_bg: RGB
+
+
+THEMES: Tuple[ThemeDef, ...] = (
+    ThemeDef("cyber",  "Cyber Neon",      (28, 40, 66),  (34, 48, 78),  (75, 135, 225), (10, 14, 24), (36, 215, 118), (145, 255, 185), (48, 250, 145), (165, 30, 48), (255, 72, 92),  (70, 105, 165), (12, 16, 28)),
+    ThemeDef("matrix", "Matrix Phosphor", (10, 34, 18),  (14, 44, 24),  (45, 175, 85),  (3, 8, 5),    (35, 230, 95),  (175, 255, 185), (75, 255, 125), (170, 26, 36), (255, 68, 78),  (42, 145, 75),  (6, 14, 9)),
+    ThemeDef("amber",  "Retro Amber CRT", (46, 32, 18),  (56, 40, 22),  (215, 145, 55), (14, 10, 6),  (55, 220, 115), (170, 255, 175), (75, 248, 138), (175, 38, 34), (255, 82, 68),  (185, 125, 48), (18, 13, 8)),
+    ThemeDef("nord",   "Nord Frost",      (46, 54, 70),  (54, 64, 82),  (125, 165, 205),(22, 26, 34), (95, 210, 150), (175, 245, 205), (120, 235, 170),(180, 64, 78), (245, 105, 120),(95, 130, 165), (28, 33, 44)),
+    ThemeDef("vapor",  "Synthwave Vapor", (48, 22, 74),  (60, 28, 92),  (195, 85, 245), (14, 8, 28),  (35, 235, 175), (150, 255, 230), (55, 255, 200), (200, 32, 95), (255, 75, 145), (165, 75, 215), (20, 11, 36)),
+)
+THEME_KEYS = tuple(t.key for t in THEMES)
+THEME_BY_KEY = {t.key: t for t in THEMES}
+
+# Connected 2-character narrow box-drawing walls indexed by (N, E, S, W) bitmask (N=1, E=2, S=4, W=8)
+_BLUEPRINT_WALLS: Tuple[str, ...] = (
+    "▪ ",  # 0000
+    "╹ ",  # 0001 N
+    "╺━",  # 0010 E
+    "┗━",  # 0011 NE
+    "╻ ",  # 0100 S
+    "┃ ",  # 0101 NS
+    "┏━",  # 0110 SE
+    "┣━",  # 0111 NSE
+    "╸ ",  # 1000 W
+    "┛ ",  # 1001 NW
+    "━━",  # 1010 EW
+    "┻━",  # 1011 NEW
+    "┓ ",  # 1100 SW
+    "┫ ",  # 1101 NSW
+    "┳━",  # 1110 SEW
+    "╋━",  # 1111 NSEW
+)
+
 
 @dataclass
 class MazeConfig:
+    mode: str = "single"            # single, challenge, play, race
+    challenge_pack: str = "all"     # all, flood, smart, classic
     size: str = "medium"            # small, medium, big, full
     complexity: str = "medium"      # simple, medium, complex, extreme
     end_mode: str = "corner"        # corner, center, farthest, top-right, bottom-left, random, custom
     custom_end: Optional[Pos] = None
-    gen_algo: str = "dfs"           # dfs, prim, growing, hunt, kruskal, division
-    solver_algo: str = "dfs"        # dfs, astar, greedy, bfs, bi_bfs, wall, tremaux
+    gen_algo: str = "dfs"
+    solver_algo: str = "dfs"
     speed: str = "normal"           # slow, normal, fast, turbo
+    theme: str = "cyber"            # cyber, matrix, amber, nord, vapor
+    blueprint_walls: bool = False   # False = Solid blocks, True = Neon Blueprint lines
     instant_gen: bool = False
     auto_loop: bool = False
-    challenge: bool = False         # Run all 7 solvers head-to-head with live ranking panel
+
+    @property
+    def challenge(self) -> bool:
+        return self.mode == "challenge"
 
 
 @dataclass
@@ -223,6 +297,9 @@ class ChallengeState:
     active_elapsed: float = 0.0
     hold_until: Optional[float] = None
     scroll_offset: int = 0
+    selected_rank: int = 0          # Highlighted rank (0-indexed) for post-race Enter replay!
+    last_finished_algo: Optional[str] = None
+    inspecting_algo: Optional[str] = None
 
     def __post_init__(self) -> None:
         if self.results is None:
@@ -240,6 +317,20 @@ class ChallengeState:
 
     def ranked(self) -> List[ChallengeResult]:
         return sorted(self.results, key=lambda r: (not r.solved, r.elapsed_s, r.dead_ends, r.steps))
+
+
+@dataclass
+class HumanPlayState:
+    pos: Pos
+    path: List[Pos]
+    visited: Set[Pos]
+    elapsed_s: float = 0.0
+    steps: int = 0
+    dead_ends: int = 0
+    advancing: bool = True
+    finished: bool = False
+    won_race: Optional[str] = None  # "YOU", "AI", or None
+    optimal_len: int = 0
 
 
 def compute_sidebar_width(cols: int, challenge: bool) -> int:
@@ -2509,44 +2600,36 @@ def solve_maze_steps(maze: Maze, algo: str) -> Generator[None, None, None]:
 # 24-Bit True-Color Renderer (Maze, Interactive Placement Cursor & Setup Menu)
 # =============================================================================
 
-WALL_A: RGB = (28, 40, 66)
-WALL_B: RGB = (34, 48, 78)
-FLOOR_BG: RGB = (10, 14, 24)
-GREEN_PATH: RGB = (36, 215, 118)
-GREEN_FLASH: RGB = (145, 255, 185)
-SOL_PATH: RGB = (48, 250, 145)
-RED_WRONG: RGB = (165, 30, 48)
-RED_FLASH: RGB = (255, 72, 92)
-
-
-PANEL_BG: RGB = (12, 16, 28)
-
-
 def build_challenge_panel(
     maze: Maze,
     challenge: ChallengeState,
     phase: str,
     panel_w: int,
     panel_h: int,
+    theme: ThemeDef,
 ) -> List[str]:
-    """Render the live right-hand Challenge Mode ranking & metrics box."""
+    """Render the live right-hand Challenge Mode ranking, progress bar & replay selector."""
     inner_w = panel_w - 2
-    border_c: RGB = (70, 105, 165)
+    border_c = theme.border
+    p_bg = theme.panel_bg
     top_line = f"{fg(border_c)}╭{'─' * inner_w}╮{RESET}"
     bot_line = f"{fg(border_c)}╰{'─' * inner_w}╯{RESET}"
     lines: List[str] = [top_line]
 
     def p_row(content: str, vis_len: int) -> None:
         pad = max(0, inner_w - vis_len)
-        lines.append(f"{fg(border_c)}│{RESET}{bg(PANEL_BG)}{content}{' ' * pad}{RESET}{fg(border_c)}│{RESET}")
+        lines.append(f"{fg(border_c)}│{RESET}{bg(p_bg)}{content}{' ' * pad}{RESET}{fg(border_c)}│{RESET}")
 
     done_n = len(challenge.results)
-    tot_n = len(challenge.queue)
-    title = f" ★ CHALLENGE ({done_n}/{tot_n})"
-    p_row(f"{BOLD}{fg((255, 220, 75))}{title[:inner_w]}{RESET}", min(len(title), inner_w))
+    tot_n = max(1, len(challenge.queue))
+    bar_w = max(8, inner_w - 21)
+    filled = int(round((done_n / tot_n) * bar_w))
+    bar = "█" * filled + "░" * (bar_w - filled)
+    title = f" ★ CHALLENGE ({done_n}/{tot_n}) "
+    p_row(f"{BOLD}{fg((255, 220, 75))}{title}{fg((75, 235, 165))}{bar}{RESET}", len(title) + len(bar))
     p_row(f"{fg((55, 75, 115))}{'─' * inner_w}{RESET}", inner_w)
 
-    # Active solver live telemetry
+    # Active solver live telemetry or Winner / Replay status
     cur_algo = challenge.current_algo
     if phase == "generating":
         a_txt = " Carving shared maze..."
@@ -2563,22 +2646,21 @@ def build_challenge_panel(
         ranked_all = challenge.ranked()
         if ranked_all:
             champ = ranked_all[0]
-            l1 = f" ★ WINNER: {champ.short_name}"
-            p_row(f"{BOLD}{fg((255, 225, 75))}{l1[:inner_w]}{RESET}", min(len(l1), inner_w))
-            l2 = f"   {champ.elapsed_s:.2f}s │ {champ.dead_ends} DE │ Path {champ.path_len}"
+            if challenge.inspecting_algo is not None:
+                l1 = f" ▶ VIEWING: {SOLVER_SHORT[challenge.inspecting_algo]}"
+                p_row(f"{BOLD}{fg((85, 245, 255))}{l1[:inner_w]}{RESET}", min(len(l1), inner_w))
+            else:
+                l1 = f" ★ WINNER: {champ.short_name}"
+                p_row(f"{BOLD}{fg((255, 225, 75))}{l1[:inner_w]}{RESET}", min(len(l1), inner_w))
+            l2 = f"   #1 {champ.short_name} {champ.elapsed_s:.2f}s │ {champ.dead_ends} DE"
             p_row(f"{fg((110, 250, 170))}{l2[:inner_w]}", min(len(l2), inner_w))
 
     p_row(f"{fg((55, 75, 115))}{'─' * inner_w}{RESET}", inner_w)
 
-    # Table column header
     compact = inner_w < 36
-    if compact:
-        hdr = " #  SOLVER       TIME   DE"
-    else:
-        hdr = " #  SOLVER        TIME    DE  PATH"
+    hdr = " #  SOLVER       TIME   DE" if compact else " #  SOLVER        TIME    DE  PATH"
     p_row(f"{BOLD}{fg((120, 215, 255))}{hdr[:inner_w]}{RESET}", min(len(hdr), inner_w))
 
-    # Ranked finished solvers + active + queued (scrollable with ↑/↓ when > panel height!)
     ranked = challenge.ranked()
     done_algos = {r.algo for r in challenge.results}
     queued_algos = [a for a in challenge.queue if a not in done_algos and not (a == cur_algo and phase != "generating")]
@@ -2588,11 +2670,18 @@ def build_challenge_panel(
 
     rows_rendered = 0
     show_ranked_limit = max_table_rows - (1 if has_active_row else 0)
-    max_scroll = max(0, len(ranked) - max(1, show_ranked_limit - 1))
+    win_sz = (show_ranked_limit - 1) if (len(ranked) > show_ranked_limit and show_ranked_limit >= 2) else max(1, show_ranked_limit)
+    if ranked:
+        challenge.selected_rank = max(0, min(challenge.selected_rank, len(ranked) - 1))
+        if challenge.done:
+            if challenge.selected_rank < challenge.scroll_offset:
+                challenge.scroll_offset = challenge.selected_rank
+            elif challenge.selected_rank >= challenge.scroll_offset + win_sz:
+                challenge.scroll_offset = challenge.selected_rank - win_sz + 1
+    max_scroll = max(0, len(ranked) - win_sz)
     challenge.scroll_offset = max(0, min(challenge.scroll_offset, max_scroll))
 
     if len(ranked) > show_ranked_limit and show_ranked_limit >= 2:
-        win_sz = show_ranked_limit - 1
         start_i = challenge.scroll_offset
         visible_ranked = list(enumerate(ranked[start_i: start_i + win_sz], start_i + 1))
         has_scroll_hint = True
@@ -2601,30 +2690,37 @@ def build_challenge_panel(
         has_scroll_hint = False
 
     for r_i, res in visible_ranked:
+        is_sel_done = challenge.done and ((r_i - 1) == challenge.selected_rank)
+        is_new = (not challenge.done and res.algo == challenge.last_finished_algo)
         rc: RGB = (255, 225, 75) if r_i == 1 else ((210, 225, 245) if r_i == 2 else ((235, 165, 105) if r_i == 3 else (155, 190, 225)))
         t_str = f"{res.elapsed_s:5.2f}s" if res.solved else "  DNF "
+        mark = "▶" if is_sel_done else ("*" if is_new else " ")
         if compact:
-            row_s = f" {r_i:<2} {res.short_name[:11]:<11} {t_str} {res.dead_ends:>3}"
+            row_s = f"{mark}{r_i:<2} {res.short_name[:11]:<11} {t_str} {res.dead_ends:>3}"
         else:
-            row_s = f" {r_i:<2} {res.short_name[:12]:<12} {t_str}  {res.dead_ends:>3}  {res.path_len:>4}"
-        st = BOLD if r_i == 1 else ""
-        p_row(f"{st}{fg(rc)}{row_s[:inner_w]}{RESET}", min(len(row_s), inner_w))
+            row_s = f"{mark}{r_i:<2} {res.short_name[:12]:<12} {t_str}  {res.dead_ends:>3}  {res.path_len:>4}"
+        if is_sel_done:
+            p_row(f"{bg((36, 78, 122))}{BOLD}{fg((255, 255, 255))}{row_s[:inner_w]:<{inner_w}}{RESET}", inner_w)
+        else:
+            st = BOLD if (r_i == 1 or is_new) else ""
+            p_row(f"{st}{fg((110, 255, 190) if is_new else rc)}{row_s[:inner_w]}{RESET}", min(len(row_s), inner_w))
         rows_rendered += 1
 
     if has_scroll_hint:
         end_i = visible_ranked[-1][0] if visible_ranked else 0
         beg_i = visible_ranked[0][0] if visible_ranked else 0
-        more_r = f"   ↑↓ Ranks {beg_i}-{end_i} of {len(ranked)} ([↑↓] scroll)"
-        p_row(f"{fg((120, 150, 190))}{more_r[:inner_w]}", min(len(more_r), inner_w))
+        hint_s = f" ↑↓ {beg_i}-{end_i}/{len(ranked)} " + ("[Enter] Replay" if challenge.done else "([↑↓] scroll)")
+        p_row(f"{fg((120, 155, 195))}{hint_s[:inner_w]}", min(len(hint_s), inner_w))
+        rows_rendered += 1
+    elif challenge.done and ranked and len(lines) < panel_h - reserve_bot:
+        hint_s = " [↑↓] Select  [Enter] Replay Map"
+        p_row(f"{fg((120, 155, 195))}{hint_s[:inner_w]}", min(len(hint_s), inner_w))
         rows_rendered += 1
 
     if has_active_row and cur_algo is not None:
         nm = SOLVER_SHORT[cur_algo]
         t_str = f"{challenge.active_elapsed:5.2f}s"
-        if compact:
-            row_s = f" ▶  {nm[:11]:<11} {t_str} {maze.dead_ends:>3}"
-        else:
-            row_s = f" ▶  {nm[:12]:<12} {t_str}  {maze.dead_ends:>3}   ..."
+        row_s = f" ▶  {nm[:11]:<11} {t_str} {maze.dead_ends:>3}" if compact else f" ▶  {nm[:12]:<12} {t_str}  {maze.dead_ends:>3}   ..."
         p_row(f"{BOLD}{fg((75, 245, 255))}{row_s[:inner_w]}{RESET}", min(len(row_s), inner_w))
         rows_rendered += 1
 
@@ -2638,20 +2734,18 @@ def build_challenge_panel(
             hidden_q = len(queued_algos) - len(show_q)
         for algo in show_q:
             nm = SOLVER_SHORT[algo]
-            if compact:
-                row_s = f" ·  {nm[:11]:<11}   --    --"
-            else:
-                row_s = f" ·  {nm[:12]:<12}   --    --    --"
+            row_s = f" ·  {nm[:11]:<11}   --    --" if compact else f" ·  {nm[:12]:<12}   --    --    --"
             p_row(f"{fg((95, 110, 140))}{row_s[:inner_w]}", min(len(row_s), inner_w))
         if hidden_q > 0 and len(lines) < panel_h - reserve_bot:
             more_q = f" ·  +{hidden_q} more queued..."
             p_row(f"{fg((95, 110, 140))}{more_q[:inner_w]}", min(len(more_q), inner_w))
 
-    # Awards & Legend footer inside the panel
+    # Awards footer
     if len(lines) < panel_h - 2:
         p_row(f"{fg((55, 75, 115))}{'─' * inner_w}{RESET}", inner_w)
         if challenge.results:
-            cleanest = min(challenge.results, key=lambda r: (r.dead_ends, r.wrong_cells))
+            solved_res = [r for r in challenge.results if r.solved] or challenge.results
+            cleanest = min(solved_res, key=lambda r: (r.dead_ends, r.wrong_cells))
             most_de = max(challenge.results, key=lambda r: (r.dead_ends, r.wrong_cells))
             c1 = f" Cleanest: {cleanest.short_name} ({cleanest.dead_ends} DE)"
             p_row(f"{fg((85, 245, 155))}{c1[:inner_w]}", min(len(c1), inner_w))
@@ -2672,6 +2766,47 @@ def build_challenge_panel(
     return lines
 
 
+def render_picker_overlay(kind: str, selected: int, theme: ThemeDef) -> str:
+    """Interactive multi-column overlay picker for 30 Solvers or 14 Generators."""
+    cols, rows = get_term_size()
+    if kind == "solver":
+        entries = [(k, short, desc) for k, short, desc in SOLVER_ALGOS]
+        heading = f"✦ CHOOSE SOLVER ({len(entries)} available)"
+    else:
+        entries = [(k, k.upper(), desc) for k, desc in GEN_ALGOS]
+        heading = f"✦ CHOOSE GENERATOR ({len(entries)} available)"
+
+    total = len(entries)
+    num_cols = 3 if (kind == "solver" and cols >= 102) else (2 if cols >= 68 else 1)
+    per_col = (total + num_cols - 1) // num_cols
+    max_rows = min(per_col, max(4, rows - 6))
+    row_of_sel = selected % per_col
+    row_off = max(0, min(per_col - max_rows, row_of_sel - max_rows // 2))
+
+    out: List[str] = ["\033[H\033[2J"]
+    out.append(f" {BOLD}{fg((85, 245, 255))}{heading}{RESET}  {fg((140, 165, 200))}[↑↓←→/WASD] Move  [Enter] Select  [Esc] Cancel{RESET}\n")
+    out.append(f"{fg(theme.border)}{'─' * cols}{RESET}\n")
+
+    col_w = max(30, (cols - 4) // num_cols)
+    for r in range(row_off, min(per_col, row_off + max_rows)):
+        line = " "
+        for c in range(num_cols):
+            idx = c * per_col + r
+            if idx < total:
+                key, short, _ = entries[idx]
+                cell = f"{idx + 1:>2}. {short:<12} ({key})"
+                if idx == selected:
+                    line += f"{bg((36, 120, 145))}{BOLD}{fg((255, 255, 255))}▶ {cell:<{col_w - 2}}{RESET} "
+                else:
+                    line += f"  {BOLD}{fg((210, 225, 245))}{idx + 1:>2}.{RESET} {fg((185, 210, 235))}{short:<12} {fg((110, 130, 165))}({key:<{max(10, col_w - 21)}}){RESET} "
+        out.append(line + "\033[K\n")
+
+    out.append(f"{fg(theme.border)}{'─' * cols}{RESET}\n")
+    sel_k, sel_s, sel_d = entries[selected]
+    out.append(f" {BOLD}{fg((95, 245, 175))}{sel_s}{RESET} {fg((130, 155, 190))}({sel_k}):{RESET} {fg((220, 232, 245))}{sel_d}{RESET}\033[K")
+    return "".join(out)
+
+
 def render_maze(
     maze: Maze,
     cfg: MazeConfig,
@@ -2682,8 +2817,10 @@ def render_maze(
     pick_cursor: Pos,
     tick: int,
     challenge: Optional[ChallengeState] = None,
+    human: Optional[HumanPlayState] = None,
 ) -> str:
     cols, rows = get_term_size()
+    theme = THEME_BY_KEY.get(cfg.theme, THEMES[0])
     pulse = 0.5 + 0.5 * math.sin(tick * 0.35)
 
     # Top status bar
@@ -2699,6 +2836,20 @@ def render_maze(
     elif phase == "generating":
         phase_str = f"CARVING ({cfg.gen_algo.upper()})"
         pcol = (80, 235, 255)
+    elif human is not None:
+        if human.won_race == "YOU":
+            eff = int(100 * human.optimal_len / max(1, len(human.path))) if human.optimal_len else 100
+            phase_str = f"★ YOU WIN! {human.elapsed_s:.2f}s │ Path:{len(human.path)} (Opt:{human.optimal_len}) │ Eff:{min(100, eff)}% │ DE:{human.dead_ends}"
+            pcol = (95, 255, 165)
+        elif human.won_race == "AI":
+            phase_str = f"AI ({SOLVER_SHORT[cfg.solver_algo]}) FINISHED FIRST! Keep going or [r] Rematch!"
+            pcol = (255, 150, 95)
+        elif cfg.mode == "race":
+            phase_str = f"RACE vs {SOLVER_SHORT[cfg.solver_algo]} │ {human.elapsed_s:.1f}s │ Steps:{human.steps} │ DE:{human.dead_ends}"
+            pcol = (85, 245, 255)
+        else:
+            phase_str = f"PLAY MODE │ {human.elapsed_s:.1f}s │ Steps:{human.steps} │ DE:{human.dead_ends}"
+            pcol = (85, 245, 255)
     elif challenge is not None:
         if challenge.done:
             champ = challenge.ranked()[0] if challenge.results else None
@@ -2713,17 +2864,19 @@ def render_maze(
         pcol = (70, 250, 145)
     else:
         sol_len = len(maze.solution_path)
-        phase_str = f"SOLVED! Path:{sol_len} │ Dead Ends:{maze.dead_ends} │ Wrong:{maze.wrong_cells}"
+        visited_tot = max(1, sol_len + maze.wrong_cells)
+        eff = int(100 * sol_len / visited_tot)
+        phase_str = f"SOLVED! Path:{sol_len} │ DE:{maze.dead_ends} │ Wrong:{maze.wrong_cells} │ Eff:{eff}%"
         pcol = (95, 255, 165)
 
-    meta = f" {cfg.size.upper()}({maze.rw}×{maze.rh}) │ {cfg.complexity.upper()} │ {speed_mult:.1f}x │ DE:{maze.dead_ends} "
+    meta = f" {cfg.size.upper()}({maze.rw}×{maze.rh}) │ {cfg.complexity.upper()} │ {theme.key.upper()} │ {speed_mult:.1f}x "
     header = (
-        f"{bg((16, 22, 38))}{fg((85, 245, 255))}{BOLD} ✦ MAZE {RESET}"
-        f"{bg((16, 22, 38))}{fg(pcol)}{BOLD}{phase_str}{RESET}"
-        f"{bg((16, 22, 38))}{fg((155, 185, 220))}{meta}"
+        f"{bg(theme.panel_bg)}{fg((85, 245, 255))}{BOLD} ✦ MAZE {RESET}"
+        f"{bg(theme.panel_bg)}{fg(pcol)}{BOLD}{phase_str}{RESET}"
+        f"{bg(theme.panel_bg)}{fg((155, 185, 220))}{meta}"
     )
     vis_hdr = 8 + len(phase_str) + len(meta)
-    header += f"{bg((16, 22, 38))}{' ' * max(0, cols - vis_hdr)}{RESET}"
+    header += f"{bg(theme.panel_bg)}{' ' * max(0, cols - vis_hdr)}{RESET}"
 
     board_w = maze.gw * 2
     sb_w = compute_sidebar_width(cols, challenge is not None)
@@ -2733,9 +2886,9 @@ def render_maze(
             sb_w = 0
 
     panel_lines: List[str] = []
-    panel_h = max(maze.gh, min(rows - 2, len(SOLVER_KEYS) + 11))
+    panel_h = max(maze.gh, min(rows - 2, len(challenge.queue) + 11 if challenge else 20))
     if challenge is not None and sb_w >= 30:
-        panel_lines = build_challenge_panel(maze, challenge, phase, sb_w, min(max(15, rows - 2), panel_h))
+        panel_lines = build_challenge_panel(maze, challenge, phase, sb_w, min(max(15, rows - 2), panel_h), theme)
 
     content_h = max(maze.gh, len(panel_lines))
     total_w = board_w + (1 + sb_w if panel_lines else 0)
@@ -2750,25 +2903,34 @@ def render_maze(
     start = maze.start
     end = maze.end
     tip = maze.active_tip
+    human_pos = human.pos if human is not None else None
+    human_trail = set(human.path) if (human is not None and cfg.mode == "race") else set()
+    grid = maze.grid
+    gw, gh = maze.gw, maze.gh
+    bp = cfg.blueprint_walls
 
     for y in range(content_h):
-        if y < maze.gh:
-            row = maze.grid[y]
+        if y < gh:
+            row = grid[y]
             parts: List[str] = [left_pad]
             prev_fg: Optional[RGB] = None
             prev_bg: Optional[RGB] = None
 
-            for x in range(maze.gw):
+            for x in range(gw):
                 pos = (x, y)
                 cell = row[x]
                 c_fg = (220, 230, 240)
-                c_bg = FLOOR_BG
+                c_bg = theme.floor
                 glyph = "  "
 
                 if pick_mode is not None and pos == pick_cursor:
                     c_bg = (255, 215, 55) if pick_mode == "end" else (55, 235, 255)
                     c_fg = (12, 16, 28)
                     glyph = "◎ "
+                elif human_pos is not None and pos == human_pos and phase != "generating":
+                    c_bg = (65, 245, 255)
+                    c_fg = (10, 16, 28)
+                    glyph = "● "
                 elif pos == start and phase != "generating":
                     c_bg = (45, 225, 255)
                     c_fg = (10, 16, 28)
@@ -2782,31 +2944,56 @@ def render_maze(
                         c_bg = (70, 235, 255)
                         c_fg = (12, 18, 30)
                         glyph = "◈ "
+                    elif cfg.mode == "race":
+                        c_bg = (255, 185, 45)
+                        c_fg = (18, 12, 6)
+                        glyph = "◆ "
                     else:
                         c_bg = (160, 255, 195)
                         c_fg = (8, 28, 18)
                         glyph = "◆ "
                 elif cell == WALL:
-                    c_bg = WALL_A if ((x + y) & 1) == 0 else WALL_B
-                    c_fg = c_bg
-                    glyph = "  "
+                    if bp:
+                        mask = 0
+                        if y > 0 and grid[y - 1][x] == WALL:
+                            mask |= 1
+                        if x + 1 < gw and row[x + 1] == WALL:
+                            mask |= 2
+                        if y + 1 < gh and grid[y + 1][x] == WALL:
+                            mask |= 4
+                        if x > 0 and row[x - 1] == WALL:
+                            mask |= 8
+                        c_bg = theme.floor
+                        c_fg = theme.wall_line
+                        glyph = _BLUEPRINT_WALLS[mask]
+                    else:
+                        c_bg = theme.wall_a if ((x + y) & 1) == 0 else theme.wall_b
+                        c_fg = c_bg
+                        glyph = "  "
+                elif pos in human_trail:
+                    c_bg = (35, 215, 235)
+                    c_fg = (12, 48, 60)
+                    glyph = "· " if ((x & 1) == 1 and (y & 1) == 1) else "  "
                 elif cell == SOLUTION:
                     wave = 0.5 + 0.5 * math.sin((x + y) * 0.35 - tick * 0.38)
-                    c_bg = blend(SOL_PATH, (155, 255, 200), 0.35 * wave)
+                    c_bg = blend(theme.sol, (175, 255, 215), 0.35 * wave)
                     c_fg = (18, 65, 36)
                     glyph = "· " if ((x & 1) == 1 and (y & 1) == 1) else "  "
                 elif cell == GREEN:
                     fl = maze.flash_green.get(pos, 0) / 4.0
-                    c_bg = blend(GREEN_PATH, GREEN_FLASH, fl)
+                    if cfg.mode == "race":
+                        c_bg = blend((215, 150, 35), (255, 215, 95), fl)
+                    else:
+                        c_bg = blend(theme.green, theme.green_fl, fl)
                     c_fg = (14, 60, 32)
                     glyph = "  "
                 elif cell == RED:
                     fl = maze.flash_red.get(pos, 0) / 5.0
-                    c_bg = blend(RED_WRONG, RED_FLASH, fl)
+                    c_bg = blend(theme.red, theme.red_fl, fl)
                     c_fg = (255, 140, 155)
                     glyph = "× " if fl > 0.35 else "  "
                 else:
-                    c_bg = FLOOR_BG
+                    c_bg = theme.floor
                     glyph = "  "
 
                 if c_bg != prev_bg:
@@ -2831,36 +3018,48 @@ def render_maze(
 
     if pick_mode is not None:
         foot = " [WASD/Arrows] Move Target  [Enter/Space] Place & Re-Solve  [Esc] Cancel"
+    elif human is not None:
+        foot = " [WASD/Arrows] Move  [t] Theme  [w] Walls  [e] End  [r] Retry  [n] New  [x] Challenge  [m] Menu  [q] Quit"
     elif challenge is not None:
-        foot = " [x] Exit  [↑↓] Scroll Ranks  [f] Skip 1  [F] Finish All  [e] End  [g] Gen  [r] Re-Run  [n] New  [+/-] Speed  [m] Menu  [q] Quit"
+        foot = " [↑↓] Select/Scroll  [Enter] Replay  [f] Skip  [F] Finish All  [t] Theme  [w] Walls  [e] End  [x] Exit  [m] Menu  [q] Quit"
     else:
-        foot = f" [x] Challenge({len(SOLVER_KEYS)})  [e] End  [g] Gen({len(GEN_KEYS)})  [a] Solver({len(SOLVER_KEYS)})  [1-4] Size  [c] Complex  [r] Re-Solve  [n] New  [m] Menu  [q] Quit"
-    out.append(f"{bg((16, 22, 38))}{fg((155, 185, 220))}{foot[:cols].ljust(cols)}{RESET}")
+        foot = " [x] Challenge  [a] Solvers(30)  [g] Gens(14)  [t] Theme  [w] Walls  [e] End  [1-4] Size  [c] Complex  [m] Menu  [q] Quit"
+    out.append(f"{bg(theme.panel_bg)}{fg((155, 185, 220))}{foot[:cols].ljust(cols)}{RESET}")
     return "".join(out)
 
 
 def render_menu(cfg: MazeConfig, cursor: int) -> str:
     cols, rows = get_term_size()
+    theme = THEME_BY_KEY.get(cfg.theme, THEMES[0])
     rw, rh = compute_room_dims(cols, rows, cfg.size, cfg.challenge)
     out: List[str] = ["\033[H\033[2J"]
     out.append(
         f" {BOLD}{fg((85, 245, 255))}✦ TERMINAL MAZE LAB{RESET}  "
-        f"{fg((155, 185, 220))}Window {cols}×{rows} → {rw}×{rh} rooms • Green Path / Red Wrong Turns{RESET}\n"
+        f"{fg((155, 185, 220))}Window {cols}×{rows} → {rw}×{rh} rooms • 14 Generators • 30 Solvers • 5 Themes{RESET}\n"
     )
-    out.append(f"{fg((60, 85, 130))}{'─' * cols}{RESET}\n")
+    out.append(f"{fg(theme.border)}{'─' * cols}{RESET}\n")
+
+    solver_val = PACK_LABELS[cfg.challenge_pack] if cfg.mode == "challenge" else (
+        "Human Controls (WASD/Arrows)" if cfg.mode == "play" else SOLVER_LABELS[cfg.solver_algo]
+    )
+    go_label = {
+        "challenge": "▶ START CHALLENGE",
+        "play":      "▶ PLAY MAZE",
+        "race":      "▶ START AI RACE",
+    }.get(cfg.mode, "▶ GENERATE & SOLVE")
 
     items = [
-        ("Mode",           f"CHALLENGE (Race All {len(SOLVER_KEYS)} Solvers + Live Ranking!)" if cfg.challenge else "Single Solver"),
-        ("Maze Size",      f"{SIZE_LABELS[cfg.size]}  [{rw}×{rh}]"),
-        ("Complexity",     COMPLEXITY_LABELS[cfg.complexity]),
-        ("End Location",   END_LABELS.get(cfg.end_mode, f"Custom {cfg.custom_end}")),
-        (f"Generator ({len(GEN_KEYS)})", GEN_LABELS[cfg.gen_algo]),
-        (f"Solver ({len(SOLVER_KEYS)})", f"ALL {len(SOLVER_KEYS)} SOLVERS (Challenge Mode)" if cfg.challenge else SOLVER_LABELS[cfg.solver_algo]),
-        ("Anim Speed",     f"{cfg.speed.upper()} ({int(SPEED_MAP[cfg.speed])} steps/s)"),
-        ("Instant Carve",  "ON (Jump straight to solving)" if cfg.instant_gen else "OFF (Watch maze carve live)"),
-        ("Auto-Loop",      "ON (Endless generate → solve)" if cfg.auto_loop else "OFF (Pause when solved)"),
-        ("▶ START CHALLENGE" if cfg.challenge else "▶ GENERATE & SOLVE",
-         f"Race all {len(SOLVER_KEYS)} solvers head-to-head with live side rankings!" if cfg.challenge else "Carve the maze and watch it solve!"),
+        ("Mode",            GAME_MODE_LABELS[cfg.mode]),
+        ("Challenge Pack",  PACK_LABELS[cfg.challenge_pack] if cfg.mode == "challenge" else "(Only in Challenge Mode)"),
+        ("Maze Size",       f"{SIZE_LABELS[cfg.size]}  [{rw}×{rh}]"),
+        ("Complexity",      COMPLEXITY_LABELS[cfg.complexity]),
+        ("End Location",    END_LABELS.get(cfg.end_mode, f"Custom {cfg.custom_end}")),
+        (f"Generator ({len(GEN_KEYS)})",  GEN_LABELS[cfg.gen_algo]),
+        (f"Solver ({len(SOLVER_KEYS)})",  solver_val),
+        ("Color Theme",     f"{theme.name} ({theme.key})  │  Walls: {'Blueprint Lines' if cfg.blueprint_walls else 'Solid Blocks'}"),
+        ("Anim Speed",      f"{cfg.speed.upper()} ({int(SPEED_MAP[cfg.speed])} steps/s)  │  Instant Carve: {'ON' if cfg.instant_gen else 'OFF'}"),
+        ("Auto-Loop",       "ON (Endless generate → solve)" if cfg.auto_loop else "OFF (Pause when finished)"),
+        (go_label,          "Launch straight into the Neon Maze Lab!"),
     ]
 
     for idx, (label, val) in enumerate(items):
@@ -2868,14 +3067,14 @@ def render_menu(cfg: MazeConfig, cursor: int) -> str:
         is_go = (idx == len(items) - 1)
         if is_sel:
             bcol = (155, 110, 22) if (is_go and cfg.challenge) else ((30, 135, 90) if is_go else (35, 78, 125))
-            out.append(f" {bg(bcol)}{BOLD}{fg((255, 255, 255))} ▶ {label:<18}  {val:<48} {RESET}\033[K\n")
+            out.append(f" {bg(bcol)}{BOLD}{fg((255, 255, 255))} ▶ {label:<18}  {val:<52} {RESET}\033[K\n")
         else:
             lcol = (255, 215, 75) if (is_go and cfg.challenge) else ((85, 255, 165) if is_go else (165, 200, 235))
             out.append(f"    {fg(lcol)}{label:<18}{RESET}  {fg((220, 230, 245))}{val}{RESET}\033[K\n")
 
-    out.append(f"\n{fg((60, 85, 130))}{'─' * cols}{RESET}\n")
-    out.append(f" {fg((135, 175, 215))}[↑↓/WS] Navigate   [←→/AD/Space/Enter] Change Option   [Enter on START] Run   [q] Quit{RESET}\n")
-    out.append(f" {fg((110, 145, 180))}Tip: Press [x] anytime for Challenge Mode, or [e] to move the End (★) interactively!{RESET}\n")
+    out.append(f"\n{fg(theme.border)}{'─' * cols}{RESET}\n")
+    out.append(f" {fg((135, 175, 215))}[↑↓/WS] Navigate   [←→/AD/Space/Enter] Change Option   [w] Toggle Walls   [Enter on START] Go   [q] Quit{RESET}\n")
+    out.append(f" {fg((110, 145, 180))}Live Keys: [a] 30-Solver Picker  [g] 14-Generator Picker  [t] Theme  [w] Blueprint Walls  [e] Move End  [x] Challenge{RESET}\n")
     return "".join(out)
 
 
@@ -3008,7 +3207,11 @@ def parse_args() -> argparse.Namespace:
         description="True-color terminal maze generator & solver (green active path, red wrong turns).",
     )
     p.add_argument("-x", "--challenge", action="store_true",
-                   help=f"Challenge Mode: race all {len(SOLVER_KEYS)} solvers on the same maze with live times, dead ends & rankings.")
+                   help="Challenge Mode: race solvers on the same maze with live times, dead ends & rankings.")
+    p.add_argument("--pack", choices=PACK_KEYS, default="all",
+                   help="Challenge solver pack: all (30), flood (5), smart (12), or classic (7).")
+    p.add_argument("--play", action="store_true", help="Play Mode: solve the generated maze yourself with WASD/Arrows!")
+    p.add_argument("--race", action="store_true", help="Race vs AI Mode: race head-to-head against the chosen solver!")
     p.add_argument("--quick", action="store_true", help="Skip the setup menu and start generating immediately.")
     p.add_argument("-s", "--size", choices=("small", "medium", "big", "large", "full"), default="medium",
                    help="Maze size: small, medium (default), big/large, or full (fills window).")
@@ -3020,12 +3223,29 @@ def parse_args() -> argparse.Namespace:
                    help=f"Generation algorithm ({len(GEN_KEYS)} available): {', '.join(GEN_KEYS)}.")
     p.add_argument("-a", "--solver", choices=SOLVER_KEYS, default="dfs",
                    help=f"Solving algorithm ({len(SOLVER_KEYS)} available): {', '.join(SOLVER_KEYS)}.")
-    p.add_argument("--list", action="store_true", help="List all 14 generators and 14 solvers and exit.")
+    p.add_argument("--theme", choices=THEME_KEYS, default="cyber",
+                   help="Visual theme: cyber (default), matrix, amber, nord, vapor.")
+    p.add_argument("--blueprint", action="store_true", help="Render connected neon blueprint wireframe walls.")
+    p.add_argument("--list", action="store_true", help="List all 14 generators and 30 solvers and exit.")
     p.add_argument("--speed", choices=SPEED_KEYS, default="normal", help="Animation speed (default: normal).")
     p.add_argument("--instant-gen", action="store_true", help="Skip generation animation and jump straight to solving.")
     p.add_argument("--loop", action="store_true", help="Automatically generate and solve new mazes endlessly.")
     p.add_argument("--headless-verify", action="store_true", help=argparse.SUPPRESS)
     return p.parse_args()
+
+
+def _shortest_path_len(maze: Maze) -> int:
+    q: deque[Tuple[Pos, int]] = deque([(maze.start, 1)])
+    seen: Set[Pos] = {maze.start}
+    while q:
+        cur, d = q.popleft()
+        if cur == maze.end:
+            return d
+        for nb in maze.open_neighbors(cur):
+            if nb not in seen:
+                seen.add(nb)
+                q.append((nb, d + 1))
+    return 0
 
 
 def main() -> int:
@@ -3037,12 +3257,17 @@ def main() -> int:
         print(f"\nMaze Solvers ({len(SOLVER_ALGOS)}):")
         for i, (k, short, desc) in enumerate(SOLVER_ALGOS, 1):
             print(f"  [{i:>2}] {k:<13} ({short:<12}) — {desc}")
+        print("\nChallenge Packs (--pack): " + ", ".join(f"{k} ({len(v)})" for k, v in PACK_SOLVERS.items()))
+        print("Themes (--theme):         " + ", ".join(THEME_KEYS))
         return 0
 
     end_mode, custom_end = parse_end_arg(args.end)
     size_norm = "big" if args.size == "large" else args.size
+    init_mode = "challenge" if args.challenge else ("race" if args.race else ("play" if args.play else "single"))
 
     cfg = MazeConfig(
+        mode=init_mode,
+        challenge_pack=args.pack,
         size=size_norm,
         complexity=args.complexity,
         end_mode=end_mode,
@@ -3050,9 +3275,10 @@ def main() -> int:
         gen_algo=args.gen,
         solver_algo=args.solver,
         speed=args.speed,
+        theme=args.theme,
+        blueprint_walls=args.blueprint,
         instant_gen=args.instant_gen,
         auto_loop=args.loop,
-        challenge=args.challenge,
     )
 
     if args.headless_verify:
@@ -3063,7 +3289,7 @@ def main() -> int:
             pass
         m.place_end_by_mode(cfg.end_mode, cfg.custom_end)
         if cfg.challenge:
-            ch = ChallengeState(list(SOLVER_KEYS))
+            ch = ChallengeState(list(PACK_SOLVERS[cfg.challenge_pack]))
             for algo in ch.queue:
                 t0 = time.perf_counter()
                 for _ in solve_maze_steps(m, algo):
@@ -3114,14 +3340,17 @@ def main() -> int:
             sys.stdout.write("\033[?1049h\033[?25l\033[?1l\033[2J\033[H")
             sys.stdout.flush()
 
-        cli_direct = args.quick or args.challenge or len(sys.argv) > 1
+        cli_direct = args.quick or args.challenge or args.play or args.race or len(sys.argv) > 1
         in_menu = not cli_direct
-        menu_cursor = 9
+        menu_cursor = 10
 
         maze: Optional[Maze] = None
         phase = "generating"  # "generating", "solving", "done"
         stepper: Optional[Generator[None, None, None]] = None
         challenge: Optional[ChallengeState] = None
+        human: Optional[HumanPlayState] = None
+        overlay_picker: Optional[str] = None  # None, "solver", "gen"
+        picker_idx = 0
         paused = False
         pick_mode: Optional[str] = None
         pick_cursor: Pos = (1, 1)
@@ -3133,6 +3362,9 @@ def main() -> int:
 
         def current_rate(cur_maze: Maze, cur_phase: str) -> float:
             area_boost = max(1.0, (cur_maze.rw * cur_maze.rh) / 220.0) if cur_phase == "generating" else max(1.0, (cur_maze.rw * cur_maze.rh) / 360.0)
+            if cfg.mode == "race" and cur_phase == "solving":
+                # Keep AI rival at an exciting, beatable human pace!
+                return max(4.0, (SPEED_MAP[cfg.speed] * 0.22) * speed_mults[speed_idx])
             return SPEED_MAP[cfg.speed] * speed_mults[speed_idx] * area_boost
 
         def begin_challenge_solver() -> None:
@@ -3148,6 +3380,7 @@ def main() -> int:
                 return
             challenge.active_elapsed = 0.0
             challenge.hold_until = None
+            challenge.inspecting_algo = None
             step_accum = 0.0
             phase = "solving"
             stepper = solve_maze_steps(maze, algo)
@@ -3162,10 +3395,10 @@ def main() -> int:
                 return
             elapsed = challenge.active_elapsed
             if fast_skipped:
-                # Fair simulated time based on current solve rate so skipping doesn't distort ranks!
                 rate = max(1.0, current_rate(maze, "solving"))
                 elapsed = max(elapsed, maze.solve_steps / rate)
                 challenge.active_elapsed = elapsed
+            challenge.last_finished_algo = algo
             challenge.results.append(ChallengeResult(
                 algo=algo,
                 short_name=SOLVER_SHORT[algo],
@@ -3178,35 +3411,69 @@ def main() -> int:
             ))
             stepper = None
             if challenge.current_idx + 1 < len(challenge.queue):
-                challenge.hold_until = time.monotonic() + (0.35 if fast_skipped else 1.15)
+                challenge.hold_until = time.monotonic() + (0.28 if fast_skipped else 1.0)
             else:
                 challenge.current_idx += 1
                 challenge.hold_until = None
+                challenge.selected_rank = 0
                 phase = "done"
                 solved_at = time.monotonic()
             dirty = True
 
+        def start_play_or_solve() -> None:
+            nonlocal phase, stepper, challenge, human, paused, solved_at, step_accum, dirty
+            if maze is None:
+                return
+            paused = False
+            solved_at = None
+            step_accum = 0.0
+            maze.clear_solve()
+            if cfg.mode == "challenge":
+                human = None
+                challenge = ChallengeState(list(PACK_SOLVERS[cfg.challenge_pack]))
+                begin_challenge_solver()
+            elif cfg.mode == "play":
+                challenge = None
+                stepper = None
+                opt = _shortest_path_len(maze)
+                human = HumanPlayState(maze.start, [maze.start], {maze.start}, optimal_len=opt)
+                maze.mark_green(maze.start)
+                phase = "solving"
+            elif cfg.mode == "race":
+                challenge = None
+                opt = _shortest_path_len(maze)
+                human = HumanPlayState(maze.start, [maze.start], {maze.start}, optimal_len=opt)
+                phase = "solving"
+                stepper = solve_maze_steps(maze, cfg.solver_algo)
+            else:
+                challenge = None
+                human = None
+                phase = "solving"
+                stepper = solve_maze_steps(maze, cfg.solver_algo)
+            dirty = True
+
         def start_new_maze() -> None:
-            nonlocal maze, phase, stepper, challenge, paused, pick_mode, solved_at, dirty, step_accum, last_term_size
+            nonlocal maze, phase, stepper, challenge, human, paused, pick_mode, solved_at, dirty, step_accum, last_term_size
             cols_now, rows_now = get_term_size()
             last_term_size = (cols_now, rows_now)
             rw, rh = compute_room_dims(cols_now, rows_now, cfg.size, cfg.challenge)
             maze = Maze(rw, rh)
-            challenge = ChallengeState(list(SOLVER_KEYS)) if cfg.challenge else None
+            challenge = ChallengeState(list(PACK_SOLVERS[cfg.challenge_pack])) if cfg.challenge else None
+            human = None
             paused = False
             pick_mode = None
             solved_at = None
             step_accum = 0.0
             gen = generate_maze_steps(maze, cfg.gen_algo, cfg.complexity)
-            if cfg.instant_gen:
-                for _ in gen:
-                    pass
-                maze.place_end_by_mode(cfg.end_mode, cfg.custom_end)
-                if challenge is not None:
-                    begin_challenge_solver()
+            if cfg.instant_gen or cfg.mode in ("play", "race"):
+                if cfg.instant_gen:
+                    for _ in gen:
+                        pass
+                    maze.place_end_by_mode(cfg.end_mode, cfg.custom_end)
+                    start_play_or_solve()
                 else:
-                    phase = "solving"
-                    stepper = solve_maze_steps(maze, cfg.solver_algo)
+                    phase = "generating"
+                    stepper = gen
             else:
                 phase = "generating"
                 stepper = gen
@@ -3215,20 +3482,9 @@ def main() -> int:
                 sys.stdout.write("\033[2J\033[H")
 
         def restart_solve() -> None:
-            nonlocal phase, stepper, challenge, paused, solved_at, dirty, step_accum
             if maze is None:
                 return
-            paused = False
-            solved_at = None
-            step_accum = 0.0
-            if cfg.challenge:
-                challenge = ChallengeState(list(SOLVER_KEYS))
-                begin_challenge_solver()
-            else:
-                challenge = None
-                phase = "solving"
-                stepper = solve_maze_steps(maze, cfg.solver_algo)
-            dirty = True
+            start_play_or_solve()
 
         def finish_phase_now() -> None:
             nonlocal phase, stepper, solved_at, dirty
@@ -3244,11 +3500,7 @@ def main() -> int:
                 pass
             if phase == "generating":
                 maze.place_end_by_mode(cfg.end_mode, cfg.custom_end)
-                if challenge is not None:
-                    begin_challenge_solver()
-                else:
-                    phase = "solving"
-                    stepper = solve_maze_steps(maze, cfg.solver_algo)
+                start_play_or_solve()
             elif phase == "solving":
                 if challenge is not None:
                     record_challenge_finish(fast_skipped=True)
@@ -3272,7 +3524,7 @@ def main() -> int:
                 dirty = True
                 if is_tty:
                     sys.stdout.write("\033[2J\033[H")
-                if not in_menu and cfg.size == "full":
+                if not in_menu and overlay_picker is None and cfg.size == "full":
                     start_new_maze()
 
             while True:
@@ -3281,38 +3533,97 @@ def main() -> int:
                     break
                 dirty = True
 
+                # Interactive 30-Solver or 14-Generator Picker overlay
+                if overlay_picker is not None:
+                    entries = SOLVER_KEYS if overlay_picker == "solver" else GEN_KEYS
+                    cols_now, _ = get_term_size()
+                    n_cols = 3 if (overlay_picker == "solver" and cols_now >= 102) else (2 if cols_now >= 68 else 1)
+                    per_col = (len(entries) + n_cols - 1) // n_cols
+                    if key in ("q", "Q", "\x03"):
+                        running = False
+                        break
+                    elif key == "ESC":
+                        overlay_picker = None
+                        if is_tty:
+                            sys.stdout.write("\033[2J\033[H")
+                    elif key in ("\r", "\n", " "):
+                        chosen_k = entries[picker_idx]
+                        kind = overlay_picker
+                        overlay_picker = None
+                        if is_tty:
+                            sys.stdout.write("\033[2J\033[H")
+                        if kind == "solver":
+                            cfg.solver_algo = chosen_k
+                            if cfg.mode == "challenge":
+                                cfg.mode = "single"
+                            if not in_menu and maze is not None and phase != "generating":
+                                restart_solve()
+                        else:
+                            cfg.gen_algo = chosen_k
+                            if not in_menu:
+                                start_new_maze()
+                    elif key in ("UP", "k", "K", "w", "W"):
+                        picker_idx = (picker_idx - 1) % len(entries)
+                    elif key in ("DOWN", "j", "J", "s", "S"):
+                        picker_idx = (picker_idx + 1) % len(entries)
+                    elif key in ("RIGHT", "l", "L", "d", "D"):
+                        picker_idx = min(len(entries) - 1, picker_idx + per_col)
+                    elif key in ("LEFT", "h", "H", "a", "A"):
+                        picker_idx = max(0, picker_idx - per_col)
+                    continue
+
                 if in_menu:
                     if key in ("q", "Q", "\x03"):
                         running = False
                         break
+                    if key in ("w", "W") and menu_cursor == 7:
+                        cfg.blueprint_walls = not cfg.blueprint_walls
+                        continue
                     if key in ("UP", "k", "K", "w", "W"):
-                        menu_cursor = (menu_cursor - 1) % 10
+                        menu_cursor = (menu_cursor - 1) % 11
                     elif key in ("DOWN", "j", "J", "s", "S"):
-                        menu_cursor = (menu_cursor + 1) % 10
+                        menu_cursor = (menu_cursor + 1) % 11
                     elif key in ("LEFT", "h", "H", "a", "A", "RIGHT", "l", "L", "d", "D", " ", "\r", "\n"):
                         delta = -1 if key in ("LEFT", "h", "H", "a", "A") else 1
                         if menu_cursor == 0:
-                            cfg.challenge = not cfg.challenge
+                            cfg.mode = GAME_MODE_KEYS[(GAME_MODE_KEYS.index(cfg.mode) + delta) % len(GAME_MODE_KEYS)]
                         elif menu_cursor == 1:
-                            cfg.size = SIZE_KEYS[(SIZE_KEYS.index(cfg.size) + delta) % len(SIZE_KEYS)]
+                            if cfg.mode == "challenge":
+                                cfg.challenge_pack = PACK_KEYS[(PACK_KEYS.index(cfg.challenge_pack) + delta) % len(PACK_KEYS)]
                         elif menu_cursor == 2:
-                            cfg.complexity = COMPLEXITY_KEYS[(COMPLEXITY_KEYS.index(cfg.complexity) + delta) % len(COMPLEXITY_KEYS)]
+                            cfg.size = SIZE_KEYS[(SIZE_KEYS.index(cfg.size) + delta) % len(SIZE_KEYS)]
                         elif menu_cursor == 3:
+                            cfg.complexity = COMPLEXITY_KEYS[(COMPLEXITY_KEYS.index(cfg.complexity) + delta) % len(COMPLEXITY_KEYS)]
+                        elif menu_cursor == 4:
                             ci = END_KEYS.index(cfg.end_mode) if cfg.end_mode in END_KEYS else 0
                             cfg.end_mode = END_KEYS[(ci + delta) % len(END_KEYS)]
                             cfg.custom_end = None
-                        elif menu_cursor == 4:
-                            cfg.gen_algo = GEN_KEYS[(GEN_KEYS.index(cfg.gen_algo) + delta) % len(GEN_KEYS)]
                         elif menu_cursor == 5:
-                            if not cfg.challenge:
-                                cfg.solver_algo = SOLVER_KEYS[(SOLVER_KEYS.index(cfg.solver_algo) + delta) % len(SOLVER_KEYS)]
+                            if key in ("\r", "\n"):
+                                overlay_picker = "gen"
+                                picker_idx = GEN_KEYS.index(cfg.gen_algo)
+                            else:
+                                cfg.gen_algo = GEN_KEYS[(GEN_KEYS.index(cfg.gen_algo) + delta) % len(GEN_KEYS)]
                         elif menu_cursor == 6:
-                            cfg.speed = SPEED_KEYS[(SPEED_KEYS.index(cfg.speed) + delta) % len(SPEED_KEYS)]
+                            if cfg.mode in ("single", "race"):
+                                if key in ("\r", "\n"):
+                                    overlay_picker = "solver"
+                                    picker_idx = SOLVER_KEYS.index(cfg.solver_algo)
+                                else:
+                                    cfg.solver_algo = SOLVER_KEYS[(SOLVER_KEYS.index(cfg.solver_algo) + delta) % len(SOLVER_KEYS)]
                         elif menu_cursor == 7:
-                            cfg.instant_gen = not cfg.instant_gen
+                            if key == " ":
+                                cfg.blueprint_walls = not cfg.blueprint_walls
+                            else:
+                                cfg.theme = THEME_KEYS[(THEME_KEYS.index(cfg.theme) + delta) % len(THEME_KEYS)]
                         elif menu_cursor == 8:
+                            if key == " ":
+                                cfg.instant_gen = not cfg.instant_gen
+                            else:
+                                cfg.speed = SPEED_KEYS[(SPEED_KEYS.index(cfg.speed) + delta) % len(SPEED_KEYS)]
+                        elif menu_cursor == 9:
                             cfg.auto_loop = not cfg.auto_loop
-                        elif menu_cursor == 9 and key in ("\r", "\n", " "):
+                        elif menu_cursor == 10 and key in ("\r", "\n", " "):
                             in_menu = False
                             start_new_maze()
                     continue
@@ -3353,6 +3664,56 @@ def main() -> int:
                         pick_cursor = (nx, ny)
                     continue
 
+                # Human movement in Play & Race-vs-AI modes!
+                if human is not None and maze is not None and phase != "generating" and not human.finished:
+                    mv_d: Optional[Pos] = None
+                    if key in ("UP", "w", "W"):
+                        mv_d = (0, -1)
+                    elif key in ("DOWN", "s", "S"):
+                        mv_d = (0, 1)
+                    elif key in ("LEFT", "a", "A"):
+                        mv_d = (-1, 0)
+                    elif key in ("RIGHT", "d", "D"):
+                        mv_d = (1, 0)
+                    if mv_d is not None:
+                        # Step 1 cell (and auto-step through 1-wide corridor wall-bridge into next room for crisp feel!)
+                        hx, hy = human.pos
+                        nx, ny = hx + mv_d[0], hy + mv_d[1]
+                        if 0 <= nx < maze.gw and 0 <= ny < maze.gh and maze.grid[ny][nx] != WALL:
+                            for step_pos in ((nx, ny), (nx + mv_d[0], ny + mv_d[1])):
+                                sx, sy = step_pos
+                                if not (0 <= sx < maze.gw and 0 <= sy < maze.gh) or maze.grid[sy][sx] == WALL:
+                                    break
+                                if len(human.path) >= 2 and human.path[-2] == step_pos:
+                                    wrong = human.path.pop()
+                                    if human.advancing:
+                                        human.dead_ends += 1
+                                        human.advancing = False
+                                    if cfg.mode == "play":
+                                        maze.mark_red(wrong)
+                                else:
+                                    human.path.append(step_pos)
+                                    human.visited.add(step_pos)
+                                    human.advancing = True
+                                    if cfg.mode == "play":
+                                        maze.mark_green(step_pos)
+                                human.pos = step_pos
+                                human.steps += 1
+                                if human.pos == maze.end:
+                                    human.finished = True
+                                    if human.won_race is None:
+                                        human.won_race = "YOU"
+                                    phase = "done"
+                                    stepper = None
+                                    if cfg.mode == "play":
+                                        for p in human.path:
+                                            maze.grid[p[1]][p[0]] = SOLUTION
+                                    break
+                                # Stop at rooms/junctions (odd, odd)
+                                if (sx & 1) == 1 and (sy & 1) == 1:
+                                    break
+                        continue
+
                 # Live maze hotkeys
                 if key in ("q", "Q", "ESC", "\x03"):
                     running = False
@@ -3360,10 +3721,13 @@ def main() -> int:
                 elif key in ("m", "M"):
                     in_menu = True
                     break
+                elif key in ("t", "T"):
+                    cfg.theme = THEME_KEYS[(THEME_KEYS.index(cfg.theme) + 1) % len(THEME_KEYS)]
+                elif key in ("w", "W") and human is None:
+                    cfg.blueprint_walls = not cfg.blueprint_walls
                 elif key in ("x", "X"):
-                    cfg.challenge = not cfg.challenge
+                    cfg.mode = "single" if cfg.mode == "challenge" else "challenge"
                     if maze is not None and phase != "generating":
-                        # Ensure sidebar fits cleanly on toggle; re-fit if needed
                         cols_now, rows_now = get_term_size()
                         sb = compute_sidebar_width(cols_now, cfg.challenge)
                         if cfg.challenge and sb > 0 and (maze.gw * 2 + 1 + sb > cols_now):
@@ -3384,7 +3748,6 @@ def main() -> int:
                 elif key == "f":
                     finish_phase_now()
                 elif key == "F":
-                    # Shift+F: fast-complete the entire remaining Challenge immediately!
                     if challenge is not None and maze is not None:
                         if phase == "generating":
                             finish_phase_now()
@@ -3396,17 +3759,31 @@ def main() -> int:
                                 for _ in stepper:
                                     pass
                                 record_challenge_finish(fast_skipped=True)
-                        # Display the #1 winner's green/red solution path on the maze!
                         ranked_w = challenge.ranked()
                         if ranked_w:
+                            challenge.inspecting_algo = ranked_w[0].algo
                             for _ in solve_maze_steps(maze, ranked_w[0].algo):
                                 pass
                     else:
                         finish_phase_now()
                 elif key in ("UP", "k", "K") and challenge is not None:
-                    challenge.scroll_offset = max(0, challenge.scroll_offset - 1)
+                    if challenge.done:
+                        challenge.selected_rank = max(0, challenge.selected_rank - 1)
+                    else:
+                        challenge.scroll_offset = max(0, challenge.scroll_offset - 1)
                 elif key in ("DOWN", "j", "J") and challenge is not None:
-                    challenge.scroll_offset += 1
+                    if challenge.done:
+                        challenge.selected_rank = min(max(0, len(challenge.results) - 1), challenge.selected_rank + 1)
+                    else:
+                        challenge.scroll_offset += 1
+                elif key in ("\r", "\n") and challenge is not None and challenge.done and maze is not None:
+                    # Replay / Inspect the selected solver from the 30-rank leaderboard!
+                    ranked_list = challenge.ranked()
+                    if 0 <= challenge.selected_rank < len(ranked_list):
+                        sel_algo = ranked_list[challenge.selected_rank].algo
+                        challenge.inspecting_algo = sel_algo
+                        for _ in solve_maze_steps(maze, sel_algo):
+                            pass
                 elif key in (" ", "p", "P"):
                     paused = not paused
                 elif key in ("+", "=", "]"):
@@ -3422,19 +3799,17 @@ def main() -> int:
                     start_new_maze()
                     break
                 elif key in ("g", "G"):
-                    cfg.gen_algo = GEN_KEYS[(GEN_KEYS.index(cfg.gen_algo) + 1) % len(GEN_KEYS)]
-                    start_new_maze()
-                    break
-                elif key in ("a", "A") and not cfg.challenge:
-                    cfg.solver_algo = SOLVER_KEYS[(SOLVER_KEYS.index(cfg.solver_algo) + 1) % len(SOLVER_KEYS)]
-                    if maze is not None and phase != "generating":
-                        restart_solve()
+                    overlay_picker = "gen"
+                    picker_idx = GEN_KEYS.index(cfg.gen_algo)
+                elif key in ("a", "A") and human is None:
+                    overlay_picker = "solver"
+                    picker_idx = SOLVER_KEYS.index(cfg.solver_algo)
                 elif key in ("e", "E") and maze is not None:
                     if phase == "generating":
                         finish_phase_now()
                     pick_mode = "end"
                     pick_cursor = maze.end
-                elif key in ("s", "S") and maze is not None:
+                elif key in ("s", "S") and maze is not None and human is None:
                     if phase == "generating":
                         finish_phase_now()
                     pick_mode = "start"
@@ -3442,6 +3817,15 @@ def main() -> int:
 
             if not running:
                 break
+
+            if overlay_picker is not None:
+                if is_tty and dirty:
+                    theme_now = THEME_BY_KEY.get(cfg.theme, THEMES[0])
+                    sys.stdout.write(render_picker_overlay(overlay_picker, picker_idx, theme_now))
+                    sys.stdout.flush()
+                    dirty = False
+                time.sleep(0.015)
+                continue
 
             if in_menu:
                 if is_tty and dirty:
@@ -3456,14 +3840,16 @@ def main() -> int:
             dt = min(0.08, now - last_time)
             last_time = now
 
+            if human is not None and phase == "solving" and not paused and not human.finished:
+                human.elapsed_s += dt
+
             if (now - last_anim) >= 0.055:
                 last_anim = now
                 tick += 1
                 maze.decay_flashes()
-                if phase == "done" or pick_mode is not None or maze.flash_red or maze.flash_green or (challenge is not None and phase == "solving"):
+                if phase == "done" or pick_mode is not None or maze.flash_red or maze.flash_green or (challenge is not None and phase == "solving") or (human is not None and not human.finished):
                     dirty = True
 
-            # Advance hold timer between solvers in Challenge Mode
             if not paused and pick_mode is None and challenge is not None and challenge.hold_until is not None:
                 if now >= challenge.hold_until:
                     challenge.current_idx += 1
@@ -3484,14 +3870,14 @@ def main() -> int:
                         except StopIteration:
                             if phase == "generating":
                                 maze.place_end_by_mode(cfg.end_mode, cfg.custom_end)
-                                if challenge is not None:
-                                    begin_challenge_solver()
-                                else:
-                                    phase = "solving"
-                                    stepper = solve_maze_steps(maze, cfg.solver_algo)
+                                start_play_or_solve()
                             else:
                                 if challenge is not None:
                                     record_challenge_finish(fast_skipped=False)
+                                elif human is not None and cfg.mode == "race":
+                                    if human.won_race is None:
+                                        human.won_race = "AI"
+                                    stepper = None
                                 else:
                                     phase = "done"
                                     stepper = None
@@ -3502,7 +3888,7 @@ def main() -> int:
                 start_new_maze()
 
             if is_tty and dirty:
-                sys.stdout.write(render_maze(maze, cfg, phase, paused, speed_mults[speed_idx], pick_mode, pick_cursor, tick, challenge))
+                sys.stdout.write(render_maze(maze, cfg, phase, paused, speed_mults[speed_idx], pick_mode, pick_cursor, tick, challenge, human))
                 sys.stdout.flush()
                 dirty = False
 
