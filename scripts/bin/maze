@@ -319,6 +319,7 @@ class MazeConfig:
     theme: str = "cyber"            # cyber, matrix, amber, nord, vapor
     blueprint_walls: bool = False   # False = Solid blocks, True = Neon Blueprint lines
     show_info: bool = True          # Live right-hand solver logic & telemetry panel
+    best_path_mode: str = "on"      # Assumed best path view while solving: "on", "focus", "off"
     speed_run: bool = True          # Micromouse competition Start->Finish physics speed sprint
     rank_by: str = "search"         # Challenge ranking: "search" (solve time) or "run" (MM speed run)
     instant_gen: bool = False
@@ -645,6 +646,8 @@ class Maze:
         self.flash_red: Dict[Pos, int] = {}      # Recent wrong cells flashing bright red
         self.flash_green: Dict[Pos, int] = {}    # Recent forward cells flashing bright green
         self.solution_path: List[Pos] = []
+        self.best_path_so_far: List[Pos] = []    # Solver's current assumed best path so far
+        self.projected_path: List[Pos] = []      # Solver's projected future route ahead (D* Lite, LPA*, Blind FF, etc.)
         self.speed_profile: Optional[SpeedRunProfile] = None
 
         # Live stats
@@ -665,6 +668,8 @@ class Maze:
         self.flash_red.clear()
         self.flash_green.clear()
         self.solution_path.clear()
+        self.best_path_so_far.clear()
+        self.projected_path.clear()
         self.speed_profile = None
         self.solve_steps = 0
         self.wrong_cells = 0
@@ -1356,6 +1361,72 @@ def generate_maze_steps(maze: Maze, algo: str, complexity: str) -> Generator[Non
 # Animated Maze Solvers (GREEN Active Path -> RED Wrong Turns / Backtracks!)
 # =============================================================================
 
+def _trace_parent_chain(parent: Dict[Pos, Optional[Pos]], tip: Pos, limit: int = 4096) -> List[Pos]:
+    """Reconstruct Start -> tip chain from a parent dict."""
+    chain: List[Pos] = []
+    u: Optional[Pos] = tip
+    seen: Set[Pos] = set()
+    while u is not None and u not in seen and len(chain) < limit:
+        seen.add(u)
+        chain.append(u)
+        u = parent.get(u)
+    chain.reverse()
+    return chain
+
+
+def _trace_gradient_path(
+    origin: Pos,
+    goal: Pos,
+    dist_map: Dict[Pos, Any],
+    nbs_fn: Any,
+    max_len: int,
+) -> List[Pos]:
+    """Project the solver's current assumed fastest path ahead by descending dist_map toward goal."""
+    out: List[Pos] = [origin]
+    seen: Set[Pos] = {origin}
+    cur = origin
+    inf_v = 10**12
+    for _ in range(max_len):
+        if cur == goal:
+            break
+        nbs = [nb for nb in nbs_fn(cur) if nb not in seen]
+        if not nbs:
+            break
+        nxt = min(nbs, key=lambda p: (dist_map.get(p, inf_v), abs(p[0] - goal[0]) + abs(p[1] - goal[1])))
+        if dist_map.get(nxt, inf_v) >= inf_v:
+            break
+        seen.add(nxt)
+        out.append(nxt)
+        cur = nxt
+    return out
+
+
+def _infer_best_path_from_green(maze: Maze) -> List[Pos]:
+    """Universal fallback: shortest path through currently explored GREEN cells from Start to active_tip (or closest to Goal)."""
+    start, goal = maze.start, maze.end
+    grid = maze.grid
+    if grid[start[1]][start[0]] not in (GREEN, SOLUTION):
+        return []
+    q: deque[Pos] = deque([start])
+    par: Dict[Pos, Optional[Pos]] = {start: None}
+    tip = maze.active_tip
+    best_p = start
+    best_h = abs(start[0] - goal[0]) + abs(start[1] - goal[1])
+    while q:
+        u = q.popleft()
+        if tip is not None and u == tip:
+            return _trace_parent_chain(par, u)
+        hu = abs(u[0] - goal[0]) + abs(u[1] - goal[1])
+        if hu < best_h:
+            best_h = hu
+            best_p = u
+        for nb in maze.open_neighbors(u):
+            if nb not in par and grid[nb[1]][nb[0]] in (GREEN, SOLUTION):
+                par[nb] = u
+                q.append(nb)
+    return _trace_parent_chain(par, best_p)
+
+
 def _finalize_solution(maze: Maze, path: List[Pos]) -> Generator[None, None, None]:
     """Turn any non-solution green exploration cells red, then sweep the final green path."""
     sol_set = set(path)
@@ -1363,6 +1434,8 @@ def _finalize_solution(maze: Maze, path: List[Pos]) -> Generator[None, None, Non
         for x in range(maze.gw):
             if maze.grid[y][x] == GREEN and (x, y) not in sol_set:
                 maze.mark_red((x, y))
+    maze.best_path_so_far = list(path)
+    maze.projected_path.clear()
     maze.solution_path = list(path)
     maze.speed_profile = compute_speed_run_profile(maze.solution_path)
     for p in path:
@@ -1404,6 +1477,7 @@ def solve_maze_steps(maze: Maze, algo: str) -> Generator[None, None, None]:
                 stack.append(nxt)
                 advancing = True
                 maze.mark_green(nxt)
+                maze.best_path_so_far = list(stack)
                 maze.active_tip = nxt
                 maze.solve_steps += 1
                 yield
@@ -1414,6 +1488,7 @@ def solve_maze_steps(maze: Maze, algo: str) -> Generator[None, None, None]:
                 dead = stack.pop()
                 maze.mark_red(dead)
                 maze.backtracks += 1
+                maze.best_path_so_far = list(stack)
                 maze.active_tip = stack[-1] if stack else dead
                 maze.solve_steps += 1
                 yield
@@ -1458,6 +1533,7 @@ def solve_maze_steps(maze: Maze, algo: str) -> Generator[None, None, None]:
                 maze.mark_green(p)
             active_chain = new_chain
 
+            maze.best_path_so_far = chain
             maze.active_tip = cur
             maze.solve_steps += 1
             yield
@@ -1517,6 +1593,8 @@ def solve_maze_steps(maze: Maze, algo: str) -> Generator[None, None, None]:
             return lp + rp
 
         turn_a = True
+        last_a = start
+        last_b = goal
         while pq_a and pq_b:
             use_a = turn_a or not pq_b
             turn_a = not turn_a
@@ -1525,7 +1603,10 @@ def solve_maze_steps(maze: Maze, algo: str) -> Generator[None, None, None]:
                 if cur in ca:
                     continue
                 ca.add(cur)
+                last_a = cur
                 maze.mark_green(cur)
+                maze.best_path_so_far = _trace_parent_chain(pa, last_a)
+                maze.projected_path = _trace_parent_chain(pb, last_b)
                 maze.active_tip = cur
                 maze.solve_steps += 1
                 yield
@@ -1552,7 +1633,10 @@ def solve_maze_steps(maze: Maze, algo: str) -> Generator[None, None, None]:
                 if cur in cb:
                     continue
                 cb.add(cur)
+                last_b = cur
                 maze.mark_green(cur)
+                maze.best_path_so_far = _trace_parent_chain(pa, last_a)
+                maze.projected_path = _trace_parent_chain(pb, last_b)
                 maze.active_tip = cur
                 maze.solve_steps += 1
                 yield
@@ -2043,6 +2127,8 @@ def solve_maze_steps(maze: Maze, algo: str) -> Generator[None, None, None]:
                 path_dl.append(nxt)
                 maze.mark_green(nxt)
             s_cur = nxt
+            maze.best_path_so_far = list(path_dl)
+            maze.projected_path = _trace_gradient_path(s_cur, goal, g_v, free_nbs, maze.gw * maze.gh)
             maze.active_tip = s_cur
             maze.solve_steps += 1
             yield
@@ -2157,12 +2243,14 @@ def solve_maze_steps(maze: Maze, algo: str) -> Generator[None, None, None]:
 
             blocked_wall: Optional[Pos] = None
             walked: List[Pos] = list(plan[:lcp])
-            for p in plan[lcp:]:
+            for idx_p, p in enumerate(plan[lcp:], lcp):
                 if maze.grid[p[1]][p[0]] == WALL:
                     blocked_wall = p
                     break
                 walked.append(p)
                 maze.mark_green(p)
+                maze.best_path_so_far = list(walked)
+                maze.projected_path = list(plan[idx_p:])
                 maze.active_tip = p
                 maze.solve_steps += 1
                 yield
@@ -2292,7 +2380,7 @@ def solve_maze_steps(maze: Maze, algo: str) -> Generator[None, None, None]:
                     break
                 local_seg = [min(nbs_c, key=h_rt)]
 
-            for step_node in local_seg[:3]:
+            for idx_s, step_node in enumerate(local_seg[:3]):
                 if len(path_rt) >= 2 and path_rt[-2] == step_node:
                     if advancing:
                         maze.dead_ends += 1
@@ -2305,6 +2393,8 @@ def solve_maze_steps(maze: Maze, algo: str) -> Generator[None, None, None]:
                     path_rt.append(step_node)
                     maze.mark_green(step_node)
                 cur = step_node
+                maze.best_path_so_far = list(path_rt)
+                maze.projected_path = list(local_seg[idx_s:])
                 maze.active_tip = cur
                 maze.solve_steps += 1
                 yield
@@ -2456,6 +2546,7 @@ def solve_maze_steps(maze: Maze, algo: str) -> Generator[None, None, None]:
                     maze.dead_ends += 1
                     maze.mark_red(dp)
                     maze.backtracks += 1
+            maze.projected_path = _trace_gradient_path(start, goal, phi, lambda u: nbs_map[u], maze.gw * maze.gh)
             maze.active_tip = goal if (sweep & 1) == 0 else start
             maze.solve_steps += 1
             yield
@@ -2480,6 +2571,7 @@ def solve_maze_steps(maze: Maze, algo: str) -> Generator[None, None, None]:
                 maze.mark_red(wrong)
                 maze.backtracks += 1
                 cur = path_pot[-1]
+            maze.best_path_so_far = list(path_pot)
             maze.active_tip = cur
             maze.solve_steps += 1
             yield
@@ -2521,6 +2613,7 @@ def solve_maze_steps(maze: Maze, algo: str) -> Generator[None, None, None]:
                     value_mc[nxt] = max(0.0, 1.0 - h_mc(nxt) / max_h)
                     cur = nxt
                     maze.mark_green(cur)
+                    maze.best_path_so_far = _trace_parent_chain(parent_mc, cur)
                     maze.active_tip = cur
                     maze.solve_steps += 1
                     yield
@@ -2589,6 +2682,7 @@ def solve_maze_steps(maze: Maze, algo: str) -> Generator[None, None, None]:
                 return
 
             # 4. Backpropagate rollout reward up the tree
+            maze.projected_path = list(roll_path)
             reward = max(0.0, 1.0 - best_r_h / max_h)
             bp_u: Optional[Pos] = cur
             while bp_u is not None:
@@ -2725,6 +2819,15 @@ def solve_maze_steps(maze: Maze, algo: str) -> Generator[None, None, None]:
                     nxt = min(nbs, key=lambda p: dm.get(p, 10**9))
                     cur = nxt
                     path_b.append(cur)
+            maze.best_path_so_far = list(path_b)
+            maze.projected_path = _trace_gradient_path(
+                cur,
+                goal,
+                dm,
+                lambda u: [(u[0] + dx, u[1] + dy) for dx, dy in DIRS
+                           if 0 <= u[0] + dx < maze.gw and 0 <= u[1] + dy < maze.gh and (u[0] + dx, u[1] + dy) not in known_walls],
+                maze.gw * maze.gh,
+            )
             maze.active_tip = cur
             maze.solve_steps += 1
             yield
@@ -2957,6 +3060,7 @@ def solve_maze_steps(maze: Maze, algo: str) -> Generator[None, None, None]:
             for p in new_c - act_a2:
                 maze.mark_green(p)
             act_a2 = new_c
+            maze.best_path_so_far = chain
             maze.active_tip = cur
             maze.solve_steps += 1
             yield
@@ -3015,6 +3119,12 @@ def solve_maze_steps(maze: Maze, algo: str) -> Generator[None, None, None]:
             cl_j.add(cur)
             for c_seg in edge_cells.get(cur, [cur]):
                 maze.mark_green(c_seg)
+            # Reconstruct full jumped corridor path Start -> cur for Best-Path view
+            j_nodes = _trace_parent_chain(par_j, cur)
+            j_best: List[Pos] = [start]
+            for jn in j_nodes[1:]:
+                j_best.extend(edge_cells.get(jn, [jn]))
+            maze.best_path_so_far = j_best
             maze.active_tip = cur
             maze.solve_steps += 1
             yield
@@ -3186,6 +3296,14 @@ def solve_maze_steps(maze: Maze, algo: str) -> Generator[None, None, None]:
             if cost > best_d.get((cur, d_in), 1e18):
                 continue
             maze.mark_green(cur)
+            # Trace current optimal Turn-Weighted Dijkstra path Start -> cur
+            d_best: List[Pos] = []
+            st_tr: Optional[Tuple[Pos, int]] = (cur, d_in)
+            while st_tr is not None:
+                d_best.append(st_tr[0])
+                st_tr = par_d.get(st_tr)
+            d_best.reverse()
+            maze.best_path_so_far = d_best
             maze.active_tip = cur
             maze.solve_steps += 1
             yield
@@ -3648,6 +3766,35 @@ def build_info_panel(
             if len(lines) < panel_h - 2:
                 p_row(f"{fg((110, 245, 175))}{e_s[:inner_w]}", min(len(e_s), inner_w))
 
+    # Live Assumed Fastest Path So Far (while actively solving!)
+    if phase == "solving" and cfg.best_path_mode != "off" and human is None and len(lines) < panel_h - 4:
+        p_row(f"{fg((55, 75, 115))}{'─' * inner_w}{RESET}", inner_w)
+        bp_mode_tag = cfg.best_path_mode.upper()
+        bp_hdr = f" ASSUMED BEST PATH [{bp_mode_tag}]"
+        p_row(f"{BOLD}{fg((65, 235, 255))}{bp_hdr[:inner_w]}{RESET}", min(len(bp_hdr), inner_w))
+        b_cur = maze.best_path_so_far if maze.best_path_so_far else _infer_best_path_from_green(maze)
+        p_ahead = maze.projected_path
+        if p_ahead and p_ahead[-1] == maze.end:
+            full_est = list(b_cur)
+            if full_est and p_ahead and full_est[-1] == p_ahead[0]:
+                full_est.extend(p_ahead[1:])
+            else:
+                full_est.extend(p_ahead)
+            est_prof = compute_speed_run_profile(full_est)
+            b1 = f" Projected: {len(full_est)} cells · ~{est_prof.total_time_s:.2f}s"
+            b2 = f" Walked:{len(b_cur):<3} Ahead:{len(p_ahead):<3} 90°:{est_prof.turns_90}"
+            p_row(f"{fg((145, 245, 255))}{b1[:inner_w]}", min(len(b1), inner_w))
+            if len(lines) < panel_h - 2:
+                p_row(f"{fg((175, 180, 255))}{b2[:inner_w]}", min(len(b2), inner_w))
+        else:
+            tip_b = b_cur[-1] if b_cur else maze.start
+            rem_h = abs(tip_b[0] - maze.end[0]) + abs(tip_b[1] - maze.end[1])
+            b1 = f" Best Spine: {len(b_cur)} cells · To End: ~{rem_h}"
+            p_row(f"{fg((145, 245, 255))}{b1[:inner_w]}", min(len(b1), inner_w))
+            if p_ahead and len(lines) < panel_h - 2:
+                b2 = f" Projected Ahead: {len(p_ahead)} cells"
+                p_row(f"{fg((175, 180, 255))}{b2[:inner_w]}", min(len(b2), inner_w))
+
     # Micromouse Competition Speed-Run Telemetry Box!
     prof = speed_run.profile if speed_run is not None else maze.speed_profile
     if prof is not None and prof.total_time_s > 0.0 and len(lines) < panel_h - 4:
@@ -3685,10 +3832,14 @@ def build_info_panel(
         g_line = f" Gen: {cfg.gen_algo.upper()} ({cfg.complexity})"
         p_row(f"{fg((165, 195, 228))}{g_line[:inner_w]}", min(len(g_line), inner_w))
     if len(lines) < panel_h - 3:
-        leg1 = " ■ Gold=Fast ■ Cyan=Brake ■ Red=Trap"
-        p_row(f"{fg((255, 215, 85))}{leg1[:inner_w]}", min(len(leg1), inner_w))
+        if phase == "solving":
+            leg1 = " ■ Cyan=BestSoFar ◦ Violet=Proj"
+            p_row(f"{fg((95, 235, 255))}{leg1[:inner_w]}", min(len(leg1), inner_w))
+        else:
+            leg1 = " ■ Gold=Fast ■ Cyan=Brake ■ Red=Trap"
+            p_row(f"{fg((255, 215, 85))}{leg1[:inner_w]}", min(len(leg1), inner_w))
     if len(lines) < panel_h - 1:
-        leg3 = " [a] Solvers [v] SpeedRun [i] Info"
+        leg3 = f" [b] Best:{cfg.best_path_mode.upper()} [v] Run [i] Info"
         p_row(f"{fg((120, 145, 180))}{leg3[:inner_w]}", min(len(leg3), inner_w))
 
     while len(lines) < panel_h - 1:
@@ -4024,7 +4175,8 @@ def render_maze(
             phase_str = f"CHALLENGE {challenge.current_idx + 1}/{len(challenge.queue)}: {SOLVER_SHORT[cur_a]}"
             pcol = (70, 250, 145)
     elif phase == "solving":
-        phase_str = f"SOLVING ({SOLVER_SHORT[cfg.solver_algo]})"
+        bp_tag = f" │ BEST:{cfg.best_path_mode.upper()}" if cfg.best_path_mode != "off" else ""
+        phase_str = f"SOLVING ({SOLVER_SHORT[cfg.solver_algo]}){bp_tag}"
         pcol = (70, 250, 145)
     else:
         sol_len = len(maze.solution_path)
@@ -4080,6 +4232,23 @@ def render_maze(
     grid = maze.grid
     gw, gh = maze.gw, maze.gh
     bp = cfg.blueprint_walls
+
+    # Live Assumed Fastest Path overlay data (only while actively solving!)
+    show_bp = (phase == "solving" and cfg.best_path_mode != "off" and human is None)
+    best_dirs: Dict[Pos, str] = {}
+    proj_set: Set[Pos] = set()
+    if show_bp:
+        bp_list = maze.best_path_so_far if maze.best_path_so_far else _infer_best_path_from_green(maze)
+        for idx_b, p_b in enumerate(bp_list):
+            if idx_b + 1 < len(bp_list):
+                dx = bp_list[idx_b + 1][0] - p_b[0]
+                dy = bp_list[idx_b + 1][1] - p_b[1]
+                arr = "→ " if dx > 0 else ("← " if dx < 0 else ("↓ " if dy > 0 else ("↑ " if dy < 0 else "· ")))
+            else:
+                arr = "· "
+            best_dirs[p_b] = arr if ((p_b[0] & 1) == 1 and (p_b[1] & 1) == 1) else "  "
+        if maze.projected_path:
+            proj_set = set(maze.projected_path) - set(best_dirs.keys())
 
     for y in range(content_h):
         if y < gh:
@@ -4155,6 +4324,16 @@ def render_maze(
                     c_bg = (35, 215, 235)
                     c_fg = (12, 48, 60)
                     glyph = "· " if ((x & 1) == 1 and (y & 1) == 1) else "  "
+                elif show_bp and pos in best_dirs:
+                    wave = 0.5 + 0.5 * math.sin((x + y) * 0.4 - tick * 0.45)
+                    c_bg = blend((35, 215, 255), (130, 255, 215), 0.48 * wave)
+                    c_fg = (8, 32, 46)
+                    glyph = best_dirs[pos]
+                elif show_bp and pos in proj_set:
+                    wave = 0.5 + 0.5 * math.sin((x + y) * 0.45 - tick * 0.5)
+                    c_bg = blend(theme.floor, (125, 115, 255), 0.46 + 0.16 * wave)
+                    c_fg = (210, 215, 255)
+                    glyph = "◦ " if ((x & 1) == 1 and (y & 1) == 1) else "  "
                 elif cell == SOLUTION:
                     wave = 0.5 + 0.5 * math.sin((x + y) * 0.35 - tick * 0.38)
                     c_bg = blend(theme.sol, (175, 255, 215), 0.35 * wave)
@@ -4164,13 +4343,18 @@ def render_maze(
                     fl = maze.flash_green.get(pos, 0) / 4.0
                     if cfg.mode == "race":
                         c_bg = blend((215, 150, 35), (255, 215, 95), fl)
+                    elif show_bp and cfg.best_path_mode == "focus":
+                        c_bg = blend(theme.floor, theme.green, 0.22 + 0.12 * fl)
+                    elif show_bp:
+                        c_bg = blend(theme.floor, blend(theme.green, theme.green_fl, fl), 0.58)
                     else:
                         c_bg = blend(theme.green, theme.green_fl, fl)
                     c_fg = (14, 60, 32)
                     glyph = "  "
                 elif cell == RED:
                     fl = maze.flash_red.get(pos, 0) / 5.0
-                    c_bg = blend(theme.red, theme.red_fl, fl)
+                    raw_red = blend(theme.red, theme.red_fl, fl)
+                    c_bg = blend(theme.floor, raw_red, 0.55) if (show_bp and cfg.best_path_mode == "focus") else raw_red
                     c_fg = (255, 140, 155)
                     glyph = "× " if fl > 0.35 else "  "
                 else:
@@ -4202,9 +4386,9 @@ def render_maze(
     elif human is not None:
         foot = " [WASD/Arrows] Move  [i] Info  [t] Theme  [w] Walls  [e] End  [r] Retry  [n] New  [x] Challenge  [m] Menu  [q] Quit"
     elif challenge is not None:
-        foot = " [↑↓] Pick [Enter] Sprint [o] Rank:Run/Srch [v] SpeedRun [f] Skip [F] Finish [t] Theme [e] End [m] Menu [q] Quit"
+        foot = f" [↑↓] Pick [Enter] Sprint [b] Best:{cfg.best_path_mode.upper()} [o] Rank [v] SpeedRun [f] Skip [F] Finish [m] Menu [q] Quit"
     else:
-        foot = f" [x] Challenge [a] Solvers({len(SOLVER_KEYS)}) [g] Gens({len(GEN_KEYS)}) [v] SpeedRun [i] Info [t] Theme [w] Walls [e] End [m] Menu [q] Quit"
+        foot = f" [x] Challenge [a] Solvers({len(SOLVER_KEYS)}) [b] Best:{cfg.best_path_mode.upper()} [v] SpeedRun [i] Info [t] Theme [w] Walls [m] Menu [q] Quit"
     out.append(f"{bg(theme.panel_bg)}{fg((155, 185, 220))}{foot[:cols].ljust(cols)}{RESET}")
     return "".join(out)
 
@@ -4257,7 +4441,7 @@ def render_menu(cfg: MazeConfig, cursor: int) -> str:
 
     out.append(f"\n{fg(theme.border)}{'─' * cols}{RESET}\n")
     out.append(f" {fg((135, 175, 215))}[↑↓/WS] Navigate   [←→/AD/Space/Enter] Change Option   [w] Toggle Walls   [Enter on START] Go   [q] Quit{RESET}\n")
-    out.append(f" {fg((110, 145, 180))}Live Keys: [a] {len(SOLVER_KEYS)}-Solver Picker  [g] {len(GEN_KEYS)}-Gen Picker  [v] MM Speed Run  [o] Rank:Run/Srch  [i] Info  [x] Challenge{RESET}\n")
+    out.append(f" {fg((110, 145, 180))}Live Keys: [a] {len(SOLVER_KEYS)}-Solver Picker  [b] Best-Path View  [v] MM Speed Run  [o] Rank  [i] Info  [x] Challenge{RESET}\n")
     return "".join(out)
 
 
@@ -4411,6 +4595,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--blueprint", action="store_true", help="Render connected neon blueprint wireframe walls.")
     p.add_argument("--no-speedrun", action="store_true",
                    help="Disable the post-solve Micromouse Start->Finish physics speed sprint.")
+    p.add_argument("--best-path", choices=("on", "focus", "off"), default="on",
+                   help="Highlight solver's assumed fastest path so far while solving: on (default), focus, or off.")
     p.add_argument("--rank-by", choices=("search", "run"), default="search",
                    help="Challenge ranking metric: search (solve time, default) or run (MM Start->Finish speed run).")
     p.add_argument("--list", action="store_true", help="List all 14 generators and 36 solvers and exit.")
@@ -4464,6 +4650,7 @@ def main() -> int:
         speed=args.speed,
         theme=args.theme,
         blueprint_walls=args.blueprint,
+        best_path_mode=args.best_path,
         speed_run=(not args.no_speedrun),
         rank_by=args.rank_by,
         instant_gen=args.instant_gen,
@@ -4978,6 +5165,9 @@ def main() -> int:
                     cfg.show_info = not cfg.show_info
                     if is_tty:
                         sys.stdout.write("\033[2J\033[H")
+                elif key in ("b", "B") and human is None:
+                    bp_modes = ("on", "focus", "off")
+                    cfg.best_path_mode = bp_modes[(bp_modes.index(cfg.best_path_mode) + 1) % len(bp_modes)]
                 elif key in ("o", "O") and challenge is not None:
                     cfg.rank_by = "run" if cfg.rank_by == "search" else "search"
                     challenge.rank_by = cfg.rank_by
