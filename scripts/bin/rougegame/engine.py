@@ -1,0 +1,664 @@
+"""Core Turn Engine, Proximity Auto-Battle, Enemy/Boss Spawning & Combat Resolution."""
+
+from __future__ import annotations
+
+import random
+from typing import List, Optional, Set, Tuple
+
+from .ai import astar_next_step, chebyshev, find_free_adjacent, run_enemy_ai, run_minion_ai
+from .classes import deal_ability_damage, nearest_visible_enemy, spawn_minion, teleport_actor_random, visible_enemies
+from .dungeon import generate_floor, random_floor_pos_in_room
+from .fov import compute_pathtraced_fov, has_line_of_sight
+from .items import auto_equip_best, generate_item
+from .models import (
+    Actor,
+    ClassSpec,
+    EQUIP_SLOTS,
+    GameState,
+    Item,
+    LightSource,
+    Pos,
+    RGB,
+    TILE_FLOOR,
+    TILE_SHRINE,
+    TILE_STAIRS,
+)
+
+# Normal enemy templates: (name, glyph, color, hp_base, atk_base, def_base, range, ai_role, xp_base)
+ENEMY_TEMPLATES: Tuple[Tuple[str, str, RGB, int, int, int, int, str, int], ...] = (
+    ("Crypt Goblin",     "g", (125, 220, 105), 24,  7, 1, 1, "melee",    14),
+    ("Bone Archer",      "a", (220, 215, 170), 22,  8, 1, 5, "ranged",   18),
+    ("Shadow Stalker",   "k", (175, 125, 245), 26, 10, 2, 1, "fast",     22),
+    ("Orc Bruiser",      "O", (195, 130, 85),  44, 12, 4, 1, "melee",    26),
+    ("Dark Acolyte",     "c", (195, 95, 235),  30,  9, 2, 5, "summoner", 30),
+    ("Blood Hound",      "h", (235, 90, 95),   28, 11, 2, 1, "fast",     22),
+    ("Dread Knight",     "K", (215, 105, 125), 54, 14, 6, 1, "melee",    36),
+    ("Plague Alchemist", "p", (140, 235, 95),  34, 11, 2, 5, "ranged",   28),
+)
+
+MINIBOSS_TEMPLATES: Tuple[Tuple[str, str, RGB, int, int, int, int], ...] = (
+    ("Dread Warden",       "W", (255, 155, 55),  175, 18, 7, 2),
+    ("Bone Colossus",      "B", (235, 235, 245), 210, 19, 9, 1),
+    ("Crimson Inquisitor", "I", (255, 85, 115),  185, 21, 7, 4),
+    ("Void Stalker Alpha", "V", (195, 105, 255), 170, 22, 6, 3),
+    ("Arch-Necromancer",   "N", (115, 245, 145), 165, 20, 6, 5),
+)
+
+BOSS_TEMPLATES: Tuple[Tuple[str, str, RGB, int, int, int, int], ...] = (
+    ("Lich Sovereign",        "L", (205, 95, 255),  390, 26, 10, 5),
+    ("Crimson Elder Dragon",  "D", (255, 75, 85),   460, 29, 12, 4),
+    ("Abyssal Overlord",      "A", (255, 125, 55),  430, 28, 11, 3),
+    ("Arch-Demon Malakor",    "M", (255, 65, 135),  490, 31, 12, 4),
+    ("Entropy Incarnate",     "X", (95, 235, 255),  520, 33, 13, 5),
+)
+
+
+def _occupied_set(gs: GameState) -> Set[Pos]:
+    occ: Set[Pos] = {gs.player.pos}
+    for m in gs.minions:
+        if m.alive:
+            occ.add(m.pos)
+    for e in gs.enemies:
+        if e.alive:
+            occ.add(e.pos)
+    return occ
+
+
+def spawn_enemy_on_floor(gs: GameState, kind: str, pos: Pos, rng: random.Random) -> Optional[Actor]:
+    lvl = gs.floor.level
+    scale = 1.0 + (lvl - 1) * 0.28
+    if kind == "boss":
+        idx = ((lvl // 10) - 1) % len(BOSS_TEMPLATES)
+        nm, gl, col, hp_b, atk_b, def_b, rng_a = BOSS_TEMPLATES[idx]
+        hp = int(hp_b * (1.0 + (lvl - 10) * 0.14)) if lvl >= 10 else hp_b
+        atk = int(atk_b * (1.0 + max(0, lvl - 10) * 0.10))
+        dfn = def_b + lvl // 5
+        e = Actor(
+            uid=gs.next_uid("B"), name=f"{nm} [BOSS]", faction="enemy",
+            x=pos[0], y=pos[1], glyph=gl, color=col,
+            hp=hp, max_hp=hp, atk=atk, defense=dfn, crit=0.18,
+            attack_range=rng_a, ai_role="boss", tier="boss",
+            xp_value=240 + lvl * 45, level=lvl,
+        )
+        gs.enemies.append(e)
+        return e
+
+    if kind == "miniboss":
+        idx = ((lvl // 5) - 1) % len(MINIBOSS_TEMPLATES)
+        nm, gl, col, hp_b, atk_b, def_b, rng_a = MINIBOSS_TEMPLATES[idx]
+        hp = int(hp_b * (1.0 + max(0, lvl - 5) * 0.18))
+        atk = int(atk_b * (1.0 + max(0, lvl - 5) * 0.12))
+        dfn = def_b + lvl // 5
+        e = Actor(
+            uid=gs.next_uid("M"), name=f"{nm} [MINI-BOSS]", faction="enemy",
+            x=pos[0], y=pos[1], glyph=gl, color=col,
+            hp=hp, max_hp=hp, atk=atk, defense=dfn, crit=0.14,
+            attack_range=rng_a, ai_role="miniboss", tier="miniboss",
+            xp_value=115 + lvl * 28, level=lvl,
+        )
+        gs.enemies.append(e)
+        return e
+
+    if kind == "add":
+        hp = int(26 * scale)
+        atk = int(9 * (1.0 + (lvl - 1) * 0.22))
+        e = Actor(
+            uid=gs.next_uid("a"), name="Abyssal Guard", faction="enemy",
+            x=pos[0], y=pos[1], glyph="z", color=(215, 110, 235),
+            hp=hp, max_hp=hp, atk=atk, defense=2 + lvl // 4,
+            attack_range=1, ai_role="melee", tier="normal",
+            xp_value=12 + lvl * 3, level=lvl,
+        )
+        gs.enemies.append(e)
+        return e
+
+    # Normal or occasional Elite enemy
+    max_t = min(len(ENEMY_TEMPLATES), 3 + lvl)
+    nm, gl, col, hp_b, atk_b, def_b, rng_a, role, xp_b = ENEMY_TEMPLATES[rng.randrange(max_t)]
+    is_elite = (lvl >= 2 and rng.random() < 0.16)
+    e_mult = 1.55 if is_elite else 1.0
+    hp = max(16, int(hp_b * scale * e_mult))
+    atk = max(5, int(atk_b * (1.0 + (lvl - 1) * 0.22) * (1.25 if is_elite else 1.0)))
+    dfn = int((def_b + lvl // 3) * (1.3 if is_elite else 1.0))
+    e = Actor(
+        uid=gs.next_uid("e"),
+        name=(f"Elite {nm}" if is_elite else nm),
+        faction="enemy",
+        x=pos[0], y=pos[1],
+        glyph=gl.upper() if is_elite else gl,
+        color=(255, 195, 75) if is_elite else col,
+        hp=hp, max_hp=hp, atk=atk, defense=dfn,
+        crit=0.12 if is_elite else 0.05,
+        attack_range=rng_a,
+        ai_role=role,
+        tier="elite" if is_elite else "normal",
+        xp_value=int((xp_b + lvl * 6) * (1.8 if is_elite else 1.0)),
+        level=lvl,
+    )
+    gs.enemies.append(e)
+    return e
+
+
+def populate_floor(gs: GameState, rng: random.Random) -> None:
+    """Populate enemies, Mini-Boss (every 5th), Boss (every 10th), and floor loot."""
+    fmap = gs.floor
+    gs.enemies.clear()
+    gs.ground_items.clear()
+    occupied: Set[Pos] = {fmap.spawn, fmap.stairs}
+
+    # Relocate surviving minions cleanly around player spawn
+    gs.minions = [m for m in gs.minions if m.alive]
+    for m in gs.minions:
+        sp = find_free_adjacent(fmap, fmap.spawn, occupied, radius=3)
+        if sp is not None:
+            m.x, m.y = sp
+            occupied.add(sp)
+
+    if fmap.is_boss_floor:
+        # Boss in center of the Grand Sanctum + honor guards + pre-fight supplies
+        arena = fmap.rooms[-1]
+        bx, by = (arena[0] + arena[2]) // 2 + 3, (arena[1] + arena[3]) // 2
+        spawn_enemy_on_floor(gs, "boss", (bx, by), rng)
+        occupied.add((bx, by))
+        for _ in range(3):
+            p = random_floor_pos_in_room(fmap, arena, occupied, rng)
+            spawn_enemy_on_floor(gs, "normal", p, rng)
+            occupied.add(p)
+        # Drop a health potion in the entry antechamber!
+        p_pot = random_floor_pos_in_room(fmap, fmap.rooms[0], occupied, rng)
+        gs.ground_items.append(generate_item(gs.next_uid("i"), fmap.level, rng, pos=p_pot, slot="potion"))
+        gs.add_log(f"★ FLOOR {fmap.level} BOSS SANCTUM — Defeat the Floor Boss to unlock stairs!", (255, 85, 105))
+
+    elif fmap.is_miniboss_floor:
+        keep = fmap.rooms[1]
+        mx, my = (keep[0] + keep[2]) // 2, (keep[1] + keep[3]) // 2
+        spawn_enemy_on_floor(gs, "miniboss", (mx, my), rng)
+        occupied.add((mx, my))
+        for rm in fmap.rooms[2:]:
+            for _ in range(2):
+                p = random_floor_pos_in_room(fmap, rm, occupied, rng)
+                spawn_enemy_on_floor(gs, "normal", p, rng)
+                occupied.add(p)
+        for rm in fmap.rooms[2:]:
+            p_it = random_floor_pos_in_room(fmap, rm, occupied, rng)
+            gs.ground_items.append(generate_item(gs.next_uid("i"), fmap.level, rng, pos=p_it, min_rarity="uncommon"))
+        gs.add_log(f"◆ FLOOR {fmap.level} MINI-BOSS KEEP — Slay the Mini-Boss to unlock stairs!", (255, 175, 65))
+
+    else:
+        n_enemies = min(18, 7 + fmap.level * 2)
+        non_spawn_rooms = fmap.rooms[1:] or fmap.rooms
+        for _ in range(n_enemies):
+            rm = rng.choice(non_spawn_rooms)
+            p = random_floor_pos_in_room(fmap, rm, occupied, rng)
+            if chebyshev(p, fmap.spawn) >= 4:
+                spawn_enemy_on_floor(gs, "normal", p, rng)
+                occupied.add(p)
+
+        n_items = 4 + min(4, fmap.level // 2)
+        for _ in range(n_items):
+            rm = rng.choice(fmap.rooms)
+            p = random_floor_pos_in_room(fmap, rm, occupied, rng)
+            gs.ground_items.append(generate_item(gs.next_uid("i"), fmap.level, rng, pos=p))
+
+        gs.add_log(f"Entered Floor {fmap.level}: {fmap.biome.name}", fmap.biome.accent)
+
+
+def refresh_fov(gs: GameState, tick: int = 0) -> None:
+    st = gs.total_stats()
+    extras: List[LightSource] = []
+    # Bosses & active spell flashes cast dynamic colored light into the pathtracer!
+    for e in gs.enemies:
+        if e.alive and e.tier in ("miniboss", "boss"):
+            extras.append(LightSource(e.x, e.y, 6.0 if e.tier == "boss" else 4.5, e.color, intensity=0.85, flicker=True))
+    for f in gs.flashes:
+        extras.append(LightSource(f.x, f.y, 3.8, f.color, intensity=0.9, flicker=False))
+    compute_pathtraced_fov(
+        gs.floor,
+        gs.player.x,
+        gs.player.y,
+        st["vision"],
+        player_light_color=gs.cls.color,
+        extra_lights=extras,
+        tick=tick,
+    )
+
+
+def create_new_game(cls: ClassSpec, seed: Optional[int] = None) -> Tuple[GameState, random.Random]:
+    if seed is None:
+        seed = random.randrange(1, 10**9)
+    rng = random.Random(seed)
+    fmap = generate_floor(1, rng)
+    player = Actor(
+        uid="player",
+        name=cls.name,
+        faction="player",
+        x=fmap.spawn[0],
+        y=fmap.spawn[1],
+        glyph=cls.glyph,
+        color=cls.color,
+        hp=cls.base_hp,
+        max_hp=cls.base_hp,
+        mp=cls.base_mp,
+        max_mp=cls.base_mp,
+        atk=cls.base_atk,
+        defense=cls.base_def,
+        crit=cls.base_crit,
+        lifesteal=cls.base_lifesteal,
+        spell_pwr=cls.base_spell_pwr,
+        attack_range=cls.attack_range,
+    )
+    gs = GameState(cls=cls, player=player, floor=fmap, seed=seed)
+    gs.sync_player_stats()
+    # Give every hero 2 starter Health Potions + 1 starter Weapon
+    gs.inventory.append(generate_item(gs.next_uid("i"), 1, rng, slot="potion"))
+    gs.inventory.append(generate_item(gs.next_uid("i"), 1, rng, slot="potion"))
+    starter_w = generate_item(gs.next_uid("i"), 1, rng, slot="weapon", min_rarity="common")
+    gs.inventory.append(starter_w)
+    auto_equip_best(gs, starter_w)
+
+    if cls.on_start is not None:
+        cls.on_start(gs)
+    populate_floor(gs, rng)
+    refresh_fov(gs, 0)
+    gs.add_log(f"Welcome, {cls.name} ({cls.pack})! Passive: {cls.passive_name}", cls.color)
+    return gs, rng
+
+
+def _grant_xp(gs: GameState, amount: int) -> None:
+    gs.xp += amount
+    while gs.xp >= gs.xp_to_next:
+        gs.xp -= gs.xp_to_next
+        gs.player.level += 1
+        gs.xp_to_next = int(gs.xp_to_next * 1.42) + 25
+        gs.sync_player_stats()
+        gs.player.hp = gs.player.max_hp
+        gs.player.mp = gs.player.max_mp
+        gs.add_flash(gs.player.x, gs.player.y, (255, 235, 85), "*", 4)
+        gs.add_log(f"★ LEVEL UP! You reached Level {gs.player.level}! Full HP/MP restored!", (255, 235, 85))
+
+
+def handle_enemy_deaths(gs: GameState, killer: Actor, rng: random.Random) -> None:
+    """Process newly slain enemies: XP, gold, loot drops, boss explosions, unlock stairs, class on_kill!"""
+    for e in list(gs.enemies):
+        if e.alive:
+            continue
+        gs.enemies.remove(e)
+        gs.kills += 1
+        gold_gain = rng.randint(6, 15) * max(1, gs.floor.level)
+        if e.tier == "miniboss":
+            gold_gain *= 5
+            gs.bosses_slain += 1
+        elif e.tier == "boss":
+            gold_gain *= 12
+            gs.bosses_slain += 1
+        gs.gold += gold_gain
+        _grant_xp(gs, e.xp_value)
+
+        # Loot drops!
+        if e.tier == "boss":
+            gs.add_log(f"★ VICTORY! Slain Floor Boss {e.name}! (+{e.xp_value} XP, +{gold_gain}g)", (255, 220, 65))
+            occ = {it.pos for it in gs.ground_items if it.pos is not None}
+            for _ in range(3):
+                sp = find_free_adjacent(gs.floor, e.pos, occ, radius=2) or e.pos
+                occ.add(sp)
+                gs.ground_items.append(generate_item(gs.next_uid("i"), gs.floor.level + 2, rng, pos=sp, min_rarity="legendary", luck_bonus=0.25))
+            gs.ground_items.append(generate_item(gs.next_uid("i"), gs.floor.level, rng, pos=e.pos, slot="potion"))
+        elif e.tier == "miniboss":
+            gs.add_log(f"◆ Slain Mini-Boss {e.name}! (+{e.xp_value} XP, +{gold_gain}g)", (255, 195, 75))
+            occ = {it.pos for it in gs.ground_items if it.pos is not None}
+            for _ in range(2):
+                sp = find_free_adjacent(gs.floor, e.pos, occ, radius=2) or e.pos
+                occ.add(sp)
+                gs.ground_items.append(generate_item(gs.next_uid("i"), gs.floor.level + 1, rng, pos=sp, min_rarity="epic", luck_bonus=0.15))
+        elif e.tier == "elite" or rng.random() < 0.38:
+            min_r = "rare" if e.tier == "elite" else "common"
+            gs.ground_items.append(generate_item(gs.next_uid("i"), gs.floor.level, rng, pos=e.pos, min_rarity=min_r))
+
+        # Trigger class on_kill passive (e.g., Necromancer Raise Dead, Barbarian Bloodlust!)
+        if gs.cls.on_kill is not None:
+            gs.cls.on_kill(gs, killer, e)
+
+    # Check if Boss / Mini-Boss stairs should unlock!
+    if gs.floor.stairs_locked:
+        remaining_bosses = [e for e in gs.enemies if e.alive and e.tier in ("miniboss", "boss")]
+        if not remaining_bosses:
+            gs.floor.stairs_locked = False
+            gs.add_flash(gs.floor.stairs[0], gs.floor.stairs[1], (255, 235, 85), ">", 5)
+            gs.add_log("★ The stairs (>) to the next floor have UNLOCKED!", (255, 235, 85))
+
+
+def perform_attack(gs: GameState, attacker: Actor, defender: Actor, is_ranged: bool, rng: random.Random) -> None:
+    """Resolve melee/ranged combat with crit, defense, lifesteal, Lich Phylactery, and hit FX."""
+    if not attacker.alive or not defender.alive:
+        return
+    if attacker.faction == "player":
+        gs.sync_player_stats()
+    if defender.faction == "player":
+        gs.sync_player_stats()
+
+    is_crit = rng.random() < attacker.crit
+    raw = int(attacker.atk * rng.uniform(0.88, 1.15) * (1.75 if is_crit else 1.0))
+    dmg = max(1, raw - defender.defense // 2)
+    defender.hp -= dmg
+
+    fx_col: RGB = (255, 235, 75) if is_crit else ((105, 235, 255) if attacker.faction != "enemy" else (255, 85, 95))
+    gs.add_flash(defender.x, defender.y, fx_col, "!" if is_crit else ("*" if is_ranged else "/"), 2)
+
+    if attacker.lifesteal > 0:
+        heal = max(1, int(dmg * attacker.lifesteal))
+        attacker.hp = min(attacker.max_hp, attacker.hp + heal)
+
+    if attacker.faction == "player":
+        verb = "CRITS" if is_crit else ("blasts" if is_ranged else "hits")
+        gs.add_log(f"You {verb} {defender.name} for {dmg} dmg!", fx_col)
+        if gs.cls.on_hit is not None:
+            gs.cls.on_hit(gs, attacker, defender, dmg)
+    elif attacker.faction == "minion":
+        if defender.hp <= 0 or is_crit:
+            gs.add_log(f"{attacker.name} strikes {defender.name} for {dmg} dmg!", (140, 235, 195))
+    else:
+        if defender.faction == "player":
+            gs.add_log(f"{attacker.name} hits you for {dmg} dmg!", (255, 110, 115))
+
+    # Lich Lord Phylactery Rebirth passive!
+    if defender.faction == "player" and defender.hp <= 0:
+        if gs.cls.class_id == "lich_lord" and not defender.phylactery_used:
+            defender.phylactery_used = True
+            defender.hp = max(1, int(defender.max_hp * 0.60))
+            gs.add_flash(defender.x, defender.y, (195, 110, 255), "*", 4)
+            for e in list(gs.enemies):
+                if e.alive and chebyshev(defender.pos, e.pos) <= 3:
+                    deal_ability_damage(gs, e, 30 + gs.total_stats()["spell_pwr"], (195, 110, 255), "#")
+            gs.add_log("☠ PHYLACTERY REBIRTH! You cheat death at 60% HP with a necrotic blast!", (205, 125, 255))
+        else:
+            gs.game_over = True
+            gs.add_log(f"✗ You were slain by {attacker.name} on Floor {gs.floor.level}!", (255, 75, 85))
+
+    if defender.faction == "enemy" and defender.hp <= 0:
+        handle_enemy_deaths(gs, attacker, rng)
+
+
+def pickup_items_at_player(gs: GameState) -> int:
+    picked = 0
+    at_pos = [it for it in gs.ground_items if it.pos == gs.player.pos]
+    for it in at_pos:
+        gs.ground_items.remove(it)
+        it.pos = None
+        gs.inventory.append(it)
+        picked += 1
+        if it.is_equipment and gs.auto_equip:
+            if auto_equip_best(gs, it) == 0:
+                gs.add_log(f"Picked up [{it.rarity.upper()}] {it.name} ({it.stat_summary()})", it.color)
+        else:
+            gs.add_log(f"Picked up [{it.rarity.upper()}] {it.name} ({it.stat_summary()})", it.color)
+    return picked
+
+
+def use_consumable(gs: GameState, item: Item, rng: random.Random) -> bool:
+    if item not in gs.inventory:
+        return False
+    if item.slot == "potion":
+        if item.heal_hp > 0:
+            mult = 1.40 if gs.cls.class_id == "alchemist" else 1.0
+            amt = int(item.heal_hp * mult)
+            before = gs.player.hp
+            gs.player.hp = min(gs.player.max_hp, gs.player.hp + amt)
+            gs.inventory.remove(item)
+            gs.add_flash(gs.player.x, gs.player.y, (95, 255, 165), "+", 3)
+            gs.add_log(f"Drank {item.name} (+{gs.player.hp - before} HP)!", (95, 255, 165))
+            return True
+        if item.heal_mp > 0:
+            before = gs.player.mp
+            gs.player.mp = min(gs.player.max_mp, gs.player.mp + item.heal_mp)
+            gs.inventory.remove(item)
+            gs.add_flash(gs.player.x, gs.player.y, (95, 195, 255), "+", 3)
+            gs.add_log(f"Drank {item.name} (+{gs.player.mp - before} MP)!", (95, 195, 255))
+            return True
+    elif item.slot == "scroll":
+        gs.inventory.remove(item)
+        if item.scroll_effect == "nova":
+            foes = visible_enemies(gs, 6)
+            dmg = 28 + gs.floor.level * 12
+            for e in foes:
+                deal_ability_damage(gs, e, dmg, (115, 225, 255), "#")
+            handle_enemy_deaths(gs, gs.player, rng)
+            gs.add_log(f"Scroll of Arcane Nova hits {len(foes)} foe(s) for {dmg} dmg!", (115, 225, 255))
+            return True
+        if item.scroll_effect == "teleport":
+            teleport_actor_random(gs, gs.player, 6, 14)
+            gs.add_log("Scroll of Phase Blink warps you across the dungeon!", (115, 225, 255))
+            return True
+        if item.scroll_effect == "summon":
+            for _ in range(2):
+                spawn_minion(gs, "Phantom Blade", "p", (145, 235, 255), hp=36, atk=12 + gs.floor.level * 2, ai_role="melee", ttl=22)
+            gs.add_log("Scroll of Phantom Legion summons 2 spectral warriors!", (145, 235, 255))
+            return True
+    return False
+
+
+def cast_player_ability(gs: GameState, idx: int, rng: random.Random) -> bool:
+    if not (0 <= idx < len(gs.cls.abilities)):
+        return False
+    ab = gs.cls.abilities[idx]
+    cd = gs.player.cooldowns.get(ab.key, 0)
+    if cd > 0:
+        gs.add_log(f"{ab.name} is on cooldown ({cd}t left).", (180, 165, 110))
+        return False
+    if gs.player.mp < ab.mp_cost:
+        gs.add_log(f"Not enough MP for {ab.name} (need {ab.mp_cost}, have {gs.player.mp}).", (130, 175, 235))
+        return False
+    if ab.handler is None:
+        return False
+    ok = ab.handler(gs, gs.player)
+    if not ok:
+        gs.add_log(f"{ab.name}: no valid target in range.", (180, 180, 150))
+        return False
+    gs.player.mp -= ab.mp_cost
+    gs.player.cooldowns[ab.key] = ab.cooldown
+    handle_enemy_deaths(gs, gs.player, rng)
+    return True
+
+
+def descend_stairs(gs: GameState, rng: random.Random) -> bool:
+    if gs.player.pos != gs.floor.stairs:
+        gs.add_log("Stand on the stairs (>) to descend.", (180, 190, 210))
+        return False
+    if gs.floor.stairs_locked:
+        gs.add_log("Stairs are SEALED! Defeat the Floor Boss / Mini-Boss first!", (255, 125, 95))
+        return False
+    next_lvl = gs.floor.level + 1
+    gs.max_floor = max(gs.max_floor, next_lvl)
+    gs.floor = generate_floor(next_lvl, rng)
+    gs.player.x, gs.player.y = gs.floor.spawn
+    gs.player.phylactery_used = False
+    # Recover 20% HP & 30% MP when descending cleanly
+    gs.player.hp = min(gs.player.max_hp, gs.player.hp + gs.player.max_hp // 5)
+    gs.player.mp = min(gs.player.max_mp, gs.player.mp + gs.player.max_mp // 3)
+    populate_floor(gs, rng)
+    refresh_fov(gs, gs.turn)
+    return True
+
+
+def try_player_move_or_attack(gs: GameState, dx: int, dy: int, rng: random.Random) -> bool:
+    """Move player, swap places with a minion, bump-attack an enemy, or activate a Shrine."""
+    if gs.game_over:
+        return False
+    nx, ny = gs.player.x + dx, gs.player.y + dy
+    if not gs.floor.in_bounds(nx, ny):
+        return False
+
+    # Bump-attack enemy
+    for e in gs.enemies:
+        if e.alive and e.x == nx and e.y == ny:
+            perform_attack(gs, gs.player, e, False, rng)
+            return True
+
+    # Swap with friendly minion cleanly so minions never trap you in hallways!
+    for m in gs.minions:
+        if m.alive and m.x == nx and m.y == ny:
+            m.x, m.y = gs.player.x, gs.player.y
+            gs.player.x, gs.player.y = nx, ny
+            pickup_items_at_player(gs)
+            return True
+
+    if not gs.floor.is_walkable(nx, ny):
+        return False
+
+    gs.player.x, gs.player.y = nx, ny
+    pickup_items_at_player(gs)
+
+    # Healing Shrine activation!
+    if gs.floor.tiles[ny][nx] == TILE_SHRINE:
+        gs.floor.tiles[ny][nx] = TILE_FLOOR
+        gs.player.hp = gs.player.max_hp
+        gs.player.mp = gs.player.max_mp
+        for m in gs.minions:
+            if m.alive:
+                m.hp = m.max_hp
+        gs.add_flash(nx, ny, (95, 255, 215), "+", 4)
+        gs.add_log("✦ Healing Shrine restores 100% HP & MP for you and your minions!", (95, 255, 215))
+
+    return True
+
+
+def advance_world_turn(gs: GameState, rng: random.Random) -> None:
+    """Run cooldown ticks, passive regen, autonomous Minion AI, Enemy/Boss AI, and refresh FOV."""
+    if gs.game_over:
+        return
+    gs.turn += 1
+
+    # Tick player cooldowns, buffs & base MP regen
+    for k in list(gs.player.cooldowns.keys()):
+        gs.player.cooldowns[k] = max(0, gs.player.cooldowns[k] - 1)
+    for k in list(gs.player.buffs.keys()):
+        gs.player.buffs[k] -= 1
+        if gs.player.buffs[k] <= 0:
+            del gs.player.buffs[k]
+    gs.player.mp = min(gs.player.max_mp, gs.player.mp + 2)
+    if gs.cls.on_turn is not None:
+        gs.cls.on_turn(gs)
+    gs.sync_player_stats()
+
+    # Minion AI turns + TTL decay
+    occ = _occupied_set(gs)
+    for m in list(gs.minions):
+        if not m.alive:
+            continue
+        if m.ttl is not None:
+            m.ttl -= 1
+            if m.ttl <= 0:
+                m.hp = 0
+                occ.discard(m.pos)
+                continue
+        run_minion_ai(gs, m, occ, lambda g, a, d, r: perform_attack(g, a, d, r, rng), rng)
+        handle_enemy_deaths(gs, m, rng)
+    gs.minions = [m for m in gs.minions if m.alive]
+
+    # Enemy & Boss AI turns
+    occ = _occupied_set(gs)
+    for e in list(gs.enemies):
+        if not e.alive:
+            continue
+        for k in list(e.cooldowns.keys()):
+            e.cooldowns[k] = max(0, e.cooldowns[k] - 1)
+        for k in list(e.buffs.keys()):
+            e.buffs[k] -= 1
+            if e.buffs[k] <= 0:
+                del e.buffs[k]
+        run_enemy_ai(
+            gs,
+            e,
+            occ,
+            lambda g, a, d, r: perform_attack(g, a, d, r, rng),
+            lambda g, kind, pos: spawn_enemy_on_floor(g, kind, pos, rng),
+            rng,
+        )
+        if gs.game_over:
+            break
+
+    gs.minions = [m for m in gs.minions if m.alive]
+    gs.enemies = [e for e in gs.enemies if e.alive]
+    refresh_fov(gs, gs.turn)
+
+
+# --- Proximity Auto-Battle AI ------------------------------------------------
+
+def nearby_threats(gs: GameState) -> List[Actor]:
+    """Return visible living enemies inside the player's proximity Auto-Battle radius."""
+    rad = gs.auto_battle_radius
+    out: List[Actor] = []
+    for e in gs.enemies:
+        if not e.alive:
+            continue
+        if chebyshev(gs.player.pos, e.pos) <= rad and (
+            gs.floor.visible[e.y][e.x] or has_line_of_sight(gs.floor, gs.player.x, gs.player.y, e.x, e.y)
+        ):
+            out.append(e)
+    out.sort(key=lambda e: (e.tier not in ("boss", "miniboss"), chebyshev(gs.player.pos, e.pos)))
+    return out
+
+
+def run_auto_battle_turn(gs: GameState, rng: random.Random) -> bool:
+    """Execute one smart Auto-Battle turn when enemies are within proximity radius."""
+    if gs.game_over or not gs.auto_battle:
+        return False
+    threats = nearby_threats(gs)
+    if not threats:
+        return False
+
+    hp_ratio = gs.player.hp / max(1, gs.player.max_hp)
+    st = gs.total_stats()
+
+    # 1. Emergency Health Potion if HP < 38%
+    if hp_ratio < 0.38:
+        pots = [it for it in gs.inventory if it.slot == "potion" and it.heal_hp > 0]
+        if pots:
+            if use_consumable(gs, pots[0], rng):
+                advance_world_turn(gs, rng)
+                return True
+
+    # 2. Smart Class Ability Selection
+    living_minions = len([m for m in gs.minions if m.alive])
+    for idx, ab in enumerate(gs.cls.abilities):
+        if gs.player.cooldowns.get(ab.key, 0) > 0 or gs.player.mp < ab.mp_cost:
+            continue
+        should_cast = False
+        if ab.ai_tag == "heal" and hp_ratio < 0.65:
+            should_cast = True
+        elif ab.ai_tag == "summon" and living_minions < st["minion_cap"]:
+            should_cast = True
+        elif ab.ai_tag == "aoe" and (len(threats) >= 2 or threats[0].tier in ("boss", "miniboss")):
+            should_cast = True
+        elif ab.ai_tag == "buff" and (len(threats) >= 2 or threats[0].tier in ("boss", "miniboss") or hp_ratio < 0.72):
+            should_cast = True
+        elif ab.ai_tag == "damage":
+            should_cast = True
+        elif ab.ai_tag == "blink" and hp_ratio < 0.32 and chebyshev(gs.player.pos, threats[0].pos) <= 1:
+            should_cast = True
+
+        if should_cast and cast_player_ability(gs, idx, rng):
+            advance_world_turn(gs, rng)
+            return True
+
+    # 3. Direct Attack (melee or ranged) on highest-priority threat in range
+    target = threats[0]
+    dist = chebyshev(gs.player.pos, target.pos)
+    if dist <= gs.player.attack_range and (dist <= 1 or has_line_of_sight(gs.floor, gs.player.x, gs.player.y, target.x, target.y)):
+        perform_attack(gs, gs.player, target, dist > 1, rng)
+        advance_world_turn(gs, rng)
+        return True
+
+    # 4. Step closer via A* to engage
+    occ = _occupied_set(gs) - {gs.player.pos, target.pos}
+    # Allow swapping with minions if needed
+    for m in gs.minions:
+        occ.discard(m.pos)
+    nxt = astar_next_step(gs.floor, gs.player.pos, target.pos, occ, max_expansions=120)
+    if nxt is not None:
+        if try_player_move_or_attack(gs, nxt[0] - gs.player.x, nxt[1] - gs.player.y, rng):
+            advance_world_turn(gs, rng)
+            return True
+
+    # Fallback: wait a turn so minions/enemies advance
+    advance_world_turn(gs, rng)
+    return True
