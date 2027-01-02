@@ -23,23 +23,26 @@ _STUN_KEYS = {
     "blizz", "tfreeze", "ustop", "mgaze", "flex", "vines", "tendrils", "feed",
     "wot", "stunstr", "flance", "mock", "chair", "scirc", "mcrush", "kbarrier",
     "eeye", "knock", "dgrip", "scatter",
+    "polter", "uvglaive", "pslam", "scage", "empshrap", "mbolt", "gquake",
+    "styxriv", "trashlid", "delmech",
 }
-_SHRED_KEYS = {"exploit", "eeye", "nerf", "garnish", "hmark", "acid", "blight", "overheat", "eblast"}
-_EXECUTE_KEYS = {"reap"}
+_SHRED_KEYS = {"exploit", "eeye", "nerf", "garnish", "hmark", "acid", "blight", "overheat", "eblast", "bwail", "arcd", "empshrap", "delmech"}
+_EXECUTE_KEYS = {"reap", "sstake"}
 _PULL_OR_GAP_KEYS = {"dgrip", "sstep", "finish", "wclip"}
-_MINION_BUFF_KEYS = {"surge", "inspire", "dpact"}
+_MINION_BUFF_KEYS = {"surge", "inspire", "dpact", "bbulwark", "graft", "overclk"}
 _HYBRID_SUMMON_BUFF_KEYS = {"nakama"}
 _TANK_SUMMON_KEYS = {
     "golem", "eidolon", "pitfiend", "grizzly", "igolem", "bgolem", "elem",
     "mcoon", "petboss", "shog", "einherj", "oanc", "bros",
+    "abom", "bthrall", "bauto", "anubis", "fenrir", "raidpty",
 }
-_HP_COST_KEYS = {"bboil"}
-_FULL_RESTORE_KEYS = {"omni", "rewind", "treset", "iaegis", "godm", "sform", "chmod", "loh", "rmend"}
-_RAGE_BUFF_KEYS = {"rage", "drink", "3am", "qshot", "caut", "eclipse", "dscales", "talisman", "bear"}
-_SHIELD_BUFF_KEYS = {"shield", "ams", "shell", "kbarrier", "riposte", "mstance", "actually", "ncara", "wholeness", "wvalor", "sguard"}
-_STEALTH_BUFF_KEYS = {"smoke", "eclipse"}
-_MUTAGEN_BUFF_KEYS = {"mutagen", "tonic"}
-_SHORT_RANGE_KEYS = {"smite", "flurry", "stunstr", "cleave", "reap", "chomp", "sstrike", "sarc", "riposte", "mstance", "kbarrier", "dnova"}
+_HP_COST_KEYS = {"bboil", "graft"}
+_FULL_RESTORE_KEYS = {"omni", "rewind", "treset", "iaegis", "godm", "sform", "chmod", "loh", "rmend", "srebirth", "buff500"}
+_RAGE_BUFF_KEYS = {"rage", "drink", "3am", "qshot", "caut", "eclipse", "dscales", "talisman", "bear", "cbulwark", "pvent", "ushroud", "upsyche", "dfeast"}
+_SHIELD_BUFF_KEYS = {"shield", "ams", "shell", "kbarrier", "riposte", "mstance", "actually", "ncara", "wholeness", "wvalor", "sguard", "bbulwark", "cbulwark", "overclk", "pvent", "aegisw", "rimeh", "upsyche"}
+_STEALTH_BUFF_KEYS = {"smoke", "eclipse", "gveil", "nintail", "ushroud", "rscatter"}
+_MUTAGEN_BUFF_KEYS = {"mutagen", "tonic", "rimeh"}
+_SHORT_RANGE_KEYS = {"smite", "flurry", "stunstr", "cleave", "reap", "chomp", "sstrike", "sarc", "riposte", "mstance", "kbarrier", "dnova", "scleave", "biorupt", "pslam", "gquake", "styxoar", "trashlid"}
 
 _RANGE_RE = re.compile(r"(?:range[- ]|within |radius[- ])(\d+)", re.IGNORECASE)
 
