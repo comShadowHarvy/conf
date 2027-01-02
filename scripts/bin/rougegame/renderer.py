@@ -24,6 +24,7 @@ from .models import (
     TILE_TORCH,
     TILE_VOID,
     TILE_WALL,
+    get_difficulty_cfg,
 )
 
 RESET = "\033[0m"
@@ -97,14 +98,26 @@ def render_class_select(
     active_pack: str = "ALL",
     packs: Optional[List[str]] = None,
     total_loaded: Optional[int] = None,
+    difficulty: str = "normal",
 ) -> str:
     cols, rows = get_term_size()
     tot_n = total_loaded if total_loaded is not None else len(classes)
+    dcfg = get_difficulty_cfg(difficulty)
+    d_lbl = str(dcfg["label"])
+    d_col: RGB = dcfg["color"]
     out: List[str] = ["\033[H\033[2J"]
     hdr = f" ✦ ROUGE — PLUGIN ROGUELIKE ({tot_n} Classes)"
-    controls = f" [↑↓] Pick  [←→/Tab] Pack  [r] Random  [Enter] Play  [f] Auto:{'ON' if auto_battle else 'OFF'}  [e] Equip:{'ON' if auto_equip else 'OFF'}  [q] Quit"
-    hdr_full, hw = clip_vis(hdr + controls, cols)
-    out.append(f"{bg((14, 18, 32))}{BOLD}{fg((85, 245, 255))}{hdr}{RESET}{bg((14, 18, 32))}{fg((150, 175, 210))}{hdr_full[len(hdr):]}{' ' * max(0, cols - hw)}{RESET}\n")
+    diff_chunk = f" [x] Mode:{d_lbl}"
+    rest_ctrl = f"  [↑↓] Pick  [←→/Tab] Pack  [r] Rand  [Enter] Play  [f] Auto:{'ON' if auto_battle else 'OFF'}  [e] Eq:{'ON' if auto_equip else 'OFF'}  [q] Quit"
+    full_plain, hw = clip_vis(hdr + diff_chunk + rest_ctrl, cols)
+    h_bg = bg((45, 12, 20)) if difficulty == "nightmare" else bg((14, 18, 32))
+    rest_visible = full_plain[len(hdr) + len(diff_chunk):] if len(full_plain) > len(hdr) + len(diff_chunk) else ""
+    diff_visible = full_plain[len(hdr): len(hdr) + len(diff_chunk)] if len(full_plain) > len(hdr) else ""
+    out.append(
+        f"{h_bg}{BOLD}{fg((255, 95, 115) if difficulty == 'nightmare' else (85, 245, 255))}{full_plain[:len(hdr)]}{RESET}"
+        f"{h_bg}{BOLD}{fg(d_col)}{diff_visible}{RESET}"
+        f"{h_bg}{fg((150, 175, 210))}{rest_visible}{' ' * max(0, cols - hw)}{RESET}\n"
+    )
 
     # Pack filter bar
     pack_list = packs or ["ALL"]
@@ -177,6 +190,12 @@ def render_class_select(
         r_row(f"{fg((175, 195, 225))}{a2}", aw2)
 
     r_row(f"{fg((50, 70, 105))}{'─' * inner_w}{RESET}", inner_w)
+    if difficulty == "nightmare":
+        nm_s, nm_w = clip_vis(" NIGHTMARE: 2.25x HP · 2.15x ATK · 35% Pen · Affixes · -2 Vis!", inner_w)
+        r_row(f"{BOLD}{fg((255, 75, 95))}{nm_s}{RESET}", nm_w)
+    elif difficulty == "hard":
+        hd_s, hd_w = clip_vis(" HARD MODE: 1.45x HP · 1.45x ATK · 15% Pen · Affixes · -1 Vis", inner_w)
+        r_row(f"{BOLD}{fg((255, 195, 65))}{hd_s}{RESET}", hd_w)
     plug_note, pnw = clip_vis(" Plugin Folder: ~/.config/rouge/classes/*.py (auto-loaded!)", inner_w)
     r_row(f"{fg((130, 160, 200))}{plug_note}", pnw)
     errs = get_plugin_errors()
@@ -261,6 +280,8 @@ def render_game(gs: GameState, tick: int, auto_active: bool = False) -> str:
     cam_y = max(0, min(max(0, fmap.height - map_rows), gs.player.y - map_rows // 2))
 
     # Header bar
+    dcfg = get_difficulty_cfg(gs.difficulty)
+    diff_tag = f" [{dcfg['label']}]" if gs.difficulty != "normal" else ""
     boss_tag = " [★ BOSS SANCTUM]" if fmap.is_boss_floor else (" [◆ MINI-BOSS]" if fmap.is_miniboss_floor else "")
     tac_s = gs.auto_tactic[:3].upper()
     if gs.autopilot:
@@ -269,12 +290,17 @@ def render_game(gs: GameState, tick: int, auto_active: bool = False) -> str:
         ab_tag = f" [AUTO-AI:{tac_s}]"
     else:
         ab_tag = f" [AUTO:{tac_s if gs.auto_battle else 'OFF'} r={gs.auto_battle_radius}]"
-    hdr_l = f" ✦ ROUGE │ F{fmap.level} {fmap.biome.name}{boss_tag} │ {gs.player.name} Lv.{gs.player.level}"
+    hdr_l_pre = f" ✦ ROUGE"
+    hdr_l_post = f" │ F{fmap.level} {fmap.biome.name}{boss_tag} │ {gs.player.name} Lv.{gs.player.level}"
     hdr_r = f"{ab_tag} │ AutoEq:{'ON' if gs.auto_equip else 'OFF'} │ Turn:{gs.turn} "
-    gap = max(1, cols - vis_width(hdr_l) - vis_width(hdr_r))
+    gap = max(1, cols - vis_width(hdr_l_pre) - vis_width(diff_tag) - vis_width(hdr_l_post) - vis_width(hdr_r))
+    h_bg = bg((42, 12, 20)) if gs.difficulty == "nightmare" else bg((14, 18, 32))
+    diff_render = f"{bg((110, 18, 32)) if gs.difficulty == 'nightmare' else h_bg}{BOLD}{fg(dcfg['color'])}{diff_tag}{RESET}" if diff_tag else ""
     header = (
-        f"{bg((14, 18, 32))}{BOLD}{fg(fmap.biome.accent)}{hdr_l}{RESET}"
-        f"{bg((14, 18, 32))}{' ' * gap}"
+        f"{h_bg}{BOLD}{fg(fmap.biome.accent)}{hdr_l_pre}{RESET}"
+        f"{diff_render}"
+        f"{h_bg}{BOLD}{fg(fmap.biome.accent)}{hdr_l_post}{RESET}"
+        f"{h_bg}{' ' * gap}"
         f"{BOLD}{fg((95, 255, 210) if gs.autopilot else ((255, 220, 75) if auto_active else (145, 195, 230)))}{hdr_r}{RESET}"
     )
 
@@ -403,7 +429,8 @@ def render_game(gs: GameState, tick: int, auto_active: bool = False) -> str:
         out.append(line + "\033[K\n")
 
     if gs.game_over:
-        foot = " GAME OVER! [n] New Run (Class Select)   [r] Restart Same Class   [q] Quit"
+        d_lbl = str(get_difficulty_cfg(gs.difficulty)["label"])
+        foot = f" GAME OVER [{d_lbl} · F{fmap.level} · {gs.kills} Kills]! [n] New Run   [r] Restart Same Class   [q] Quit"
         fcol: RGB = (255, 110, 115)
     else:
         foot = f" [WASD] Move [1-3] Skills [f] Auto [t] AI:{gs.auto_tactic.upper()} [e] AutoEq [i] Inv [h] Pot [m] Min:{gs.minion_stance[:3].upper()} [>] Stairs [q] Quit"
@@ -415,7 +442,7 @@ def render_game(gs: GameState, tick: int, auto_active: bool = False) -> str:
 
 def _build_hud_panel(gs: GameState, st: Dict[str, int | float], panel_w: int, panel_h: int, auto_active: bool) -> List[str]:
     inner_w = panel_w - 2
-    bc: RGB = (70, 105, 165)
+    bc: RGB = (185, 55, 75) if gs.difficulty == "nightmare" else ((185, 140, 55) if gs.difficulty == "hard" else (70, 105, 165))
     pbg: RGB = (12, 16, 28)
     lines: List[str] = [f"{fg(bc)}╭{'─' * inner_w}╮{RESET}"]
 
@@ -429,7 +456,8 @@ def _build_hud_panel(gs: GameState, st: Dict[str, int | float], panel_w: int, pa
         row(f"{st_b}{fg(color)}{cl}{RESET}", vw)
 
     # 1. Hero & Vitals
-    text_row(f" {gs.player.name} [{gs.cls.pack}] Lv.{gs.player.level}", gs.cls.color, bold=True)
+    d_suffix = f" [{gs.difficulty.upper()}]" if gs.difficulty != "normal" else ""
+    text_row(f" {gs.player.name} [{gs.cls.pack}] Lv.{gs.player.level}{d_suffix}", gs.cls.color, bold=True)
     bw = max(8, inner_w - 19)
     hp_bar = bar_str(gs.player.hp, gs.player.max_hp, bw)
     hp_txt = f" HP {gs.player.hp:>4}/{gs.player.max_hp:<4} "

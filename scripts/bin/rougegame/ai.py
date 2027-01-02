@@ -7,7 +7,7 @@ import random
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from .fov import has_line_of_sight
-from .models import Actor, FloorMap, GameState, Pos
+from .models import Actor, FloorMap, GameState, Pos, get_difficulty_cfg
 
 DIRS_8: Tuple[Pos, ...] = (
     (0, -1), (0, 1), (-1, 0), (1, 0),
@@ -233,6 +233,7 @@ def run_enemy_ai(
         return
 
     fmap = gs.floor
+    dcfg = get_difficulty_cfg(gs.difficulty)
     # Potential targets: player (unless stealthed far away) + living minions
     allies: List[Actor] = [m for m in gs.minions if m.alive]
     if gs.player.alive and (gs.player.buffs.get("stealth", 0) <= 0 or chebyshev(enemy.pos, gs.player.pos) <= 1):
@@ -240,7 +241,7 @@ def run_enemy_ai(
     if not allies:
         return
 
-    sense_range = 14 if enemy.tier in ("miniboss", "boss") else 10
+    sense_range = (14 if enemy.tier in ("miniboss", "boss") else 10) + int(dcfg["sense_bonus"])
     seen_allies: List[Actor] = []
     for a in allies:
         d = chebyshev(enemy.pos, a.pos)
@@ -255,23 +256,27 @@ def run_enemy_ai(
             key=lambda a: (chebyshev(enemy.pos, a.pos) - (1 if a.ai_role == "tank" else 0)),
         )
         enemy.last_seen_target = target.pos
-        enemy.aggro_timer = 7
+        enemy.aggro_timer = int(dcfg["aggro_turns"])
 
     # Boss / Mini-Boss special abilities & Phase 2 enrage!
     if target is not None and enemy.tier in ("miniboss", "boss"):
-        if enemy.tier == "boss" and not enemy.phase2 and enemy.hp <= enemy.max_hp // 2:
+        p2_ratio = float(dcfg["boss_p2_hp_ratio"])
+        p2_mult = float(dcfg["boss_p2_atk_mult"])
+        if enemy.tier == "boss" and not enemy.phase2 and enemy.hp <= int(enemy.max_hp * p2_ratio):
             enemy.phase2 = True
-            enemy.atk = int(enemy.atk * 1.32)
+            enemy.atk = int(enemy.atk * p2_mult)
             gs.add_flash(enemy.x, enemy.y, (255, 65, 95), "!", 4)
-            gs.add_log(f"★ {enemy.name} enters ENRAGED PHASE 2! (+32% ATK!)", (255, 75, 105))
+            pct_gain = int(round((p2_mult - 1.0) * 100))
+            gs.add_log(f"★ {enemy.name} enters ENRAGED PHASE 2! (+{pct_gain}% ATK!)", (255, 75, 105))
 
         cd_sp = enemy.cooldowns.get("boss_skill", 0)
         if cd_sp <= 0:
             dist_t = chebyshev(enemy.pos, target.pos)
-            if enemy.tier == "boss" and len([e for e in gs.enemies if e.alive]) < 6 and rng.random() < 0.45:
+            max_adds_cap = 8 if gs.difficulty == "nightmare" else 6
+            if enemy.tier == "boss" and len([e for e in gs.enemies if e.alive]) < max_adds_cap and rng.random() < 0.45:
                 # Summon boss adds!
                 spawned = 0
-                for _ in range(2):
+                for _ in range(int(dcfg["boss_summon_count"])):
                     sp = find_free_adjacent(fmap, enemy.pos, occupied, radius=2)
                     if sp is not None:
                         add = spawn_enemy_fn(gs, "add", sp)
@@ -279,21 +284,22 @@ def run_enemy_ai(
                             occupied.add(sp)
                             spawned += 1
                 if spawned > 0:
-                    enemy.cooldowns["boss_skill"] = 6
+                    enemy.cooldowns["boss_skill"] = max(3, int(dcfg["boss_skill_cd"]) + 1)
                     gs.add_flash(enemy.x, enemy.y, (210, 90, 255), "*", 3)
                     gs.add_log(f"{enemy.name} summons {spawned} Abyssal Guard(s)!", (220, 110, 255))
                     return
             elif dist_t <= 3:
                 # Boss / Mini-Boss Shockwave AOE!
                 hit_any = False
+                sw_mult = float(dcfg["boss_shockwave_mult"])
                 for a in allies:
                     if chebyshev(enemy.pos, a.pos) <= 2:
-                        dmg = max(4, int(enemy.atk * 1.35) - a.defense // 2)
+                        dmg = max(4, int(enemy.atk * sw_mult) - a.defense // 2)
                         a.hp -= dmg
                         gs.add_flash(a.x, a.y, (255, 80, 95), "#", 3)
                         hit_any = True
                 if hit_any:
-                    enemy.cooldowns["boss_skill"] = 5 if enemy.tier == "miniboss" else 4
+                    enemy.cooldowns["boss_skill"] = int(dcfg["miniboss_skill_cd"]) if enemy.tier == "miniboss" else int(dcfg["boss_skill_cd"])
                     gs.add_log(f"{enemy.name} unleashes a devastating Shockwave!", (255, 95, 115))
                     return
 
@@ -327,8 +333,8 @@ def run_enemy_ai(
             occupied.discard(enemy.pos)
             enemy.x, enemy.y = nxt
             occupied.add(enemy.pos)
-            # Fast enemies get a 35% chance to take a bonus pursuit step
-            if enemy.ai_role == "fast" and chebyshev(enemy.pos, target.pos) > 1 and rng.random() < 0.35:
+            # Fast or Frenzied enemies get a chance to take a bonus pursuit step
+            if (enemy.ai_role == "fast" or enemy.affix == "Frenzied") and chebyshev(enemy.pos, target.pos) > 1 and rng.random() < float(dcfg["fast_step_chance"]):
                 nxt2 = astar_next_step(fmap, enemy.pos, target.pos, occupied - {enemy.pos}, max_expansions=60)
                 if nxt2 is not None:
                     occupied.discard(enemy.pos)

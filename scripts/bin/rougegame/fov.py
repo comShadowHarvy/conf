@@ -171,6 +171,7 @@ def compute_pathtraced_fov(
     player_light_color: RGB = (185, 225, 255),
     extra_lights: List[LightSource] | None = None,
     tick: int = 0,
+    ambient: float = 0.24,
 ) -> None:
     """Update fmap.visible, fmap.explored, and per-tile RGB irradiance fmap.light_rgb."""
     w, h = fmap.width, fmap.height
@@ -200,10 +201,11 @@ def compute_pathtraced_fov(
     ag = [[0.0] * w for _ in range(h)]
     ab = [[0.0] * w for _ in range(h)]
 
-    # Player lantern / arcane aura
+    # Player lantern / arcane aura (dimmer, more oppressive shadows in Nightmare!)
+    lantern_inten = 0.78 if ambient <= 0.14 else (0.86 if ambient <= 0.19 else 0.95)
     _trace_light_rays(
         fmap,
-        LightSource(px, py, float(vision_radius) + 0.6, player_light_color, intensity=0.95, flicker=False),
+        LightSource(px, py, float(vision_radius) + 0.6, player_light_color, intensity=lantern_inten, flicker=False),
         ar, ag, ab, tick, only_visible=True,
     )
 
@@ -218,7 +220,8 @@ def compute_pathtraced_fov(
             if (ls.x - px) ** 2 + (ls.y - py) ** 2 <= max_torch_dist2:
                 _trace_light_rays(fmap, ls, ar, ag, ab, tick, only_visible=True)
 
-    # Combine with subtle minimum visible ambient light so every seen tile stays crisp
+    # Combine with difficulty-scaled minimum visible ambient light
+    amb = max(0.06, min(0.32, ambient))
     lrgb: List[List[RGB]] = [[(0, 0, 0)] * w for _ in range(h)]
     for y in range(h):
         vrow = vis[y]
@@ -226,8 +229,8 @@ def compute_pathtraced_fov(
         lrow = lrgb[y]
         for x in range(w):
             if vrow[x]:
-                r = min(1.35, 0.24 + arow[x])
-                g = min(1.35, 0.24 + grow[x])
-                b = min(1.35, 0.26 + brow[x])
+                r = min(1.35, amb + arow[x])
+                g = min(1.35, amb + grow[x])
+                b = min(1.35, amb + 0.02 + brow[x])
                 lrow[x] = (int(min(255, r * 215)), int(min(255, g * 215)), int(min(255, b * 215)))
     fmap.light_rgb = lrgb

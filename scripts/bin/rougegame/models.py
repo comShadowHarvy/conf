@@ -38,6 +38,126 @@ RARITY_MULT: Dict[str, float] = {
     "mythic":    4.6,
 }
 
+DIFFICULTY_ORDER: Tuple[str, ...] = ("normal", "hard", "nightmare")
+
+DIFFICULTY_CONFIG: Dict[str, Dict[str, Any]] = {
+    "normal": {
+        "label": "NORMAL",
+        "color": (125, 225, 165),
+        "enemy_hp_mult": 1.0,
+        "enemy_atk_mult": 1.0,
+        "floor_scale_step": 0.28,
+        "atk_scale_step": 0.22,
+        "enemy_def_add": 0,
+        "enemy_crit_add": 0.0,
+        "enemy_count_mult": 1.0,
+        "elite_chance": 0.16,
+        "elite_min_floor": 2,
+        "affix_elite_chance": 0.0,
+        "affix_boss_chance": 0.0,
+        "extra_boss_guards": 0,
+        "boss_p2_hp_ratio": 0.50,
+        "boss_p2_atk_mult": 1.32,
+        "boss_skill_cd": 4,
+        "miniboss_skill_cd": 5,
+        "boss_summon_count": 2,
+        "boss_shockwave_mult": 1.35,
+        "sense_bonus": 0,
+        "aggro_turns": 7,
+        "fast_step_chance": 0.35,
+        "vision_mod": 0,
+        "ambient_light": 0.24,
+        "shrine_heal_pct": 1.0,
+        "levelup_heal_pct": 1.0,
+        "descend_hp_pct": 0.20,
+        "descend_mp_pct": 0.33,
+        "enemy_armor_pen": 0.0,
+        "mp_regen": 2,
+        "starter_potions": 2,
+        "xp_mult": 1.0,
+        "gold_mult": 1.0,
+        "loot_luck": 0.0,
+    },
+    "hard": {
+        "label": "HARD",
+        "color": (255, 195, 65),
+        "enemy_hp_mult": 1.45,
+        "enemy_atk_mult": 1.45,
+        "floor_scale_step": 0.36,
+        "atk_scale_step": 0.28,
+        "enemy_def_add": 2,
+        "enemy_crit_add": 0.07,
+        "enemy_count_mult": 1.25,
+        "elite_chance": 0.28,
+        "elite_min_floor": 1,
+        "affix_elite_chance": 0.45,
+        "affix_boss_chance": 1.0,
+        "extra_boss_guards": 1,
+        "boss_p2_hp_ratio": 0.58,
+        "boss_p2_atk_mult": 1.38,
+        "boss_skill_cd": 3,
+        "miniboss_skill_cd": 4,
+        "boss_summon_count": 2,
+        "boss_shockwave_mult": 1.45,
+        "sense_bonus": 2,
+        "aggro_turns": 9,
+        "fast_step_chance": 0.45,
+        "vision_mod": -1,
+        "ambient_light": 0.17,
+        "shrine_heal_pct": 0.70,
+        "levelup_heal_pct": 0.60,
+        "descend_hp_pct": 0.10,
+        "descend_mp_pct": 0.20,
+        "enemy_armor_pen": 0.15,
+        "mp_regen": 2,
+        "starter_potions": 1,
+        "xp_mult": 0.95,
+        "gold_mult": 1.30,
+        "loot_luck": 0.03,
+    },
+    "nightmare": {
+        "label": "NIGHTMARE",
+        "color": (255, 65, 85),
+        "enemy_hp_mult": 2.25,
+        "enemy_atk_mult": 2.15,
+        "floor_scale_step": 0.50,
+        "atk_scale_step": 0.38,
+        "enemy_def_add": 5,
+        "enemy_crit_add": 0.18,
+        "enemy_count_mult": 1.55,
+        "elite_chance": 0.44,
+        "elite_min_floor": 1,
+        "affix_elite_chance": 1.0,
+        "affix_boss_chance": 1.0,
+        "extra_boss_guards": 2,
+        "boss_p2_hp_ratio": 0.65,
+        "boss_p2_atk_mult": 1.50,
+        "boss_skill_cd": 3,
+        "miniboss_skill_cd": 3,
+        "boss_summon_count": 3,
+        "boss_shockwave_mult": 1.60,
+        "sense_bonus": 4,
+        "aggro_turns": 12,
+        "fast_step_chance": 0.60,
+        "vision_mod": -2,
+        "ambient_light": 0.10,
+        "shrine_heal_pct": 0.40,
+        "levelup_heal_pct": 0.25,
+        "descend_hp_pct": 0.05,
+        "descend_mp_pct": 0.15,
+        "enemy_armor_pen": 0.35,
+        "mp_regen": 1,
+        "starter_potions": 1,
+        "xp_mult": 0.80,
+        "gold_mult": 1.75,
+        "loot_luck": 0.06,
+    },
+}
+
+
+def get_difficulty_cfg(difficulty: str) -> Dict[str, Any]:
+    return DIFFICULTY_CONFIG.get(difficulty, DIFFICULTY_CONFIG["normal"])
+
 
 @dataclass
 class Item:
@@ -172,6 +292,7 @@ class Actor:
     aggro_timer: int = 0
     phase2: bool = False          # Boss phase 2 flag
     phylactery_used: bool = False
+    affix: str = ""               # Hard/Nightmare Elite & Boss affix (Vampiric, Ironclad, Frenzied, Cursed)
 
     @property
     def alive(self) -> bool:
@@ -277,6 +398,7 @@ class GameState:
     game_over: bool = False
     uid_counter: int = 0
     seed: int = 0
+    difficulty: str = "normal"    # normal, hard, nightmare
 
     def next_uid(self, prefix: str = "e") -> str:
         self.uid_counter += 1
@@ -305,7 +427,7 @@ class GameState:
         spell_pwr = self.cls.base_spell_pwr + lvl_bonus * 3
         minion_cap = self.cls.base_minion_cap + (lvl_bonus // 3)
         minion_pwr = self.cls.base_minion_pwr + lvl_bonus * 2
-        vision = self.cls.base_vision
+        vision = self.cls.base_vision + int(get_difficulty_cfg(self.difficulty)["vision_mod"])
 
         for it in self.equipped.values():
             if it is None:

@@ -23,7 +23,10 @@ from .models import (
     TILE_FLOOR,
     TILE_SHRINE,
     TILE_STAIRS,
+    get_difficulty_cfg,
 )
+
+NIGHTMARE_AFFIXES: Tuple[str, ...] = ("Vampiric", "Ironclad", "Frenzied", "Cursed")
 
 # Normal enemy templates: (name, glyph, color, hp_base, atk_base, def_base, range, ai_role, xp_base)
 ENEMY_TEMPLATES: Tuple[Tuple[str, str, RGB, int, int, int, int, str, int], ...] = (
@@ -65,62 +68,97 @@ def _occupied_set(gs: GameState) -> Set[Pos]:
     return occ
 
 
+def _apply_affix(e: Actor, rng: random.Random) -> None:
+    """Attach a deadly Hard/Nightmare affix to an Elite, Mini-Boss, or Boss."""
+    affix = rng.choice(NIGHTMARE_AFFIXES)
+    e.affix = affix
+    e.name = f"{affix} {e.name}"
+    if affix == "Vampiric":
+        e.lifesteal = max(e.lifesteal, 0.25)
+    elif affix == "Ironclad":
+        e.defense += 5
+        bonus_hp = max(10, int(e.max_hp * 0.15))
+        e.max_hp += bonus_hp
+        e.hp += bonus_hp
+    elif affix == "Frenzied":
+        e.crit = min(0.85, e.crit + 0.18)
+    elif affix == "Cursed":
+        e.atk = max(e.atk + 2, int(e.atk * 1.08))
+
+
 def spawn_enemy_on_floor(gs: GameState, kind: str, pos: Pos, rng: random.Random) -> Optional[Actor]:
     lvl = gs.floor.level
-    scale = 1.0 + (lvl - 1) * 0.28
+    dcfg = get_difficulty_cfg(gs.difficulty)
+    hp_mult = float(dcfg["enemy_hp_mult"])
+    atk_mult = float(dcfg["enemy_atk_mult"])
+    def_add = int(dcfg["enemy_def_add"])
+    crit_add = float(dcfg["enemy_crit_add"])
+    xp_mult = float(dcfg["xp_mult"])
+    scale = 1.0 + (lvl - 1) * float(dcfg["floor_scale_step"])
+    atk_scale = 1.0 + (lvl - 1) * float(dcfg["atk_scale_step"])
+
     if kind == "boss":
         idx = ((lvl // 10) - 1) % len(BOSS_TEMPLATES)
         nm, gl, col, hp_b, atk_b, def_b, rng_a = BOSS_TEMPLATES[idx]
-        hp = int(hp_b * (1.0 + (lvl - 10) * 0.14)) if lvl >= 10 else hp_b
-        atk = int(atk_b * (1.0 + max(0, lvl - 10) * 0.10))
-        dfn = def_b + lvl // 5
+        base_hp = int(hp_b * (1.0 + (lvl - 10) * 0.14)) if lvl >= 10 else hp_b
+        base_atk = int(atk_b * (1.0 + max(0, lvl - 10) * 0.10))
+        hp = int(base_hp * hp_mult)
+        atk = int(base_atk * atk_mult)
+        dfn = def_b + lvl // 5 + def_add
         e = Actor(
             uid=gs.next_uid("B"), name=f"{nm} [BOSS]", faction="enemy",
             x=pos[0], y=pos[1], glyph=gl, color=col,
-            hp=hp, max_hp=hp, atk=atk, defense=dfn, crit=0.18,
+            hp=hp, max_hp=hp, atk=atk, defense=dfn, crit=min(0.85, 0.18 + crit_add),
             attack_range=rng_a, ai_role="boss", tier="boss",
-            xp_value=240 + lvl * 45, level=lvl,
+            xp_value=int((240 + lvl * 45) * xp_mult), level=lvl,
         )
+        if rng.random() < float(dcfg["affix_boss_chance"]):
+            _apply_affix(e, rng)
         gs.enemies.append(e)
         return e
 
     if kind == "miniboss":
         idx = ((lvl // 5) - 1) % len(MINIBOSS_TEMPLATES)
         nm, gl, col, hp_b, atk_b, def_b, rng_a = MINIBOSS_TEMPLATES[idx]
-        hp = int(hp_b * (1.0 + max(0, lvl - 5) * 0.18))
-        atk = int(atk_b * (1.0 + max(0, lvl - 5) * 0.12))
-        dfn = def_b + lvl // 5
+        base_hp = int(hp_b * (1.0 + max(0, lvl - 5) * 0.18))
+        base_atk = int(atk_b * (1.0 + max(0, lvl - 5) * 0.12))
+        hp = int(base_hp * hp_mult)
+        atk = int(base_atk * atk_mult)
+        dfn = def_b + lvl // 5 + def_add
         e = Actor(
             uid=gs.next_uid("M"), name=f"{nm} [MINI-BOSS]", faction="enemy",
             x=pos[0], y=pos[1], glyph=gl, color=col,
-            hp=hp, max_hp=hp, atk=atk, defense=dfn, crit=0.14,
+            hp=hp, max_hp=hp, atk=atk, defense=dfn, crit=min(0.85, 0.14 + crit_add),
             attack_range=rng_a, ai_role="miniboss", tier="miniboss",
-            xp_value=115 + lvl * 28, level=lvl,
+            xp_value=int((115 + lvl * 28) * xp_mult), level=lvl,
         )
+        if rng.random() < float(dcfg["affix_boss_chance"]):
+            _apply_affix(e, rng)
         gs.enemies.append(e)
         return e
 
     if kind == "add":
-        hp = int(26 * scale)
-        atk = int(9 * (1.0 + (lvl - 1) * 0.22))
+        hp = int(26 * scale * hp_mult)
+        atk = int(9 * atk_scale * atk_mult)
         e = Actor(
             uid=gs.next_uid("a"), name="Abyssal Guard", faction="enemy",
             x=pos[0], y=pos[1], glyph="z", color=(215, 110, 235),
-            hp=hp, max_hp=hp, atk=atk, defense=2 + lvl // 4,
+            hp=hp, max_hp=hp, atk=atk, defense=2 + lvl // 4 + def_add // 2,
+            crit=min(0.80, 0.05 + crit_add),
             attack_range=1, ai_role="melee", tier="normal",
-            xp_value=12 + lvl * 3, level=lvl,
+            xp_value=int((12 + lvl * 3) * xp_mult), level=lvl,
         )
         gs.enemies.append(e)
         return e
 
-    # Normal or occasional Elite enemy
-    max_t = min(len(ENEMY_TEMPLATES), 3 + lvl)
+    # Normal or Elite enemy
+    max_t = min(len(ENEMY_TEMPLATES), 3 + lvl + (2 if gs.difficulty == "nightmare" else 0))
     nm, gl, col, hp_b, atk_b, def_b, rng_a, role, xp_b = ENEMY_TEMPLATES[rng.randrange(max_t)]
-    is_elite = (lvl >= 2 and rng.random() < 0.16)
+    is_elite = (lvl >= int(dcfg["elite_min_floor"]) and rng.random() < float(dcfg["elite_chance"]))
     e_mult = 1.55 if is_elite else 1.0
-    hp = max(16, int(hp_b * scale * e_mult))
-    atk = max(5, int(atk_b * (1.0 + (lvl - 1) * 0.22) * (1.25 if is_elite else 1.0)))
-    dfn = int((def_b + lvl // 3) * (1.3 if is_elite else 1.0))
+    hp = max(16, int(hp_b * scale * e_mult * hp_mult))
+    atk = max(5, int(atk_b * atk_scale * (1.25 if is_elite else 1.0) * atk_mult))
+    dfn = int((def_b + lvl // 3) * (1.3 if is_elite else 1.0)) + (def_add if is_elite else def_add // 2)
     e = Actor(
         uid=gs.next_uid("e"),
         name=(f"Elite {nm}" if is_elite else nm),
@@ -129,13 +167,15 @@ def spawn_enemy_on_floor(gs: GameState, kind: str, pos: Pos, rng: random.Random)
         glyph=gl.upper() if is_elite else gl,
         color=(255, 195, 75) if is_elite else col,
         hp=hp, max_hp=hp, atk=atk, defense=dfn,
-        crit=0.12 if is_elite else 0.05,
+        crit=min(0.85, (0.12 if is_elite else 0.05) + crit_add),
         attack_range=rng_a,
         ai_role=role,
         tier="elite" if is_elite else "normal",
-        xp_value=int((xp_b + lvl * 6) * (1.8 if is_elite else 1.0)),
+        xp_value=int((xp_b + lvl * 6) * (1.8 if is_elite else 1.0) * xp_mult),
         level=lvl,
     )
+    if is_elite and rng.random() < float(dcfg["affix_elite_chance"]):
+        _apply_affix(e, rng)
     gs.enemies.append(e)
     return e
 
@@ -143,6 +183,9 @@ def spawn_enemy_on_floor(gs: GameState, kind: str, pos: Pos, rng: random.Random)
 def populate_floor(gs: GameState, rng: random.Random) -> None:
     """Populate enemies, Mini-Boss (every 5th), Boss (every 10th), and floor loot."""
     fmap = gs.floor
+    dcfg = get_difficulty_cfg(gs.difficulty)
+    luck = float(dcfg["loot_luck"])
+    extra_guards = int(dcfg["extra_boss_guards"])
     gs.enemies.clear()
     gs.ground_items.clear()
     gs.known_enemy_spots.clear()
@@ -164,7 +207,7 @@ def populate_floor(gs: GameState, rng: random.Random) -> None:
         bx, by = (arena[0] + arena[2]) // 2 + 3, (arena[1] + arena[3]) // 2
         spawn_enemy_on_floor(gs, "boss", (bx, by), rng)
         occupied.add((bx, by))
-        for _ in range(3):
+        for _ in range(3 + extra_guards):
             p = random_floor_pos_in_room(fmap, arena, occupied, rng)
             spawn_enemy_on_floor(gs, "normal", p, rng)
             occupied.add(p)
@@ -179,17 +222,18 @@ def populate_floor(gs: GameState, rng: random.Random) -> None:
         spawn_enemy_on_floor(gs, "miniboss", (mx, my), rng)
         occupied.add((mx, my))
         for rm in fmap.rooms[2:]:
-            for _ in range(2):
+            for _ in range(2 + (1 if extra_guards >= 2 else 0)):
                 p = random_floor_pos_in_room(fmap, rm, occupied, rng)
                 spawn_enemy_on_floor(gs, "normal", p, rng)
                 occupied.add(p)
         for rm in fmap.rooms[2:]:
             p_it = random_floor_pos_in_room(fmap, rm, occupied, rng)
-            gs.ground_items.append(generate_item(gs.next_uid("i"), fmap.level, rng, pos=p_it, min_rarity="uncommon"))
+            gs.ground_items.append(generate_item(gs.next_uid("i"), fmap.level, rng, pos=p_it, min_rarity="uncommon", luck_bonus=luck))
         gs.add_log(f"◆ FLOOR {fmap.level} MINI-BOSS KEEP — Slay the Mini-Boss to unlock stairs!", (255, 175, 65))
 
     else:
-        n_enemies = min(18, 7 + fmap.level * 2)
+        base_enemies = min(18, 7 + fmap.level * 2)
+        n_enemies = min(26, int(round(base_enemies * float(dcfg["enemy_count_mult"]))))
         non_spawn_rooms = fmap.rooms[1:] or fmap.rooms
         for _ in range(n_enemies):
             rm = rng.choice(non_spawn_rooms)
@@ -202,7 +246,7 @@ def populate_floor(gs: GameState, rng: random.Random) -> None:
         for _ in range(n_items):
             rm = rng.choice(fmap.rooms)
             p = random_floor_pos_in_room(fmap, rm, occupied, rng)
-            gs.ground_items.append(generate_item(gs.next_uid("i"), fmap.level, rng, pos=p))
+            gs.ground_items.append(generate_item(gs.next_uid("i"), fmap.level, rng, pos=p, luck_bonus=luck))
 
         gs.add_log(f"Entered Floor {fmap.level}: {fmap.biome.name}", fmap.biome.accent)
 
@@ -216,6 +260,7 @@ def refresh_fov(gs: GameState, tick: int = 0) -> None:
             extras.append(LightSource(e.x, e.y, 6.0 if e.tier == "boss" else 4.5, e.color, intensity=0.85, flicker=True))
     for f in gs.flashes:
         extras.append(LightSource(f.x, f.y, 3.8, f.color, intensity=0.9, flicker=False))
+    dcfg = get_difficulty_cfg(gs.difficulty)
     compute_pathtraced_fov(
         gs.floor,
         gs.player.x,
@@ -224,6 +269,7 @@ def refresh_fov(gs: GameState, tick: int = 0) -> None:
         player_light_color=gs.cls.color,
         extra_lights=extras,
         tick=tick,
+        ambient=float(dcfg["ambient_light"]),
     )
     # Update player's true sensory memory (ONLY what is currently visible in FOV!)
     vis = gs.floor.visible
@@ -253,10 +299,11 @@ def refresh_fov(gs: GameState, tick: int = 0) -> None:
             gs.seen_item_uids.add(it.uid)
 
 
-def create_new_game(cls: ClassSpec, seed: Optional[int] = None) -> Tuple[GameState, random.Random]:
+def create_new_game(cls: ClassSpec, seed: Optional[int] = None, difficulty: str = "normal") -> Tuple[GameState, random.Random]:
     if seed is None:
         seed = random.randrange(1, 10**9)
     rng = random.Random(seed)
+    dcfg = get_difficulty_cfg(difficulty)
     fmap = generate_floor(1, rng)
     player = Actor(
         uid="player",
@@ -277,11 +324,11 @@ def create_new_game(cls: ClassSpec, seed: Optional[int] = None) -> Tuple[GameSta
         spell_pwr=cls.base_spell_pwr,
         attack_range=cls.attack_range,
     )
-    gs = GameState(cls=cls, player=player, floor=fmap, seed=seed)
+    gs = GameState(cls=cls, player=player, floor=fmap, seed=seed, difficulty=difficulty)
     gs.sync_player_stats()
-    # Give every hero 2 starter Health Potions + 1 starter Weapon
-    gs.inventory.append(generate_item(gs.next_uid("i"), 1, rng, slot="potion"))
-    gs.inventory.append(generate_item(gs.next_uid("i"), 1, rng, slot="potion"))
+    # Starter Health Potions (fewer on Hard/Nightmare) + 1 starter Weapon
+    for _ in range(int(dcfg["starter_potions"])):
+        gs.inventory.append(generate_item(gs.next_uid("i"), 1, rng, slot="potion"))
     starter_w = generate_item(gs.next_uid("i"), 1, rng, slot="weapon", min_rarity="common")
     gs.inventory.append(starter_w)
     auto_equip_best(gs, starter_w)
@@ -291,30 +338,45 @@ def create_new_game(cls: ClassSpec, seed: Optional[int] = None) -> Tuple[GameSta
     populate_floor(gs, rng)
     refresh_fov(gs, 0)
     gs.add_log(f"Welcome, {cls.name} ({cls.pack})! Passive: {cls.passive_name}", cls.color)
+    if difficulty == "nightmare":
+        gs.add_log("☠ NIGHTMARE MODE ACTIVE: 2.25x HP, 2.15x ATK, 35% Armor Pen, Affixed Elites, Darker Crypts!", (255, 65, 85))
+    elif difficulty == "hard":
+        gs.add_log("◆ HARD MODE ACTIVE: Stronger foes, Affixed Elites/Bosses, 15% Armor Pen & higher gold/loot!", (255, 195, 65))
     return gs, rng
 
 
 def _grant_xp(gs: GameState, amount: int) -> None:
     gs.xp += amount
+    dcfg = get_difficulty_cfg(gs.difficulty)
+    heal_pct = float(dcfg["levelup_heal_pct"])
     while gs.xp >= gs.xp_to_next:
         gs.xp -= gs.xp_to_next
         gs.player.level += 1
         gs.xp_to_next = int(gs.xp_to_next * 1.42) + 25
         gs.sync_player_stats()
-        gs.player.hp = gs.player.max_hp
-        gs.player.mp = gs.player.max_mp
+        if heal_pct >= 0.99:
+            gs.player.hp = gs.player.max_hp
+            gs.player.mp = gs.player.max_mp
+            heal_note = "Full HP/MP restored!"
+        else:
+            gs.player.hp = min(gs.player.max_hp, gs.player.hp + int(gs.player.max_hp * heal_pct))
+            gs.player.mp = min(gs.player.max_mp, gs.player.mp + int(gs.player.max_mp * heal_pct))
+            heal_note = f"+{int(round(heal_pct * 100))}% HP/MP recovered!"
         gs.add_flash(gs.player.x, gs.player.y, (255, 235, 85), "*", 4)
-        gs.add_log(f"★ LEVEL UP! You reached Level {gs.player.level}! Full HP/MP restored!", (255, 235, 85))
+        gs.add_log(f"★ LEVEL UP! You reached Level {gs.player.level}! {heal_note}", (255, 235, 85))
 
 
 def handle_enemy_deaths(gs: GameState, killer: Actor, rng: random.Random) -> None:
     """Process newly slain enemies: XP, gold, loot drops, boss explosions, unlock stairs, class on_kill!"""
+    dcfg = get_difficulty_cfg(gs.difficulty)
+    gold_mult = float(dcfg["gold_mult"])
+    luck = float(dcfg["loot_luck"])
     for e in list(gs.enemies):
         if e.alive:
             continue
         gs.enemies.remove(e)
         gs.kills += 1
-        gold_gain = rng.randint(6, 15) * max(1, gs.floor.level)
+        gold_gain = int(rng.randint(6, 15) * max(1, gs.floor.level) * gold_mult)
         if e.tier == "miniboss":
             gold_gain *= 5
             gs.bosses_slain += 1
@@ -331,7 +393,7 @@ def handle_enemy_deaths(gs: GameState, killer: Actor, rng: random.Random) -> Non
             for _ in range(3):
                 sp = find_free_adjacent(gs.floor, e.pos, occ, radius=2) or e.pos
                 occ.add(sp)
-                gs.ground_items.append(generate_item(gs.next_uid("i"), gs.floor.level + 2, rng, pos=sp, min_rarity="legendary", luck_bonus=0.25))
+                gs.ground_items.append(generate_item(gs.next_uid("i"), gs.floor.level + 2, rng, pos=sp, min_rarity="legendary", luck_bonus=0.25 + luck))
             gs.ground_items.append(generate_item(gs.next_uid("i"), gs.floor.level, rng, pos=e.pos, slot="potion"))
         elif e.tier == "miniboss":
             gs.add_log(f"◆ Slain Mini-Boss {e.name}! (+{e.xp_value} XP, +{gold_gain}g)", (255, 195, 75))
@@ -339,10 +401,14 @@ def handle_enemy_deaths(gs: GameState, killer: Actor, rng: random.Random) -> Non
             for _ in range(2):
                 sp = find_free_adjacent(gs.floor, e.pos, occ, radius=2) or e.pos
                 occ.add(sp)
-                gs.ground_items.append(generate_item(gs.next_uid("i"), gs.floor.level + 1, rng, pos=sp, min_rarity="epic", luck_bonus=0.15))
-        elif e.tier == "elite" or rng.random() < 0.38:
-            min_r = "rare" if e.tier == "elite" else "common"
-            gs.ground_items.append(generate_item(gs.next_uid("i"), gs.floor.level, rng, pos=e.pos, min_rarity=min_r))
+                gs.ground_items.append(generate_item(gs.next_uid("i"), gs.floor.level + 1, rng, pos=sp, min_rarity="epic", luck_bonus=0.15 + luck))
+        elif e.tier == "elite":
+            elite_drop_chance = 0.55 if gs.difficulty == "nightmare" else (0.75 if gs.difficulty == "hard" else 1.0)
+            if rng.random() < elite_drop_chance:
+                min_r = "uncommon" if (gs.difficulty == "nightmare" and gs.floor.level <= 2) else "rare"
+                gs.ground_items.append(generate_item(gs.next_uid("i"), gs.floor.level, rng, pos=e.pos, min_rarity=min_r, luck_bonus=luck))
+        elif rng.random() < (0.28 if gs.difficulty == "nightmare" else 0.38):
+            gs.ground_items.append(generate_item(gs.next_uid("i"), gs.floor.level, rng, pos=e.pos, min_rarity="common", luck_bonus=luck))
 
         # Trigger class on_kill passive (e.g., Necromancer Raise Dead, Barbarian Bloodlust!)
         if gs.cls.on_kill is not None:
@@ -357,8 +423,33 @@ def handle_enemy_deaths(gs: GameState, killer: Actor, rng: random.Random) -> Non
             gs.add_log("★ The stairs (>) to the next floor have UNLOCKED!", (255, 235, 85))
 
 
+def _check_player_death(gs: GameState, killer_name: str) -> None:
+    """Resolve player lethal damage, honoring Lich Phylactery & Plot Armor rebirth passives."""
+    p = gs.player
+    if p.hp > 0 or gs.game_over:
+        return
+    if gs.cls.class_id == "lich_lord" and not p.phylactery_used:
+        p.phylactery_used = True
+        p.hp = max(1, int(p.max_hp * 0.60))
+        gs.add_flash(p.x, p.y, (195, 110, 255), "*", 4)
+        for e in list(gs.enemies):
+            if e.alive and chebyshev(p.pos, e.pos) <= 3:
+                deal_ability_damage(gs, e, 30 + gs.total_stats()["spell_pwr"], (195, 110, 255), "#")
+        gs.add_log("☠ PHYLACTERY REBIRTH! You cheat death at 60% HP with a necrotic blast!", (205, 125, 255))
+    elif gs.cls.class_id == "anime_protagonist" and not p.phylactery_used:
+        p.phylactery_used = True
+        p.hp = max(1, int(p.max_hp * 0.80))
+        p.buffs["rage"] = max(p.buffs.get("rage", 0), 6)
+        p.buffs["shield"] = max(p.buffs.get("shield", 0), 4)
+        gs.add_flash(p.x, p.y, (255, 235, 75), "!", 4)
+        gs.add_log("★ PLOT ARMOR! Theme music kicks in — revived at 80% HP + Rage!", (255, 235, 75))
+    else:
+        gs.game_over = True
+        gs.add_log(f"✗ You were slain by {killer_name} on Floor {gs.floor.level}!", (255, 75, 85))
+
+
 def perform_attack(gs: GameState, attacker: Actor, defender: Actor, is_ranged: bool, rng: random.Random) -> None:
-    """Resolve melee/ranged combat with crit, defense, lifesteal, Lich Phylactery, and hit FX."""
+    """Resolve melee/ranged combat with crit, defense, lifesteal, Nightmare affixes, and hit FX."""
     if not attacker.alive or not defender.alive:
         return
     if attacker.faction == "player":
@@ -368,7 +459,12 @@ def perform_attack(gs: GameState, attacker: Actor, defender: Actor, is_ranged: b
 
     is_crit = rng.random() < attacker.crit
     raw = int(attacker.atk * rng.uniform(0.88, 1.15) * (1.75 if is_crit else 1.0))
-    dmg = max(1, raw - defender.defense // 2)
+    eff_def = defender.defense
+    if attacker.faction == "enemy":
+        pen = float(get_difficulty_cfg(gs.difficulty)["enemy_armor_pen"])
+        if pen > 0.0:
+            eff_def = int(eff_def * (1.0 - pen))
+    dmg = max(1, raw - eff_def // 2)
     defender.hp -= dmg
 
     fx_col: RGB = (255, 235, 75) if is_crit else ((105, 235, 255) if attacker.faction != "enemy" else (255, 85, 95))
@@ -388,28 +484,21 @@ def perform_attack(gs: GameState, attacker: Actor, defender: Actor, is_ranged: b
             gs.add_log(f"{attacker.name} strikes {defender.name} for {dmg} dmg!", (140, 235, 195))
     else:
         if defender.faction == "player":
-            gs.add_log(f"{attacker.name} hits you for {dmg} dmg!", (255, 110, 115))
+            extra_note = ""
+            if attacker.affix == "Cursed":
+                drained = min(defender.mp, 5)
+                defender.mp -= drained
+                for bk in ("shield", "rage"):
+                    if defender.buffs.get(bk, 0) > 1:
+                        defender.buffs[bk] -= 1
+                extra_note = f" (-{drained} MP, Cursed!)" if drained else " (Cursed!)"
+            elif attacker.affix == "Vampiric":
+                extra_note = " (Vampiric drain!)"
+            crit_note = " CRIT" if is_crit else ""
+            gs.add_log(f"{attacker.name}{crit_note} hits you for {dmg} dmg!{extra_note}", (255, 110, 115))
 
-    # Lich Lord Phylactery Rebirth & Shonen Hero Plot Armor passives!
     if defender.faction == "player" and defender.hp <= 0:
-        if gs.cls.class_id == "lich_lord" and not defender.phylactery_used:
-            defender.phylactery_used = True
-            defender.hp = max(1, int(defender.max_hp * 0.60))
-            gs.add_flash(defender.x, defender.y, (195, 110, 255), "*", 4)
-            for e in list(gs.enemies):
-                if e.alive and chebyshev(defender.pos, e.pos) <= 3:
-                    deal_ability_damage(gs, e, 30 + gs.total_stats()["spell_pwr"], (195, 110, 255), "#")
-            gs.add_log("☠ PHYLACTERY REBIRTH! You cheat death at 60% HP with a necrotic blast!", (205, 125, 255))
-        elif gs.cls.class_id == "anime_protagonist" and not defender.phylactery_used:
-            defender.phylactery_used = True
-            defender.hp = max(1, int(defender.max_hp * 0.80))
-            defender.buffs["rage"] = max(defender.buffs.get("rage", 0), 6)
-            defender.buffs["shield"] = max(defender.buffs.get("shield", 0), 4)
-            gs.add_flash(defender.x, defender.y, (255, 235, 75), "!", 4)
-            gs.add_log("★ PLOT ARMOR! Theme music kicks in — revived at 80% HP + Rage!", (255, 235, 75))
-        else:
-            gs.game_over = True
-            gs.add_log(f"✗ You were slain by {attacker.name} on Floor {gs.floor.level}!", (255, 75, 85))
+        _check_player_death(gs, attacker.name)
 
     if defender.faction == "enemy" and defender.hp <= 0:
         handle_enemy_deaths(gs, attacker, rng)
@@ -504,13 +593,14 @@ def descend_stairs(gs: GameState, rng: random.Random) -> bool:
         gs.add_log("Stairs are SEALED! Defeat the Floor Boss / Mini-Boss first!", (255, 125, 95))
         return False
     next_lvl = gs.floor.level + 1
+    dcfg = get_difficulty_cfg(gs.difficulty)
     gs.max_floor = max(gs.max_floor, next_lvl)
     gs.floor = generate_floor(next_lvl, rng)
     gs.player.x, gs.player.y = gs.floor.spawn
     gs.player.phylactery_used = False
-    # Recover 20% HP & 30% MP when descending cleanly
-    gs.player.hp = min(gs.player.max_hp, gs.player.hp + gs.player.max_hp // 5)
-    gs.player.mp = min(gs.player.max_mp, gs.player.mp + gs.player.max_mp // 3)
+    # Difficulty-scaled between-floor recovery
+    gs.player.hp = min(gs.player.max_hp, gs.player.hp + int(gs.player.max_hp * float(dcfg["descend_hp_pct"])))
+    gs.player.mp = min(gs.player.max_mp, gs.player.mp + int(gs.player.max_mp * float(dcfg["descend_mp_pct"])))
     populate_floor(gs, rng)
     refresh_fov(gs, gs.turn)
     return True
@@ -544,16 +634,21 @@ def try_player_move_or_attack(gs: GameState, dx: int, dy: int, rng: random.Rando
     gs.player.x, gs.player.y = nx, ny
     pickup_items_at_player(gs)
 
-    # Healing Shrine activation!
+    # Healing Shrine activation! (Cursed / diminished on Hard & Nightmare)
     if gs.floor.tiles[ny][nx] == TILE_SHRINE:
         gs.floor.tiles[ny][nx] = TILE_FLOOR
-        gs.player.hp = gs.player.max_hp
-        gs.player.mp = gs.player.max_mp
+        pct = float(get_difficulty_cfg(gs.difficulty)["shrine_heal_pct"])
+        hp_add = int(gs.player.max_hp * pct)
+        mp_add = int(gs.player.max_mp * pct)
+        gs.player.hp = min(gs.player.max_hp, gs.player.hp + hp_add)
+        gs.player.mp = min(gs.player.max_mp, gs.player.mp + mp_add)
         for m in gs.minions:
             if m.alive:
-                m.hp = m.max_hp
+                m.hp = min(m.max_hp, m.hp + int(m.max_hp * pct))
         gs.add_flash(nx, ny, (95, 255, 215), "+", 4)
-        gs.add_log("✦ Healing Shrine restores 100% HP & MP for you and your minions!", (95, 255, 215))
+        pct_i = int(round(pct * 100))
+        label = "Cursed Shrine" if pct < 0.7 else "Healing Shrine"
+        gs.add_log(f"✦ {label} restores {pct_i}% HP & MP for you and your minions!", (95, 255, 215))
 
     return True
 
@@ -571,7 +666,8 @@ def advance_world_turn(gs: GameState, rng: random.Random) -> None:
         gs.player.buffs[k] -= 1
         if gs.player.buffs[k] <= 0:
             del gs.player.buffs[k]
-    gs.player.mp = min(gs.player.max_mp, gs.player.mp + 2)
+    dcfg = get_difficulty_cfg(gs.difficulty)
+    gs.player.mp = min(gs.player.max_mp, gs.player.mp + int(dcfg["mp_regen"]))
     if gs.cls.on_turn is not None:
         gs.cls.on_turn(gs)
     gs.sync_player_stats()
@@ -610,6 +706,8 @@ def advance_world_turn(gs: GameState, rng: random.Random) -> None:
             lambda g, kind, pos: spawn_enemy_on_floor(g, kind, pos, rng),
             rng,
         )
+        if gs.player.hp <= 0 and not gs.game_over:
+            _check_player_death(gs, e.name)
         if gs.game_over:
             break
 

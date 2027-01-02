@@ -27,7 +27,7 @@ from .engine import (
 )
 from .input_io import get_term_size, read_key_nonblocking
 from .items import auto_equip_best, equip_item
-from .models import ClassSpec
+from .models import ClassSpec, DIFFICULTY_ORDER
 from .renderer import RESET, render_class_select, render_game, render_inventory
 from .tactics import run_autopilot_turn
 
@@ -45,6 +45,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--no-auto-equip", action="store_true", help="Start with Auto-Equip disabled (toggle anytime with 'e').")
     p.add_argument("--tactic", choices=("smart", "aggressive", "conserve"), default="smart", help="Auto-Battle tactical AI style: smart (default), aggressive, or conserve.")
     p.add_argument("--auto-radius", type=int, default=5, help="Proximity radius in tiles for Auto-Battle (default: 5).")
+    p.add_argument("--difficulty", choices=DIFFICULTY_ORDER, default="normal", help="Difficulty mode: normal (default), hard, or nightmare.")
+    p.add_argument("--nightmare", action="store_true", help="Enable NIGHTMARE mode (shorthand for --difficulty nightmare).")
     p.add_argument("--autopilot", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--headless-verify", action="store_true", help=argparse.SUPPRESS)
     return p.parse_args(argv)
@@ -71,12 +73,14 @@ def run_cli(argv: Optional[List[str]] = None) -> int:
         print("Error: No character classes loaded.", file=sys.stderr)
         return 1
 
+    difficulty_pref = "nightmare" if args.nightmare else args.difficulty
+
     if args.headless_verify:
         chosen = reg.get(args.class_id) if args.class_id else classes[0]
         if chosen is None:
             print(f"Unknown class '{args.class_id}'", file=sys.stderr)
             return 1
-        gs, rng = create_new_game(chosen, seed=args.seed or 42)
+        gs, rng = create_new_game(chosen, seed=args.seed or 42, difficulty=difficulty_pref)
         gs.auto_battle = not args.no_auto_battle
         gs.auto_equip = not args.no_auto_equip
         for _ in range(25):
@@ -85,7 +89,7 @@ def run_cli(argv: Optional[List[str]] = None) -> int:
             if gs.game_over:
                 break
         vis_tiles = sum(1 for row in gs.floor.visible for v in row if v)
-        print(f"OK class={chosen.class_id} floor={gs.floor.level} turn={gs.turn} hp={gs.player.hp}/{gs.player.max_hp} "
+        print(f"OK class={chosen.class_id} diff={gs.difficulty} floor={gs.floor.level} turn={gs.turn} hp={gs.player.hp}/{gs.player.max_hp} "
               f"minions={len(gs.minions)} enemies={len(gs.enemies)} kills={gs.kills} vis_tiles={vis_tiles}")
         return 0
 
@@ -136,7 +140,7 @@ def run_cli(argv: Optional[List[str]] = None) -> int:
             print(f"Error: Unknown class '{args.class_id}'. Run `rouge --list-classes`.", file=sys.stderr)
             return 1
         chosen_cls: ClassSpec = reg[args.class_id]
-        gs, rng = create_new_game(chosen_cls, seed=args.seed)
+        gs, rng = create_new_game(chosen_cls, seed=args.seed, difficulty=difficulty_pref)
         gs.auto_battle = auto_battle_pref
         gs.auto_equip = auto_equip_pref
         gs.auto_tactic = auto_tactic_pref
@@ -202,8 +206,10 @@ def run_cli(argv: Optional[List[str]] = None) -> int:
                         auto_battle_pref = not auto_battle_pref
                     elif key in ("e", "E"):
                         auto_equip_pref = not auto_equip_pref
+                    elif key in ("x", "X"):
+                        difficulty_pref = DIFFICULTY_ORDER[(DIFFICULTY_ORDER.index(difficulty_pref) + 1) % len(DIFFICULTY_ORDER)]
                     elif key in ("\r", "\n", " "):
-                        gs, rng = create_new_game(cur_list[sel_idx], seed=args.seed)
+                        gs, rng = create_new_game(cur_list[sel_idx], seed=args.seed, difficulty=difficulty_pref)
                         gs.auto_battle = auto_battle_pref
                         gs.auto_equip = auto_equip_pref
                         gs.auto_tactic = auto_tactic_pref
@@ -264,7 +270,7 @@ def run_cli(argv: Optional[List[str]] = None) -> int:
                         if is_tty:
                             sys.stdout.write("\033[2J\033[H")
                     elif key in ("r", "R"):
-                        gs, rng = create_new_game(gs.cls)
+                        gs, rng = create_new_game(gs.cls, difficulty=gs.difficulty)
                         gs.auto_battle = auto_battle_pref
                         gs.auto_equip = auto_equip_pref
                         gs.auto_tactic = auto_tactic_pref
@@ -394,7 +400,7 @@ def run_cli(argv: Optional[List[str]] = None) -> int:
             if is_tty and dirty:
                 if screen == "select":
                     cur_list = filtered_classes()
-                    sys.stdout.write(render_class_select(cur_list, sel_idx, auto_battle_pref, auto_equip_pref, pack_names[pack_idx], pack_names, len(classes)))
+                    sys.stdout.write(render_class_select(cur_list, sel_idx, auto_battle_pref, auto_equip_pref, pack_names[pack_idx], pack_names, len(classes), difficulty=difficulty_pref))
                 elif screen == "inventory" and gs is not None:
                     sys.stdout.write(render_inventory(gs, inv_cursor))
                 elif gs is not None:
