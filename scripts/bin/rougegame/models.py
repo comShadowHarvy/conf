@@ -264,6 +264,8 @@ class GameState:
     max_floor: int = 1
     auto_battle: bool = True
     auto_battle_radius: int = 5
+    auto_tactic: str = "smart"         # smart, aggressive, conserve
+    last_auto_reason: str = ""
     auto_equip: bool = True
     minion_stance: str = "aggressive"  # aggressive, guard, follow
     log: List[Tuple[str, RGB]] = field(default_factory=list)

@@ -10,6 +10,7 @@ from .classes import deal_ability_damage, nearest_visible_enemy, spawn_minion, t
 from .dungeon import generate_floor, random_floor_pos_in_room
 from .fov import compute_pathtraced_fov, has_line_of_sight
 from .items import auto_equip_best, generate_item
+from .tactics import choose_best_ability, pick_ranged_kite_step
 from .models import (
     Actor,
     ClassSpec,
@@ -606,66 +607,94 @@ def nearby_threats(gs: GameState) -> List[Actor]:
 
 
 def run_auto_battle_turn(gs: GameState, rng: random.Random) -> bool:
-    """Execute one smart Auto-Battle turn when enemies are within proximity radius."""
+    """Execute one tactically intelligent Auto-Battle turn when enemies are within proximity radius."""
     if gs.game_over or not gs.auto_battle:
         return False
     threats = nearby_threats(gs)
     if not threats:
+        gs.last_auto_reason = ""
         return False
 
     hp_ratio = gs.player.hp / max(1, gs.player.max_hp)
-    st = gs.total_stats()
+    mp_ratio = gs.player.mp / max(1, gs.player.max_mp)
+    has_boss = any(e.tier in ("boss", "miniboss") for e in threats)
+    high_stakes = has_boss or len(threats) >= 3 or any(e.tier == "elite" for e in threats)
 
-    # 1. Emergency Health Potion if HP < 38%
-    if hp_ratio < 0.38:
+    # 1. Score all class abilities with the tactical brain!
+    best_ab = choose_best_ability(gs, threats)
+
+    # 2. Emergency Health Potion if HP is critically low (unless an even stronger emergency heal skill beat it!)
+    pot_thresh = 0.45 if has_boss else 0.36
+    if hp_ratio < pot_thresh and (best_ab is None or best_ab[1] < 110.0):
         pots = [it for it in gs.inventory if it.slot == "potion" and it.heal_hp > 0]
         if pots:
+            gs.last_auto_reason = "Emergency Health Potion"
             if use_consumable(gs, pots[0], rng):
                 advance_world_turn(gs, rng)
                 return True
 
-    # 2. Smart Class Ability Selection
-    living_minions = len([m for m in gs.minions if m.alive])
-    for idx, ab in enumerate(gs.cls.abilities):
-        if gs.player.cooldowns.get(ab.key, 0) > 0 or gs.player.mp < ab.mp_cost:
-            continue
-        should_cast = False
-        if ab.ai_tag == "heal" and hp_ratio < 0.65:
-            should_cast = True
-        elif ab.ai_tag == "summon" and living_minions < st["minion_cap"]:
-            should_cast = True
-        elif ab.ai_tag == "aoe" and (len(threats) >= 2 or threats[0].tier in ("boss", "miniboss")):
-            should_cast = True
-        elif ab.ai_tag == "buff" and (len(threats) >= 2 or threats[0].tier in ("boss", "miniboss") or hp_ratio < 0.72):
-            should_cast = True
-        elif ab.ai_tag == "damage":
-            should_cast = True
-        elif ab.ai_tag == "blink" and hp_ratio < 0.32 and chebyshev(gs.player.pos, threats[0].pos) <= 1:
-            should_cast = True
+    # 3. Smart Mana Elixir during Boss/Elite/Swarm fights when MP is depleted
+    if mp_ratio < 0.22 and high_stakes and best_ab is None:
+        mp_pots = [it for it in gs.inventory if it.slot == "potion" and it.heal_mp > 0]
+        if mp_pots:
+            gs.last_auto_reason = "Refill MP (Mana Elixir)"
+            if use_consumable(gs, mp_pots[0], rng):
+                advance_world_turn(gs, rng)
+                return True
 
-        if should_cast and cast_player_ability(gs, idx, rng):
+    # 4. Cast highest-utility tactical ability!
+    if best_ab is not None:
+        ab_idx, _sc, reason = best_ab
+        if cast_player_ability(gs, ab_idx, rng):
+            gs.last_auto_reason = reason
             advance_world_turn(gs, rng)
             return True
 
-    # 3. Direct Attack (melee or ranged) on highest-priority threat in range
+    # 5. Emergency Scroll if critically low HP and surrounded with no heals ready
+    if hp_ratio < 0.30 and len(threats) >= 2:
+        scrolls = [it for it in gs.inventory if it.slot == "scroll"]
+        if scrolls:
+            gs.last_auto_reason = f"Emergency {scrolls[0].name}"
+            if use_consumable(gs, scrolls[0], rng):
+                advance_world_turn(gs, rng)
+                return True
+
+    # 6. Smart Ranged Kiting: step 1 tile back if a melee enemy hugs our ranged hero
     target = threats[0]
-    dist = chebyshev(gs.player.pos, target.pos)
-    if dist <= gs.player.attack_range and (dist <= 1 or has_line_of_sight(gs.floor, gs.player.x, gs.player.y, target.x, target.y)):
-        perform_attack(gs, gs.player, target, dist > 1, rng)
+    occ = _occupied_set(gs)
+    if hp_ratio < 0.85 and rng.random() < 0.65:
+        kite_pos = pick_ranged_kite_step(gs, target, occ)
+        if kite_pos is not None:
+            gs.last_auto_reason = f"Kite {target.name}"
+            if try_player_move_or_attack(gs, kite_pos[0] - gs.player.x, kite_pos[1] - gs.player.y, rng):
+                advance_world_turn(gs, rng)
+                return True
+
+    # 7. Direct Attack (melee or ranged) on highest-priority threat in range
+    in_range = [
+        e for e in threats
+        if chebyshev(gs.player.pos, e.pos) <= gs.player.attack_range
+        and (chebyshev(gs.player.pos, e.pos) <= 1 or has_line_of_sight(gs.floor, gs.player.x, gs.player.y, e.x, e.y))
+    ]
+    if in_range:
+        # Finish low-HP enemies first, otherwise hit boss/highest priority!
+        atk_tgt = min(in_range, key=lambda e: (e.hp > gs.player.atk, e.tier not in ("boss", "miniboss"), e.hp))
+        dist = chebyshev(gs.player.pos, atk_tgt.pos)
+        gs.last_auto_reason = f"{'Shoot' if dist > 1 else 'Strike'} {atk_tgt.name[:14]}"
+        perform_attack(gs, gs.player, atk_tgt, dist > 1, rng)
         advance_world_turn(gs, rng)
         return True
 
-    # 4. Step closer via A* to engage
-    occ = _occupied_set(gs) - {gs.player.pos, target.pos}
-    # Allow swapping with minions if needed
+    # 8. Step closer via A* to engage
+    walk_occ = occ - {gs.player.pos, target.pos}
     for m in gs.minions:
-        occ.discard(m.pos)
-    nxt = astar_next_step(gs.floor, gs.player.pos, target.pos, occ, max_expansions=120)
+        walk_occ.discard(m.pos)
+    nxt = astar_next_step(gs.floor, gs.player.pos, target.pos, walk_occ, max_expansions=120)
     if nxt is not None:
+        gs.last_auto_reason = f"Engage {target.name[:14]}"
         if try_player_move_or_attack(gs, nxt[0] - gs.player.x, nxt[1] - gs.player.y, rng):
             advance_world_turn(gs, rng)
             return True
 
-    # Fallback: wait a turn so minions/enemies advance
     advance_world_turn(gs, rng)
     return True

@@ -262,7 +262,8 @@ def render_game(gs: GameState, tick: int, auto_active: bool = False) -> str:
 
     # Header bar
     boss_tag = " [★ BOSS SANCTUM]" if fmap.is_boss_floor else (" [◆ MINI-BOSS]" if fmap.is_miniboss_floor else "")
-    ab_tag = " [AUTO-FIGHTING!]" if auto_active else (f" [AUTO:{'ON' if gs.auto_battle else 'OFF'} r={gs.auto_battle_radius}]")
+    tac_s = gs.auto_tactic[:3].upper()
+    ab_tag = f" [AUTO-AI:{tac_s}]" if auto_active else (f" [AUTO:{tac_s if gs.auto_battle else 'OFF'} r={gs.auto_battle_radius}]")
     hdr_l = f" ✦ ROUGE │ F{fmap.level} {fmap.biome.name}{boss_tag} │ {gs.player.name} Lv.{gs.player.level}"
     hdr_r = f"{ab_tag} │ AutoEq:{'ON' if gs.auto_equip else 'OFF'} │ Turn:{gs.turn} "
     gap = max(1, cols - vis_width(hdr_l) - vis_width(hdr_r))
@@ -400,7 +401,7 @@ def render_game(gs: GameState, tick: int, auto_active: bool = False) -> str:
         foot = " GAME OVER! [n] New Run (Class Select)   [r] Restart Same Class   [q] Quit"
         fcol: RGB = (255, 110, 115)
     else:
-        foot = f" [WASD/Arrows] Move [1-3] Skills [f] AutoBattle [e] AutoEquip [i] Inv [h] Potion [m] Minions:{gs.minion_stance[:3].upper()} [>] Stairs [q] Quit"
+        foot = f" [WASD] Move [1-3] Skills [f] Auto [t] AI:{gs.auto_tactic.upper()} [e] AutoEq [i] Inv [h] Pot [m] Min:{gs.minion_stance[:3].upper()} [>] Stairs [q] Quit"
         fcol = (155, 185, 220)
     fc_s, _ = clip_vis(foot, cols)
     out.append(f"{bg((14, 18, 32))}{fg(fcol)}{fc_s:<{cols}}{RESET}")
@@ -464,12 +465,14 @@ def _build_hud_panel(gs: GameState, st: Dict[str, int | float], panel_w: int, pa
     focus_foe = boss_vis[0] if boss_vis else (threats[0] if threats else None)
     if focus_foe is not None and len(lines) < panel_h - 6:
         row(f"{fg((50, 70, 105))}{'─' * inner_w}{RESET}", inner_w)
-        tag = "TARGET" if not auto_active else "AUTO-FIGHTING"
+        tag = f"AI:{gs.auto_tactic[:3].upper()}" if auto_active else "TARGET"
         text_row(f" {tag}: {focus_foe.name}", (255, 115, 125), bold=True)
         ebw = max(8, inner_w - 16)
         eb = bar_str(focus_foe.hp, focus_foe.max_hp, ebw)
         et = f" {focus_foe.hp:>4}/{focus_foe.max_hp:<4} "
         row(f"{fg((255, 155, 160))}{et}{fg((255, 75, 95))}{eb}{RESET}", len(et) + ebw)
+        if auto_active and gs.last_auto_reason and len(lines) < panel_h - 5:
+            text_row(f" Plan: {gs.last_auto_reason}", (255, 225, 95))
 
     # 4. Minion Roster
     living_m = [m for m in gs.minions if m.alive]

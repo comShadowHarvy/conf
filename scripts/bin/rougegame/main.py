@@ -42,6 +42,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--seed", type=int, default=None, help="Deterministic RNG seed.")
     p.add_argument("--no-auto-battle", action="store_true", help="Start with proximity Auto-Battle disabled (toggle anytime with 'f').")
     p.add_argument("--no-auto-equip", action="store_true", help="Start with Auto-Equip disabled (toggle anytime with 'e').")
+    p.add_argument("--tactic", choices=("smart", "aggressive", "conserve"), default="smart", help="Auto-Battle tactical AI style: smart (default), aggressive, or conserve.")
     p.add_argument("--auto-radius", type=int, default=5, help="Proximity radius in tiles for Auto-Battle (default: 5).")
     p.add_argument("--headless-verify", action="store_true", help=argparse.SUPPRESS)
     return p.parse_args(argv)
@@ -107,6 +108,7 @@ def run_cli(argv: Optional[List[str]] = None) -> int:
 
     auto_battle_pref = not args.no_auto_battle
     auto_equip_pref = not args.no_auto_equip
+    auto_tactic_pref = args.tactic
     auto_radius = max(1, min(12, args.auto_radius))
 
     screen = "select"  # "select", "game", "inventory"
@@ -134,6 +136,7 @@ def run_cli(argv: Optional[List[str]] = None) -> int:
         gs, rng = create_new_game(chosen_cls, seed=args.seed)
         gs.auto_battle = auto_battle_pref
         gs.auto_equip = auto_equip_pref
+        gs.auto_tactic = auto_tactic_pref
         gs.auto_battle_radius = auto_radius
         screen = "game"
 
@@ -199,6 +202,7 @@ def run_cli(argv: Optional[List[str]] = None) -> int:
                         gs, rng = create_new_game(cur_list[sel_idx], seed=args.seed)
                         gs.auto_battle = auto_battle_pref
                         gs.auto_equip = auto_equip_pref
+                        gs.auto_tactic = auto_tactic_pref
                         gs.auto_battle_radius = auto_radius
                         screen = "game"
                         if is_tty:
@@ -258,6 +262,7 @@ def run_cli(argv: Optional[List[str]] = None) -> int:
                         gs, rng = create_new_game(gs.cls)
                         gs.auto_battle = auto_battle_pref
                         gs.auto_equip = auto_equip_pref
+                        gs.auto_tactic = auto_tactic_pref
                         gs.auto_battle_radius = auto_radius
                     continue
 
@@ -281,7 +286,12 @@ def run_cli(argv: Optional[List[str]] = None) -> int:
                 elif key in ("f", "F"):
                     gs.auto_battle = not gs.auto_battle
                     auto_battle_pref = gs.auto_battle
-                    gs.add_log(f"Proximity Auto-Battle: {'ON' if gs.auto_battle else 'OFF'} (radius {gs.auto_battle_radius})", (255, 220, 85))
+                    gs.add_log(f"Proximity Auto-Battle: {'ON' if gs.auto_battle else 'OFF'} (radius {gs.auto_battle_radius}, AI: {gs.auto_tactic.upper()})", (255, 220, 85))
+                elif key in ("t", "T"):
+                    tactics = ("smart", "aggressive", "conserve")
+                    gs.auto_tactic = tactics[(tactics.index(gs.auto_tactic) + 1) % len(tactics)]
+                    auto_tactic_pref = gs.auto_tactic
+                    gs.add_log(f"Auto-Battle AI Style: {gs.auto_tactic.upper()}", (95, 235, 255))
                 elif key == "[":
                     gs.auto_battle_radius = max(1, gs.auto_battle_radius - 1)
                     gs.add_log(f"Auto-Battle proximity radius: {gs.auto_battle_radius} tiles", (180, 210, 240))
