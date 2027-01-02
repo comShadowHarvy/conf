@@ -263,14 +263,19 @@ def render_game(gs: GameState, tick: int, auto_active: bool = False) -> str:
     # Header bar
     boss_tag = " [★ BOSS SANCTUM]" if fmap.is_boss_floor else (" [◆ MINI-BOSS]" if fmap.is_miniboss_floor else "")
     tac_s = gs.auto_tactic[:3].upper()
-    ab_tag = f" [AUTO-AI:{tac_s}]" if auto_active else (f" [AUTO:{tac_s if gs.auto_battle else 'OFF'} r={gs.auto_battle_radius}]")
+    if gs.autopilot:
+        ab_tag = f" [★ AUTOPILOT:{tac_s}]"
+    elif auto_active:
+        ab_tag = f" [AUTO-AI:{tac_s}]"
+    else:
+        ab_tag = f" [AUTO:{tac_s if gs.auto_battle else 'OFF'} r={gs.auto_battle_radius}]"
     hdr_l = f" ✦ ROUGE │ F{fmap.level} {fmap.biome.name}{boss_tag} │ {gs.player.name} Lv.{gs.player.level}"
     hdr_r = f"{ab_tag} │ AutoEq:{'ON' if gs.auto_equip else 'OFF'} │ Turn:{gs.turn} "
     gap = max(1, cols - vis_width(hdr_l) - vis_width(hdr_r))
     header = (
         f"{bg((14, 18, 32))}{BOLD}{fg(fmap.biome.accent)}{hdr_l}{RESET}"
         f"{bg((14, 18, 32))}{' ' * gap}"
-        f"{BOLD}{fg((255, 220, 75) if auto_active else (145, 195, 230))}{hdr_r}{RESET}"
+        f"{BOLD}{fg((95, 255, 210) if gs.autopilot else ((255, 220, 75) if auto_active else (145, 195, 230)))}{hdr_r}{RESET}"
     )
 
     # Lookup maps for fast O(1) rendering
@@ -471,8 +476,11 @@ def _build_hud_panel(gs: GameState, st: Dict[str, int | float], panel_w: int, pa
         eb = bar_str(focus_foe.hp, focus_foe.max_hp, ebw)
         et = f" {focus_foe.hp:>4}/{focus_foe.max_hp:<4} "
         row(f"{fg((255, 155, 160))}{et}{fg((255, 75, 95))}{eb}{RESET}", len(et) + ebw)
-        if auto_active and gs.last_auto_reason and len(lines) < panel_h - 5:
+        if (auto_active or gs.autopilot) and gs.last_auto_reason and len(lines) < panel_h - 5:
             text_row(f" Plan: {gs.last_auto_reason}", (255, 225, 95))
+    elif gs.autopilot and gs.last_auto_reason and len(lines) < panel_h - 6:
+        row(f"{fg((50, 70, 105))}{'─' * inner_w}{RESET}", inner_w)
+        text_row(f" AUTOPILOT: {gs.last_auto_reason}", (95, 255, 210), bold=True)
 
     # 4. Minion Roster
     living_m = [m for m in gs.minions if m.alive]

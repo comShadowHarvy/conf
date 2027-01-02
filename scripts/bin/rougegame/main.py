@@ -29,6 +29,7 @@ from .input_io import get_term_size, read_key_nonblocking
 from .items import auto_equip_best, equip_item
 from .models import ClassSpec
 from .renderer import RESET, render_class_select, render_game, render_inventory
+from .tactics import run_autopilot_turn
 
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
@@ -44,6 +45,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--no-auto-equip", action="store_true", help="Start with Auto-Equip disabled (toggle anytime with 'e').")
     p.add_argument("--tactic", choices=("smart", "aggressive", "conserve"), default="smart", help="Auto-Battle tactical AI style: smart (default), aggressive, or conserve.")
     p.add_argument("--auto-radius", type=int, default=5, help="Proximity radius in tiles for Auto-Battle (default: 5).")
+    p.add_argument("--autopilot", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--headless-verify", action="store_true", help=argparse.SUPPRESS)
     return p.parse_args(argv)
 
@@ -109,6 +111,7 @@ def run_cli(argv: Optional[List[str]] = None) -> int:
     auto_battle_pref = not args.no_auto_battle
     auto_equip_pref = not args.no_auto_equip
     auto_tactic_pref = args.tactic
+    autopilot_pref = bool(args.autopilot)
     auto_radius = max(1, min(12, args.auto_radius))
 
     screen = "select"  # "select", "game", "inventory"
@@ -137,6 +140,7 @@ def run_cli(argv: Optional[List[str]] = None) -> int:
         gs.auto_battle = auto_battle_pref
         gs.auto_equip = auto_equip_pref
         gs.auto_tactic = auto_tactic_pref
+        gs.autopilot = autopilot_pref
         gs.auto_battle_radius = auto_radius
         screen = "game"
 
@@ -203,6 +207,7 @@ def run_cli(argv: Optional[List[str]] = None) -> int:
                         gs.auto_battle = auto_battle_pref
                         gs.auto_equip = auto_equip_pref
                         gs.auto_tactic = auto_tactic_pref
+                        gs.autopilot = autopilot_pref
                         gs.auto_battle_radius = auto_radius
                         screen = "game"
                         if is_tty:
@@ -263,6 +268,7 @@ def run_cli(argv: Optional[List[str]] = None) -> int:
                         gs.auto_battle = auto_battle_pref
                         gs.auto_equip = auto_equip_pref
                         gs.auto_tactic = auto_tactic_pref
+                        gs.autopilot = autopilot_pref
                         gs.auto_battle_radius = auto_radius
                     continue
 
@@ -292,6 +298,17 @@ def run_cli(argv: Optional[List[str]] = None) -> int:
                     gs.auto_tactic = tactics[(tactics.index(gs.auto_tactic) + 1) % len(tactics)]
                     auto_tactic_pref = gs.auto_tactic
                     gs.add_log(f"Auto-Battle AI Style: {gs.auto_tactic.upper()}", (95, 235, 255))
+                elif key in ("\x01", "`", "~"):
+                    # Hidden Smart Auto-Play AI toggle (Ctrl+A or ` / ~)
+                    gs.autopilot = not gs.autopilot
+                    autopilot_pref = gs.autopilot
+                    if gs.autopilot:
+                        gs.auto_equip = True
+                        auto_equip_best(gs)
+                        gs.add_log("★ Smart Auto-Play AI ENGAGED! (Press Ctrl+A or ~ to take control)", (95, 255, 210))
+                    else:
+                        gs.last_auto_reason = ""
+                        gs.add_log("Smart Auto-Play AI disengaged — manual control restored.", (165, 195, 225))
                 elif key == "[":
                     gs.auto_battle_radius = max(1, gs.auto_battle_radius - 1)
                     gs.add_log(f"Auto-Battle proximity radius: {gs.auto_battle_radius} tiles", (180, 210, 240))
@@ -338,10 +355,26 @@ def run_cli(argv: Optional[List[str]] = None) -> int:
 
             now = time.monotonic()
 
-            # Real-time Proximity Auto-Battle ticker when enemies are close!
+            # Real-time Hidden Smart Auto-Play AI OR Proximity Auto-Battle ticker!
             auto_fighting_now = False
-            if screen == "game" and gs is not None and rng is not None and not gs.game_over and gs.auto_battle:
-                if nearby_threats(gs):
+            if screen == "game" and gs is not None and rng is not None and not gs.game_over:
+                if gs.autopilot:
+                    auto_fighting_now = bool(nearby_threats(gs))
+                    tick_delay = 0.14 if auto_fighting_now else 0.085
+                    if not key_handled and (now - last_auto) >= tick_delay:
+                        last_auto = now
+                        run_autopilot_turn(
+                            gs,
+                            rng,
+                            run_auto_battle_turn,
+                            try_player_move_or_attack,
+                            cast_player_ability,
+                            use_consumable,
+                            descend_stairs,
+                            advance_world_turn,
+                        )
+                        dirty = True
+                elif gs.auto_battle and nearby_threats(gs):
                     auto_fighting_now = True
                     if not key_handled and (now - last_auto) >= 0.16:
                         last_auto = now

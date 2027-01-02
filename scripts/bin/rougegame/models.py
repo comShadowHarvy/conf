@@ -266,6 +266,7 @@ class GameState:
     auto_battle_radius: int = 5
     auto_tactic: str = "smart"         # smart, aggressive, conserve
     last_auto_reason: str = ""
+    autopilot: bool = False            # Hidden full smart Auto-Play AI
     auto_equip: bool = True
     minion_stance: str = "aggressive"  # aggressive, guard, follow
     log: List[Tuple[str, RGB]] = field(default_factory=list)
