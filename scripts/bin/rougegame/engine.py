@@ -56,6 +56,55 @@ BOSS_TEMPLATES: Tuple[Tuple[str, str, RGB, int, int, int, int], ...] = (
     ("Entropy Incarnate",     "X", (95, 235, 255),  520, 33, 13, 5),
 )
 
+# Every 50th Floor: Major Bosses + their themed minion rosters (more minions each time!)
+# Format: (name, glyph, color, hp_base, atk_base, def_base, range, minions_tuple)
+# Each minion spec: (name, glyph, color, hp_factor, atk_factor, def_add, range, ai_role)
+MAJOR_BOSS_TEMPLATES: Tuple[
+    Tuple[str, str, RGB, int, int, int, int, Tuple[Tuple[str, str, RGB, float, float, int, int, str], ...]],
+    ...,
+] = (
+    (
+        "Sovereign of the Abyss", "Z", (255, 65, 185), 1150, 46, 16, 5,
+        (
+            ("Abyssal Zealot", "z", (215, 95, 235),  1.15, 1.05, 3, 1, "melee"),
+            ("Void Reaver",    "v", (185, 85, 255),  0.90, 1.18, 1, 1, "fast"),
+            ("Soul Weaver",    "s", (245, 115, 215), 0.85, 1.10, 1, 5, "ranged"),
+        ),
+    ),
+    (
+        "Chrono-Lich Eternus", "E", (95, 245, 255), 1280, 50, 18, 6,
+        (
+            ("Bone Praetorian", "b", (225, 235, 245), 1.25, 1.05, 4, 1, "melee"),
+            ("Time Wraith",     "w", (115, 235, 255), 0.90, 1.20, 1, 1, "fast"),
+            ("Chrono Acolyte",  "c", (145, 195, 255), 0.85, 1.12, 2, 5, "ranged"),
+        ),
+    ),
+    (
+        "World-Eater Ignis", "W", (255, 110, 45), 1420, 54, 19, 5,
+        (
+            ("Magma Juggernaut", "m", (255, 125, 55), 1.30, 1.08, 5, 1, "melee"),
+            ("Cinder Drake",     "d", (255, 175, 65), 0.95, 1.22, 2, 1, "fast"),
+            ("Flame Cultist",    "f", (255, 85, 75),  0.85, 1.15, 1, 5, "ranged"),
+        ),
+    ),
+    (
+        "Plague-God Malphas", "P", (125, 255, 95), 1360, 52, 18, 5,
+        (
+            ("Blight Knight",   "k", (115, 215, 105), 1.25, 1.08, 4, 1, "melee"),
+            ("Plague Hound",    "h", (165, 245, 95),  0.90, 1.20, 1, 1, "fast"),
+            ("Venom Alchemist", "p", (95, 245, 165),  0.88, 1.14, 2, 5, "ranged"),
+        ),
+    ),
+    (
+        "Astral Singularity", "S", (255, 235, 145), 1520, 58, 20, 6,
+        (
+            ("Star Construct",   "g", (255, 225, 125), 1.30, 1.10, 5, 1, "melee"),
+            ("Eclipse Assassin", "x", (215, 165, 255), 0.92, 1.25, 2, 1, "fast"),
+            ("Void Herald",      "r", (135, 225, 255), 0.90, 1.16, 2, 6, "ranged"),
+        ),
+    ),
+)
+
 
 def _occupied_set(gs: GameState) -> Set[Pos]:
     occ: Set[Pos] = {gs.player.pos}
@@ -96,6 +145,67 @@ def spawn_enemy_on_floor(gs: GameState, kind: str, pos: Pos, rng: random.Random)
     xp_mult = float(dcfg["xp_mult"])
     scale = 1.0 + (lvl - 1) * float(dcfg["floor_scale_step"])
     atk_scale = 1.0 + (lvl - 1) * float(dcfg["atk_scale_step"])
+
+    if kind == "major_boss":
+        enc = max(1, lvl // 50)
+        idx = (enc - 1) % len(MAJOR_BOSS_TEMPLATES)
+        nm, gl, col, hp_b, atk_b, def_b, rng_a, _minions = MAJOR_BOSS_TEMPLATES[idx]
+        cycle = (enc - 1) // len(MAJOR_BOSS_TEMPLATES)
+        cycle_tag = f" {('I' * (cycle + 1))}" if cycle > 0 else ""
+        # Scales strongly across 50th floors (50, 100, 150, ...)
+        enc_hp_scale = 1.0 + (enc - 1) * 0.65 + max(0, lvl - 50) * 0.015
+        enc_atk_scale = 1.0 + (enc - 1) * 0.42 + max(0, lvl - 50) * 0.008
+        hp = int(hp_b * enc_hp_scale * hp_mult)
+        atk = int(atk_b * enc_atk_scale * atk_mult)
+        dfn = def_b + (lvl // 6) + (enc - 1) * 4 + def_add
+        e = Actor(
+            uid=gs.next_uid("Z"),
+            name=f"{nm}{cycle_tag} [MAJOR BOSS #{enc}]",
+            faction="enemy",
+            x=pos[0], y=pos[1], glyph=gl, color=col,
+            hp=hp, max_hp=hp, atk=atk, defense=dfn,
+            crit=min(0.90, 0.24 + (enc - 1) * 0.04 + crit_add),
+            attack_range=rng_a, ai_role="major_boss", tier="major_boss",
+            xp_value=int((800 + lvl * 65 + enc * 250) * xp_mult),
+            level=lvl,
+            encounter_tier=enc,
+        )
+        if rng.random() < float(dcfg["affix_boss_chance"]):
+            _apply_affix(e, rng)
+        gs.enemies.append(e)
+        return e
+
+    if kind == "major_minion":
+        enc = max(1, lvl // 50)
+        idx = (enc - 1) % len(MAJOR_BOSS_TEMPLATES)
+        minion_pool = MAJOR_BOSS_TEMPLATES[idx][7]
+        m_nm, m_gl, m_col, hp_f, atk_f, def_b, m_rng, m_role = rng.choice(minion_pool)
+        # Later Major Boss encounters spawn higher rates of Elite lieutenants!
+        elite_prob = min(0.75, 0.14 + 0.12 * enc + (0.18 if gs.difficulty == "nightmare" else (0.08 if gs.difficulty == "hard" else 0.0)))
+        is_elite = rng.random() < elite_prob
+        e_mult = 1.45 if is_elite else 1.0
+        hp = max(35, int((34 * scale * hp_f * (1.0 + (enc - 1) * 0.20)) * e_mult * hp_mult))
+        atk = max(10, int((11 * atk_scale * atk_f * (1.0 + (enc - 1) * 0.15)) * (1.20 if is_elite else 1.0) * atk_mult))
+        dfn = int((def_b + lvl // 5 + (enc - 1) * 2) * (1.25 if is_elite else 1.0)) + (def_add if is_elite else def_add // 2)
+        e = Actor(
+            uid=gs.next_uid("m"),
+            name=(f"Elite {m_nm}" if is_elite else m_nm),
+            faction="enemy",
+            x=pos[0], y=pos[1],
+            glyph=m_gl.upper() if is_elite else m_gl,
+            color=(255, 195, 75) if is_elite else m_col,
+            hp=hp, max_hp=hp, atk=atk, defense=dfn,
+            crit=min(0.85, (0.14 if is_elite else 0.07) + crit_add),
+            attack_range=m_rng, ai_role=m_role,
+            tier="elite" if is_elite else "normal",
+            xp_value=int((32 + lvl * 8) * (1.6 if is_elite else 1.0) * xp_mult),
+            level=lvl,
+            encounter_tier=enc,
+        )
+        if is_elite and rng.random() < float(dcfg["affix_elite_chance"]):
+            _apply_affix(e, rng)
+        gs.enemies.append(e)
+        return e
 
     if kind == "boss":
         idx = ((lvl // 10) - 1) % len(BOSS_TEMPLATES)
@@ -201,7 +311,37 @@ def populate_floor(gs: GameState, rng: random.Random) -> None:
             m.x, m.y = sp
             occupied.add(sp)
 
-    if fmap.is_boss_floor:
+    if fmap.is_major_boss_floor:
+        # Every 50th Floor: Major Boss + Escalating Minion Army (more each encounter!)
+        enc = max(1, fmap.level // 50)
+        arena = fmap.rooms[-1]
+        bx, by = (arena[0] + arena[2]) // 2 + 5, (arena[1] + arena[3]) // 2
+        mboss = spawn_enemy_on_floor(gs, "major_boss", (bx, by), rng)
+        occupied.add((bx, by))
+
+        # Starting retinue scales strictly up every 50 floors: 6 (F50), 10 (F100), 14 (F150), 18 (F200)...
+        n_retinue = min(28, 2 + 4 * enc) + extra_guards
+        spawned_minions = 0
+        for _ in range(n_retinue):
+            p = random_floor_pos_in_room(fmap, arena, occupied, rng)
+            if p not in occupied:
+                spawn_enemy_on_floor(gs, "major_minion", p, rng)
+                occupied.add(p)
+                spawned_minions += 1
+
+        # Pre-fight supplies in the Entry Sanctuary (2 potions + 1 scroll)
+        for slot_s in ("potion", "potion", "scroll"):
+            p_sup = random_floor_pos_in_room(fmap, fmap.rooms[0], occupied, rng)
+            gs.ground_items.append(generate_item(gs.next_uid("i"), fmap.level, rng, pos=p_sup, slot=slot_s, luck_bonus=luck))
+            occupied.add(p_sup)
+
+        bname = mboss.name if mboss else f"Major Boss #{enc}"
+        gs.add_log(
+            f"★★ FLOOR {fmap.level} MAJOR BOSS CITADEL — {bname} awaits with {spawned_minions} minions!",
+            (255, 75, 165),
+        )
+
+    elif fmap.is_boss_floor:
         # Boss in center of the Grand Sanctum + honor guards + pre-fight supplies
         arena = fmap.rooms[-1]
         bx, by = (arena[0] + arena[2]) // 2 + 3, (arena[1] + arena[3]) // 2
@@ -256,8 +396,9 @@ def refresh_fov(gs: GameState, tick: int = 0) -> None:
     extras: List[LightSource] = []
     # Bosses & active spell flashes cast dynamic colored light into the pathtracer!
     for e in gs.enemies:
-        if e.alive and e.tier in ("miniboss", "boss"):
-            extras.append(LightSource(e.x, e.y, 6.0 if e.tier == "boss" else 4.5, e.color, intensity=0.85, flicker=True))
+        if e.alive and e.tier in ("miniboss", "boss", "major_boss"):
+            rad_l = 8.0 if e.tier == "major_boss" else (6.0 if e.tier == "boss" else 4.5)
+            extras.append(LightSource(e.x, e.y, rad_l, e.color, intensity=0.95 if e.tier == "major_boss" else 0.85, flicker=True))
     for f in gs.flashes:
         extras.append(LightSource(f.x, f.y, 3.8, f.color, intensity=0.9, flicker=False))
     dcfg = get_difficulty_cfg(gs.difficulty)
@@ -299,12 +440,13 @@ def refresh_fov(gs: GameState, tick: int = 0) -> None:
             gs.seen_item_uids.add(it.uid)
 
 
-def create_new_game(cls: ClassSpec, seed: Optional[int] = None, difficulty: str = "normal") -> Tuple[GameState, random.Random]:
+def create_new_game(cls: ClassSpec, seed: Optional[int] = None, difficulty: str = "normal", start_floor: int = 1) -> Tuple[GameState, random.Random]:
     if seed is None:
         seed = random.randrange(1, 10**9)
+    start_lvl = max(1, int(start_floor))
     rng = random.Random(seed)
     dcfg = get_difficulty_cfg(difficulty)
-    fmap = generate_floor(1, rng)
+    fmap = generate_floor(start_lvl, rng)
     player = Actor(
         uid="player",
         name=cls.name,
@@ -324,12 +466,12 @@ def create_new_game(cls: ClassSpec, seed: Optional[int] = None, difficulty: str 
         spell_pwr=cls.base_spell_pwr,
         attack_range=cls.attack_range,
     )
-    gs = GameState(cls=cls, player=player, floor=fmap, seed=seed, difficulty=difficulty)
+    gs = GameState(cls=cls, player=player, floor=fmap, max_floor=start_lvl, seed=seed, difficulty=difficulty)
     gs.sync_player_stats()
     # Starter Health Potions (fewer on Hard/Nightmare) + 1 starter Weapon
     for _ in range(int(dcfg["starter_potions"])):
-        gs.inventory.append(generate_item(gs.next_uid("i"), 1, rng, slot="potion"))
-    starter_w = generate_item(gs.next_uid("i"), 1, rng, slot="weapon", min_rarity="common")
+        gs.inventory.append(generate_item(gs.next_uid("i"), start_lvl, rng, slot="potion"))
+    starter_w = generate_item(gs.next_uid("i"), start_lvl, rng, slot="weapon", min_rarity="common")
     gs.inventory.append(starter_w)
     auto_equip_best(gs, starter_w)
 
@@ -383,11 +525,27 @@ def handle_enemy_deaths(gs: GameState, killer: Actor, rng: random.Random) -> Non
         elif e.tier == "boss":
             gold_gain *= 12
             gs.bosses_slain += 1
+        elif e.tier == "major_boss":
+            gold_gain *= 25
+            gs.bosses_slain += 1
         gs.gold += gold_gain
         _grant_xp(gs, e.xp_value)
 
         # Loot drops!
-        if e.tier == "boss":
+        if e.tier == "major_boss":
+            gs.add_log(f"★★ LEGENDARY VICTORY! Slain {e.name}! (+{e.xp_value} XP, +{gold_gain}g)", (255, 225, 85))
+            occ = {it.pos for it in gs.ground_items if it.pos is not None}
+            # Guaranteed Mythic centerpiece + 3 Legendary/Mythic treasures + 2 potions!
+            for idx_d in range(4):
+                sp = find_free_adjacent(gs.floor, e.pos, occ, radius=3) or e.pos
+                occ.add(sp)
+                min_r = "mythic" if idx_d == 0 else "legendary"
+                gs.ground_items.append(generate_item(gs.next_uid("i"), gs.floor.level + 4, rng, pos=sp, min_rarity=min_r, luck_bonus=0.35 + luck))
+            for _ in range(2):
+                sp = find_free_adjacent(gs.floor, e.pos, occ, radius=2) or e.pos
+                occ.add(sp)
+                gs.ground_items.append(generate_item(gs.next_uid("i"), gs.floor.level, rng, pos=sp, slot="potion"))
+        elif e.tier == "boss":
             gs.add_log(f"★ VICTORY! Slain Floor Boss {e.name}! (+{e.xp_value} XP, +{gold_gain}g)", (255, 220, 65))
             occ = {it.pos for it in gs.ground_items if it.pos is not None}
             for _ in range(3):
@@ -414,9 +572,9 @@ def handle_enemy_deaths(gs: GameState, killer: Actor, rng: random.Random) -> Non
         if gs.cls.on_kill is not None:
             gs.cls.on_kill(gs, killer, e)
 
-    # Check if Boss / Mini-Boss stairs should unlock!
+    # Check if Boss / Mini-Boss / Major Boss stairs should unlock!
     if gs.floor.stairs_locked:
-        remaining_bosses = [e for e in gs.enemies if e.alive and e.tier in ("miniboss", "boss")]
+        remaining_bosses = [e for e in gs.enemies if e.alive and e.tier in ("miniboss", "boss", "major_boss")]
         if not remaining_bosses:
             gs.floor.stairs_locked = False
             gs.add_flash(gs.floor.stairs[0], gs.floor.stairs[1], (255, 235, 85), ">", 5)
@@ -728,7 +886,7 @@ def nearby_threats(gs: GameState) -> List[Actor]:
             continue
         if vis[e.y][e.x] and chebyshev(gs.player.pos, e.pos) <= rad:
             out.append(e)
-    out.sort(key=lambda e: (e.tier not in ("boss", "miniboss"), chebyshev(gs.player.pos, e.pos)))
+    out.sort(key=lambda e: (e.tier not in ("major_boss", "boss", "miniboss"), chebyshev(gs.player.pos, e.pos)))
     return out
 
 
@@ -743,7 +901,7 @@ def run_auto_battle_turn(gs: GameState, rng: random.Random) -> bool:
 
     hp_ratio = gs.player.hp / max(1, gs.player.max_hp)
     mp_ratio = gs.player.mp / max(1, gs.player.max_mp)
-    has_boss = any(e.tier in ("boss", "miniboss") for e in threats)
+    has_boss = any(e.tier in ("major_boss", "boss", "miniboss") for e in threats)
     high_stakes = has_boss or len(threats) >= 3 or any(e.tier == "elite" for e in threats)
 
     # 1. Score all class abilities with the tactical brain!
@@ -804,7 +962,7 @@ def run_auto_battle_turn(gs: GameState, rng: random.Random) -> bool:
     ]
     if in_range:
         # Finish low-HP enemies first, otherwise hit boss/highest priority!
-        atk_tgt = min(in_range, key=lambda e: (e.hp > gs.player.atk, e.tier not in ("boss", "miniboss"), e.hp))
+        atk_tgt = min(in_range, key=lambda e: (e.hp > gs.player.atk, e.tier not in ("major_boss", "boss", "miniboss"), e.hp))
         dist = chebyshev(gs.player.pos, atk_tgt.pos)
         gs.last_auto_reason = f"{'Shoot' if dist > 1 else 'Strike'} {atk_tgt.name[:14]}"
         perform_attack(gs, gs.player, atk_tgt, dist > 1, rng)

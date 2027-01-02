@@ -47,6 +47,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--auto-radius", type=int, default=5, help="Proximity radius in tiles for Auto-Battle (default: 5).")
     p.add_argument("--difficulty", choices=DIFFICULTY_ORDER, default="normal", help="Difficulty mode: normal (default), hard, or nightmare.")
     p.add_argument("--nightmare", action="store_true", help="Enable NIGHTMARE mode (shorthand for --difficulty nightmare).")
+    p.add_argument("--start-floor", type=int, default=1, help="Start on a specific dungeon floor (e.g. 50 or 100 to challenge a Major Boss).")
     p.add_argument("--autopilot", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--headless-verify", action="store_true", help=argparse.SUPPRESS)
     return p.parse_args(argv)
@@ -74,13 +75,14 @@ def run_cli(argv: Optional[List[str]] = None) -> int:
         return 1
 
     difficulty_pref = "nightmare" if args.nightmare else args.difficulty
+    start_floor = max(1, int(args.start_floor))
 
     if args.headless_verify:
         chosen = reg.get(args.class_id) if args.class_id else classes[0]
         if chosen is None:
             print(f"Unknown class '{args.class_id}'", file=sys.stderr)
             return 1
-        gs, rng = create_new_game(chosen, seed=args.seed or 42, difficulty=difficulty_pref)
+        gs, rng = create_new_game(chosen, seed=args.seed or 42, difficulty=difficulty_pref, start_floor=start_floor)
         gs.auto_battle = not args.no_auto_battle
         gs.auto_equip = not args.no_auto_equip
         for _ in range(25):
@@ -140,7 +142,7 @@ def run_cli(argv: Optional[List[str]] = None) -> int:
             print(f"Error: Unknown class '{args.class_id}'. Run `rouge --list-classes`.", file=sys.stderr)
             return 1
         chosen_cls: ClassSpec = reg[args.class_id]
-        gs, rng = create_new_game(chosen_cls, seed=args.seed, difficulty=difficulty_pref)
+        gs, rng = create_new_game(chosen_cls, seed=args.seed, difficulty=difficulty_pref, start_floor=start_floor)
         gs.auto_battle = auto_battle_pref
         gs.auto_equip = auto_equip_pref
         gs.auto_tactic = auto_tactic_pref
@@ -209,7 +211,7 @@ def run_cli(argv: Optional[List[str]] = None) -> int:
                     elif key in ("x", "X"):
                         difficulty_pref = DIFFICULTY_ORDER[(DIFFICULTY_ORDER.index(difficulty_pref) + 1) % len(DIFFICULTY_ORDER)]
                     elif key in ("\r", "\n", " "):
-                        gs, rng = create_new_game(cur_list[sel_idx], seed=args.seed, difficulty=difficulty_pref)
+                        gs, rng = create_new_game(cur_list[sel_idx], seed=args.seed, difficulty=difficulty_pref, start_floor=start_floor)
                         gs.auto_battle = auto_battle_pref
                         gs.auto_equip = auto_equip_pref
                         gs.auto_tactic = auto_tactic_pref
@@ -270,7 +272,7 @@ def run_cli(argv: Optional[List[str]] = None) -> int:
                         if is_tty:
                             sys.stdout.write("\033[2J\033[H")
                     elif key in ("r", "R"):
-                        gs, rng = create_new_game(gs.cls, difficulty=gs.difficulty)
+                        gs, rng = create_new_game(gs.cls, difficulty=gs.difficulty, start_floor=start_floor)
                         gs.auto_battle = auto_battle_pref
                         gs.auto_equip = auto_equip_pref
                         gs.auto_tactic = auto_tactic_pref

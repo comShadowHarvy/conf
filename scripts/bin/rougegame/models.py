@@ -281,8 +281,8 @@ class Actor:
     lifesteal: float = 0.0
     spell_pwr: int = 0
     attack_range: int = 1
-    ai_role: str = "melee"        # melee, fast, ranged, healer, tank, summoner, bomber, miniboss, boss
-    tier: str = "normal"          # normal, elite, miniboss, boss
+    ai_role: str = "melee"        # melee, fast, ranged, healer, tank, summoner, bomber, miniboss, boss, major_boss
+    tier: str = "normal"          # normal, elite, miniboss, boss, major_boss
     xp_value: int = 15
     level: int = 1
     ttl: Optional[int] = None     # Optional turn lifetime for temporary minions
@@ -291,6 +291,8 @@ class Actor:
     last_seen_target: Optional[Pos] = None
     aggro_timer: int = 0
     phase2: bool = False          # Boss phase 2 flag
+    phase3: bool = False          # Major Boss phase 3 cataclysm flag
+    encounter_tier: int = 0       # Major Boss encounter index (1=F50, 2=F100, 3=F150...)
     phylactery_used: bool = False
     affix: str = ""               # Hard/Nightmare Elite & Boss affix (Vampiric, Ironclad, Frenzied, Cursed)
 
@@ -339,6 +341,7 @@ class FloorMap:
     light_rgb: List[List[RGB]] = field(default_factory=list)
     is_miniboss_floor: bool = False
     is_boss_floor: bool = False
+    is_major_boss_floor: bool = False
     stairs_locked: bool = False
 
     def in_bounds(self, x: int, y: int) -> bool:

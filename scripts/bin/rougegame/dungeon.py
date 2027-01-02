@@ -72,16 +72,58 @@ def _wrap_walls(tiles: List[List[int]], width: int, height: int) -> None:
 
 
 def generate_floor(level: int, rng: random.Random, width: int = 68, height: int = 34) -> FloorMap:
-    """Generate a procedural dungeon floor, Mini-Boss Arena (every 5th), or Boss Sanctum (every 10th)."""
+    """Generate a procedural dungeon floor, Mini-Boss (5th), Boss (10th), or Major Boss Citadel (50th)."""
     biome = biome_for_level(level)
-    is_boss = (level % 10 == 0)
-    is_miniboss = (level % 5 == 0) and not is_boss
+    is_major_boss = (level % 50 == 0)
+    is_boss = (level % 10 == 0) and not is_major_boss
+    is_miniboss = (level % 5 == 0) and not is_boss and not is_major_boss
+
+    if is_major_boss:
+        width = max(width, 76)
+        height = max(height, 38)
 
     tiles: List[List[int]] = [[TILE_VOID] * width for _ in range(height)]
     rooms: List[Tuple[int, int, int, int]] = []
     lights: List[LightSource] = []
 
-    if is_boss:
+    if is_major_boss:
+        # Grand Major Boss Citadel (Every 50th Floor): Sanctuary -> Brazier Causeway -> Colossal Throne Arena
+        cy = height // 2
+        r_entry = (3, cy - 5, 13, cy + 5)
+        r_arena = (22, 3, width - 5, height - 4)
+        rooms = [r_entry, r_arena]
+        for r in rooms:
+            _carve_rect(tiles, *r)
+
+        # Wide 5-tile Ceremonial Causeway lined with crimson-gold braziers
+        for x in range(13, 23):
+            for dy in (-2, -1, 0, 1, 2):
+                tiles[cy + dy][x] = TILE_FLOOR
+        for tx in (15, 20):
+            for ty in (cy - 2, cy + 2):
+                tiles[ty][tx] = TILE_TORCH
+                lights.append(LightSource(tx, ty, 6.5, (255, 95, 145), intensity=0.95, flicker=True))
+
+        # Colossal pillared Citadel Arena with 8 obsidian pillars & blazing braziers
+        ax1, ay1, ax2, ay2 = r_arena
+        mid_x = (ax1 + ax2) // 2
+        for px in (ax1 + 6, mid_x - 7, mid_x + 7, ax2 - 6):
+            for py in (ay1 + 5, ay2 - 5):
+                tiles[py][px] = TILE_PILLAR
+                if tiles[py][px - 1] == TILE_FLOOR:
+                    tiles[py][px - 1] = TILE_TORCH
+                    lights.append(LightSource(px - 1, py, 8.0, (255, 105, 85), intensity=1.08, flicker=True))
+
+        # Sanctuary Healing Shrine in entry chamber
+        tiles[cy - 3][8] = TILE_SHRINE
+        lights.append(LightSource(8, cy - 3, 6.0, (90, 245, 210), intensity=0.90, flicker=True))
+
+        spawn = (6, cy)
+        stairs = (ax2 - 2, cy)
+        tiles[stairs[1]][stairs[0]] = TILE_STAIRS
+        lights.append(LightSource(stairs[0], stairs[1], 7.0, (255, 215, 75), intensity=0.95, flicker=True))
+
+    elif is_boss:
         # Grand Boss Sanctum: Entry Antechamber -> Pillared Corridor -> Colossal Boss Arena
         r_entry = (4, height // 2 - 4, 12, height // 2 + 4)
         r_arena = (22, 4, width - 6, height - 5)
@@ -213,7 +255,8 @@ def generate_floor(level: int, rng: random.Random, width: int = 68, height: int 
         light_rgb=[[(0, 0, 0)] * width for _ in range(height)],
         is_miniboss_floor=is_miniboss,
         is_boss_floor=is_boss,
-        stairs_locked=(is_miniboss or is_boss),
+        is_major_boss_floor=is_major_boss,
+        stairs_locked=(is_miniboss or is_boss or is_major_boss),
     )
 
 

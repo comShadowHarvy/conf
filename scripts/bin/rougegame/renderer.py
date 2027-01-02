@@ -211,7 +211,7 @@ def render_class_select(
     for y in range(body_h):
         out.append(f" {left_lines[y]} {right_lines[y]}\033[K\n")
 
-    foot = " Features: Pathtraced Lighting • Minion & Enemy AI • Auto-Battle [f] • Auto-Equip [e] • Mini-Boss F5 / Boss F10"
+    foot = " Features: Pathtraced Lighting • Minion & Enemy AI • Auto-Battle [f] • Auto-Equip [e] • Mini-Boss F5 / Boss F10 / Major Boss F50"
     fc, _ = clip_vis(foot, cols)
     out.append(f"{bg((14, 18, 32))}{fg((145, 185, 225))}{fc:<{cols}}{RESET}")
     return "".join(out)
@@ -282,7 +282,14 @@ def render_game(gs: GameState, tick: int, auto_active: bool = False) -> str:
     # Header bar
     dcfg = get_difficulty_cfg(gs.difficulty)
     diff_tag = f" [{dcfg['label']}]" if gs.difficulty != "normal" else ""
-    boss_tag = " [★ BOSS SANCTUM]" if fmap.is_boss_floor else (" [◆ MINI-BOSS]" if fmap.is_miniboss_floor else "")
+    if fmap.is_major_boss_floor:
+        boss_tag = f" [★★ MAJOR BOSS #{max(1, fmap.level // 50)}]"
+    elif fmap.is_boss_floor:
+        boss_tag = " [★ BOSS SANCTUM]"
+    elif fmap.is_miniboss_floor:
+        boss_tag = " [◆ MINI-BOSS]"
+    else:
+        boss_tag = ""
     tac_s = gs.auto_tactic[:3].upper()
     if gs.autopilot:
         ab_tag = f" [★ AUTOPILOT:{tac_s}]"
@@ -377,7 +384,9 @@ def render_game(gs: GameState, tick: int, auto_active: bool = False) -> str:
                         glyph = f"{mg} "
                     if pos in enemy_at:
                         eg, ec, etier = enemy_at[pos]
-                        if etier in ("boss", "miniboss"):
+                        if etier == "major_boss":
+                            c_bg = blend(c_bg, (165, 18, 95), 0.78)
+                        elif etier in ("boss", "miniboss"):
                             c_bg = blend(c_bg, (120, 22, 38), 0.65)
                         c_fg = ec
                         glyph = f"{eg} "
@@ -494,7 +503,8 @@ def _build_hud_panel(gs: GameState, st: Dict[str, int | float], panel_w: int, pa
 
     # 3. Boss / Nearby Threat Bar
     threats = nearby_threats(gs)
-    boss_vis = [e for e in gs.enemies if e.alive and e.tier in ("boss", "miniboss") and gs.floor.visible[e.y][e.x]]
+    boss_vis = [e for e in gs.enemies if e.alive and e.tier in ("major_boss", "boss", "miniboss") and gs.floor.visible[e.y][e.x]]
+    boss_vis.sort(key=lambda e: (e.tier != "major_boss", e.tier != "boss"))
     focus_foe = boss_vis[0] if boss_vis else (threats[0] if threats else None)
     if focus_foe is not None and len(lines) < panel_h - 6:
         row(f"{fg((50, 70, 105))}{'─' * inner_w}{RESET}", inner_w)

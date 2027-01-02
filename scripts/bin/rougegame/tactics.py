@@ -113,7 +113,7 @@ def score_ability(
     eff_range = _infer_ability_range(ab)
     in_range_foes = [e for e in threats if chebyshev(gs.player.pos, e.pos) <= eff_range]
 
-    has_boss = any(e.tier in ("boss", "miniboss") for e in threats)
+    has_boss = any(e.tier in ("major_boss", "boss", "miniboss") for e in threats)
     has_elite = any(e.tier == "elite" for e in threats)
     high_stakes = has_boss or has_elite or len(threats) >= 3
 
@@ -285,14 +285,14 @@ def score_ability(
             # Don't chain-waste stuns on already frozen enemies!
             score -= 38.0
         else:
-            boss_unstunned = any(e.tier in ("boss", "miniboss") for e in unstunned)
+            boss_unstunned = any(e.tier in ("major_boss", "boss", "miniboss") for e in unstunned)
             score += 24.0 + len(unstunned) * 7.0 + (26.0 if boss_unstunned else 0.0)
             if boss_unstunned:
                 reason = f"Lock down boss ({ab.name})"
 
     # Armor-Shred / Debuff opener against high-DEF or Boss targets!
     if ab.key in _SHRED_KEYS:
-        armored = [e for e in in_range_foes if e.defense >= 4 or e.tier in ("boss", "miniboss", "elite")]
+        armored = [e for e in in_range_foes if e.defense >= 4 or e.tier in ("major_boss", "boss", "miniboss", "elite")]
         if armored:
             score += 28.0 + (22.0 if has_boss else 0.0)
             reason = f"Shred armor ({ab.name})"

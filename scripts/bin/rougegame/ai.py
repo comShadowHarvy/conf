@@ -241,7 +241,8 @@ def run_enemy_ai(
     if not allies:
         return
 
-    sense_range = (14 if enemy.tier in ("miniboss", "boss") else 10) + int(dcfg["sense_bonus"])
+    base_sense = 18 if enemy.tier == "major_boss" else (14 if enemy.tier in ("miniboss", "boss") else 10)
+    sense_range = base_sense + int(dcfg["sense_bonus"])
     seen_allies: List[Actor] = []
     for a in allies:
         d = chebyshev(enemy.pos, a.pos)
@@ -256,10 +257,90 @@ def run_enemy_ai(
             key=lambda a: (chebyshev(enemy.pos, a.pos) - (1 if a.ai_role == "tank" else 0)),
         )
         enemy.last_seen_target = target.pos
-        enemy.aggro_timer = int(dcfg["aggro_turns"])
+        enemy.aggro_timer = max(14, int(dcfg["aggro_turns"])) if enemy.tier == "major_boss" else int(dcfg["aggro_turns"])
 
-    # Boss / Mini-Boss special abilities & Phase 2 enrage!
-    if target is not None and enemy.tier in ("miniboss", "boss"):
+    # Major Boss (every 50th floor), Floor Boss & Mini-Boss special abilities & phases!
+    if target is not None and enemy.tier == "major_boss":
+        enc = max(1, enemy.encounter_tier or (gs.floor.level // 50))
+        p2_ratio = min(0.74, float(dcfg["boss_p2_hp_ratio"]) + 0.08)
+        p2_mult = float(dcfg["boss_p2_atk_mult"])
+        # Phase 2 Enrage + Escalating Minion Reinforcement Surge!
+        if not enemy.phase2 and enemy.hp <= int(enemy.max_hp * p2_ratio):
+            enemy.phase2 = True
+            enemy.atk = int(enemy.atk * p2_mult)
+            surge_n = min(6, 1 + enc)
+            spawned = 0
+            for _ in range(surge_n):
+                sp = find_free_adjacent(fmap, enemy.pos, occupied, radius=3)
+                if sp is not None:
+                    m_add = spawn_enemy_fn(gs, "major_minion", sp)
+                    if m_add is not None:
+                        occupied.add(sp)
+                        spawned += 1
+            gs.add_flash(enemy.x, enemy.y, (255, 65, 145), "!", 4)
+            pct_gain = int(round((p2_mult - 1.0) * 100))
+            gs.add_log(f"★★ {enemy.name} enters PHASE 2 (+{pct_gain}% ATK) & rallies {spawned} minion(s)!", (255, 75, 145))
+            return
+
+        # Phase 3 Cataclysm (Major Boss exclusive at <= 25% HP!)
+        if enemy.phase2 and not enemy.phase3 and enemy.hp <= max(1, enemy.max_hp // 4):
+            enemy.phase3 = True
+            enemy.atk = int(enemy.atk * 1.25)
+            cat_n = min(7, 2 + enc)
+            spawned = 0
+            for _ in range(cat_n):
+                sp = find_free_adjacent(fmap, enemy.pos, occupied, radius=3)
+                if sp is not None:
+                    m_add = spawn_enemy_fn(gs, "major_minion", sp)
+                    if m_add is not None:
+                        occupied.add(sp)
+                        spawned += 1
+            sw_mult = float(dcfg["boss_shockwave_mult"]) + 0.15
+            for a in allies:
+                if chebyshev(enemy.pos, a.pos) <= 3:
+                    dmg = max(6, int(enemy.atk * sw_mult) - a.defense // 2)
+                    a.hp -= dmg
+                    gs.add_flash(a.x, a.y, (255, 55, 125), "#", 4)
+            gs.add_flash(enemy.x, enemy.y, (255, 225, 85), "*", 4)
+            gs.add_log(f"★★ {enemy.name} unleashes PHASE 3 CATACLYSM (+25% ATK, {spawned} minions)!", (255, 65, 95))
+            return
+
+        cd_sp = enemy.cooldowns.get("boss_skill", 0)
+        if cd_sp <= 0:
+            dist_t = chebyshev(enemy.pos, target.pos)
+            living_cnt = len([e for e in gs.enemies if e.alive])
+            # Escalating wave size & cap — more minions each time you encounter a Major Boss!
+            wave_cap = min(34, 10 + 4 * enc + (3 if gs.difficulty == "nightmare" else 0))
+            wave_size = min(8, 2 + enc + (1 if gs.difficulty == "nightmare" else 0))
+            if living_cnt < wave_cap and (dist_t > 3 or rng.random() < 0.58):
+                spawned = 0
+                for _ in range(wave_size):
+                    sp = find_free_adjacent(fmap, enemy.pos, occupied, radius=3)
+                    if sp is not None:
+                        m_add = spawn_enemy_fn(gs, "major_minion", sp)
+                        if m_add is not None:
+                            occupied.add(sp)
+                            spawned += 1
+                if spawned > 0:
+                    enemy.cooldowns["boss_skill"] = max(3, int(dcfg["boss_skill_cd"]) + 1)
+                    gs.add_flash(enemy.x, enemy.y, (225, 85, 255), "*", 4)
+                    gs.add_log(f"★★ {enemy.name} summons a wave of {spawned} minions!", (235, 105, 255))
+                    return
+            elif dist_t <= 4:
+                hit_any = False
+                sw_mult = float(dcfg["boss_shockwave_mult"]) + 0.15
+                for a in allies:
+                    if chebyshev(enemy.pos, a.pos) <= 3:
+                        dmg = max(6, int(enemy.atk * sw_mult) - a.defense // 2)
+                        a.hp -= dmg
+                        gs.add_flash(a.x, a.y, (255, 65, 105), "#", 3)
+                        hit_any = True
+                if hit_any:
+                    enemy.cooldowns["boss_skill"] = max(2, int(dcfg["boss_skill_cd"]))
+                    gs.add_log(f"★★ {enemy.name} unleashes a Cataclysmic Shockwave!", (255, 85, 115))
+                    return
+
+    elif target is not None and enemy.tier in ("miniboss", "boss"):
         p2_ratio = float(dcfg["boss_p2_hp_ratio"])
         p2_mult = float(dcfg["boss_p2_atk_mult"])
         if enemy.tier == "boss" and not enemy.phase2 and enemy.hp <= int(enemy.max_hp * p2_ratio):
