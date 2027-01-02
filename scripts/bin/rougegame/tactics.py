@@ -13,7 +13,7 @@ import random
 import re
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
-from .ai import DIRS_8, astar_next_step, chebyshev, step_away
+from .ai import DIRS_4, DIRS_8, astar_next_step, chebyshev, step_away
 from .fov import has_line_of_sight
 from .items import item_power_score
 from .models import AbilitySpec, Actor, GameState, Pos, TILE_SHRINE
@@ -404,26 +404,22 @@ def _bfs_next_step_to_predicate(
 
 
 def _is_frontier_tile(gs: GameState, p: Pos) -> bool:
+    """Strictly fog-of-war honest: explored walkable tile with an unexplored orthogonal neighbor (never peeks at unseen tile types!)."""
     fmap = gs.floor
     px, py = p
-    for dx, dy in DIRS_8:
+    if not fmap.explored[py][px] or not fmap.is_walkable(px, py):
+        return False
+    for dx, dy in DIRS_4:
         nx, ny = px + dx, py + dy
-        if fmap.is_walkable(nx, ny) and not fmap.explored[ny][nx]:
+        if fmap.in_bounds(nx, ny) and not fmap.explored[ny][nx]:
             return True
     return False
 
 
-def _floor_exploration_ratio(gs: GameState) -> float:
-    fmap = gs.floor
-    total_w = 0
-    seen_w = 0
-    for y in range(fmap.height):
-        for x in range(fmap.width):
-            if fmap.is_walkable(x, y):
-                total_w += 1
-                if fmap.explored[y][x]:
-                    seen_w += 1
-    return (seen_w / total_w) if total_w > 0 else 1.0
+def _bfs_next_step_to_pos(gs: GameState, target: Pos, blocked: Set[Pos]) -> Optional[Pos]:
+    """Pathfind strictly through explored walkable tiles to a known explored target."""
+    res = _bfs_next_step_to_predicate(gs, lambda p: p == target, blocked)
+    return res[0] if res is not None else None
 
 
 def run_autopilot_turn(
@@ -436,18 +432,19 @@ def run_autopilot_turn(
     descend_fn: Callable[[GameState, random.Random], bool],
     advance_fn: Callable[[GameState, random.Random], None],
 ) -> bool:
-    """Execute one full autonomous smart Auto-Play turn (fight, heal, loot, explore, boss-hunt, descend)."""
+    """Execute one fog-of-war honest autonomous Auto-Play turn using ONLY what the player has seen."""
     if gs.game_over or not gs.autopilot:
         return False
 
     fmap = gs.floor
+    vis = fmap.visible
+    exp = fmap.explored
     hp_ratio = gs.player.hp / max(1, gs.player.max_hp)
     mp_ratio = gs.player.mp / max(1, gs.player.max_mp)
 
-    # 1. Tactical Combat: engage any visible enemy using our full tactical brain!
-    vis_foes = [e for e in gs.enemies if e.alive and fmap.visible[e.y][e.x]]
+    # 1. Tactical Combat: engage ONLY enemies currently visible in player's FOV!
+    vis_foes = [e for e in gs.enemies if e.alive and vis[e.y][e.x]]
     if vis_foes:
-        # Temporarily ensure combat engages visible threats even slightly outside default radius
         old_ab = gs.auto_battle
         old_rad = gs.auto_battle_radius
         gs.auto_battle = True
@@ -458,8 +455,8 @@ def run_autopilot_turn(
         if did_fight:
             return True
 
-    # Build obstacle set (enemies only — player can smoothly swap through minions!)
-    enemy_occ: Set[Pos] = {e.pos for e in gs.enemies if e.alive}
+    # Only treat CURRENTLY VISIBLE enemies as obstacles (never peek at unseen enemies!)
+    vis_enemy_occ: Set[Pos] = {e.pos for e in vis_foes}
 
     # 2. Out-of-Combat Prep: pre-summon frontline minion if 0 minions and plenty of MP
     st = gs.total_stats()
@@ -472,17 +469,19 @@ def run_autopilot_turn(
                     advance_fn(gs, rng)
                     return True
 
-    # 3. Healing Shrine priority if hurt (< 65% HP, or < 85% HP on a Boss/Mini-Boss floor!)
-    shrine_thresh = 0.85 if (fmap.is_boss_floor or fmap.is_miniboss_floor) else 0.65
+    # 3. Healing Shrine priority (ONLY shrines already explored on the map!)
+    stairs_seen = exp[fmap.stairs[1]][fmap.stairs[0]]
+    knows_boss_lock = stairs_seen and fmap.stairs_locked
+    shrine_thresh = 0.85 if knows_boss_lock else 0.65
     if hp_ratio < shrine_thresh:
         res = _bfs_next_step_to_predicate(
             gs,
-            lambda p: fmap.tiles[p[1]][p[0]] == TILE_SHRINE,
-            enemy_occ,
+            lambda p: exp[p[1]][p[0]] and fmap.tiles[p[1]][p[0]] == TILE_SHRINE,
+            vis_enemy_occ,
         )
         if res is not None:
             step, _ = res
-            gs.last_auto_reason = "Seek Healing Shrine"
+            gs.last_auto_reason = "Seek Seen Shrine"
             if step != gs.player.pos and move_fn(gs, step[0] - gs.player.x, step[1] - gs.player.y, rng):
                 advance_fn(gs, rng)
                 return True
@@ -495,10 +494,10 @@ def run_autopilot_turn(
             advance_fn(gs, rng)
             return True
 
-    # 4. Smart Loot Pickup: grab upgrades, potions & scrolls on explored tiles!
+    # 4. Smart Loot Pickup: ONLY items the player has actually seen in FOV!
     valuable_positions: Set[Pos] = set()
     for it in gs.ground_items:
-        if it.pos is None or not fmap.explored[it.pos[1]][it.pos[0]]:
+        if it.pos is None or it.uid not in gs.seen_item_uids:
             continue
         if it.slot in ("potion", "scroll"):
             valuable_positions.add(it.pos)
@@ -508,72 +507,65 @@ def run_autopilot_turn(
                 valuable_positions.add(it.pos)
 
     if valuable_positions:
-        res = _bfs_next_step_to_predicate(gs, lambda p: p in valuable_positions, enemy_occ)
+        res = _bfs_next_step_to_predicate(gs, lambda p: p in valuable_positions, vis_enemy_occ)
         if res is not None:
             step, _ = res
-            gs.last_auto_reason = "Collect Upgrade/Loot"
+            gs.last_auto_reason = "Collect Seen Loot"
             if step != gs.player.pos and move_fn(gs, step[0] - gs.player.x, step[1] - gs.player.y, rng):
                 advance_fn(gs, rng)
                 return True
 
-    # 5. Descend Stairs when ready!
-    #    - Boss/Mini-Boss floors: as soon as boss is slain & stairs unlocked (and valuable drops scooped above!)
-    #    - Normal floors: once >= 78% explored (or no frontier left) and stairs are discovered!
-    exp_ratio = _floor_exploration_ratio(gs)
-    stairs_seen = fmap.explored[fmap.stairs[1]][fmap.stairs[0]]
-    ready_to_descend = (
-        not fmap.stairs_locked
-        and stairs_seen
-        and (
-            fmap.is_boss_floor
-            or fmap.is_miniboss_floor
-            or exp_ratio >= 0.78
-            or len([e for e in gs.enemies if e.alive]) == 0
-        )
-    )
-    if ready_to_descend:
+    # 5. Investigate last-seen enemy positions (enemies that ducked behind a corner/pillar!)
+    if gs.known_enemy_spots:
+        remembered = set(gs.known_enemy_spots.values())
+        res = _bfs_next_step_to_predicate(gs, lambda p: p in remembered, vis_enemy_occ)
+        if res is not None:
+            step, _ = res
+            gs.last_auto_reason = "Investigate Last Seen"
+            if step != gs.player.pos and move_fn(gs, step[0] - gs.player.x, step[1] - gs.player.y, rng):
+                advance_fn(gs, rng)
+                return True
+
+    # 6. Frontier Exploration: BFS strictly over explored tiles to nearest unexplored edge!
+    frontier_res = _bfs_next_step_to_predicate(gs, lambda p: _is_frontier_tile(gs, p), vis_enemy_occ)
+    if frontier_res is not None:
+        step, _ = frontier_res
+        gs.last_auto_reason = "Explore Unknown"
+        if step != gs.player.pos and move_fn(gs, step[0] - gs.player.x, step[1] - gs.player.y, rng):
+            advance_fn(gs, rng)
+            return True
+
+    # 7. All reachable frontier explored! If we have seen unlocked stairs, descend via explored tiles!
+    if stairs_seen and not fmap.stairs_locked:
         if gs.player.pos == fmap.stairs:
             gs.last_auto_reason = f"Descend -> F{fmap.level + 1}"
             if descend_fn(gs, rng):
                 return True
         else:
-            step = astar_next_step(fmap, gs.player.pos, fmap.stairs, enemy_occ, max_expansions=320)
-            if step is not None:
+            step = _bfs_next_step_to_pos(gs, fmap.stairs, vis_enemy_occ)
+            if step is not None and step != gs.player.pos:
                 gs.last_auto_reason = "Head to Stairs (>)"
                 if move_fn(gs, step[0] - gs.player.x, step[1] - gs.player.y, rng):
                     advance_fn(gs, rng)
                     return True
 
-    # 6. Frontier Exploration: BFS to nearest unexplored doorway/tile!
-    res = _bfs_next_step_to_predicate(gs, lambda p: _is_frontier_tile(gs, p), enemy_occ)
-    if res is not None:
-        step, _ = res
-        gs.last_auto_reason = "Explore Frontier"
-        if step != gs.player.pos and move_fn(gs, step[0] - gs.player.x, step[1] - gs.player.y, rng):
-            advance_fn(gs, rng)
-            return True
-
-    # 7. Hunt remaining enemies (especially locked Boss / Mini-Boss!) if entire floor is explored
-    living_foes = [e for e in gs.enemies if e.alive]
-    if living_foes:
-        hunt = min(living_foes, key=lambda e: (e.tier not in ("boss", "miniboss"), chebyshev(gs.player.pos, e.pos)))
-        step = astar_next_step(fmap, gs.player.pos, hunt.pos, enemy_occ - {hunt.pos}, max_expansions=320)
-        if step is not None:
-            gs.last_auto_reason = f"Hunt {hunt.name[:14]}"
-            if move_fn(gs, step[0] - gs.player.x, step[1] - gs.player.y, rng):
-                advance_fn(gs, rng)
-                return True
-
-    # 8. Fallback: navigate to stairs regardless of exploration ratio
-    if not fmap.stairs_locked:
-        if gs.player.pos == fmap.stairs:
-            if descend_fn(gs, rng):
-                return True
-        step = astar_next_step(fmap, gs.player.pos, fmap.stairs, enemy_occ, max_expansions=320)
-        if step is not None and move_fn(gs, step[0] - gs.player.x, step[1] - gs.player.y, rng):
-            gs.last_auto_reason = "Descend Stairs"
-            advance_fn(gs, rng)
-            return True
+    # 8. No frontier left, yet stairs are still locked (e.g. Boss wandered into an already-explored room out of sight):
+    #    Patrol to the stalest explored tile (oldest tile_last_seen) to sweep for the missing boss!
+    if gs.tile_last_seen:
+        stale_cands = [
+            (t_seen, pos)
+            for pos, t_seen in gs.tile_last_seen.items()
+            if pos != gs.player.pos and fmap.is_walkable(pos[0], pos[1]) and not vis[pos[1]][pos[0]]
+        ]
+        if stale_cands:
+            stale_cands.sort(key=lambda pair: pair[0])
+            patrol_target = stale_cands[0][1]
+            step = _bfs_next_step_to_pos(gs, patrol_target, vis_enemy_occ)
+            if step is not None and step != gs.player.pos:
+                gs.last_auto_reason = "Patrol Explored Rooms"
+                if move_fn(gs, step[0] - gs.player.x, step[1] - gs.player.y, rng):
+                    advance_fn(gs, rng)
+                    return True
 
     advance_fn(gs, rng)
     return True

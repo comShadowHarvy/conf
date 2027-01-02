@@ -267,6 +267,9 @@ class GameState:
     auto_tactic: str = "smart"         # smart, aggressive, conserve
     last_auto_reason: str = ""
     autopilot: bool = False            # Hidden full smart Auto-Play AI
+    known_enemy_spots: Dict[str, Pos] = field(default_factory=dict)  # Last-seen pos of visible enemies
+    seen_item_uids: Set[str] = field(default_factory=set)            # Items actually seen in player FOV
+    tile_last_seen: Dict[Pos, int] = field(default_factory=dict)     # Turn each tile was last visible (for patrolling)
     auto_equip: bool = True
     minion_stance: str = "aggressive"  # aggressive, guard, follow
     log: List[Tuple[str, RGB]] = field(default_factory=list)

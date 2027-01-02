@@ -145,6 +145,9 @@ def populate_floor(gs: GameState, rng: random.Random) -> None:
     fmap = gs.floor
     gs.enemies.clear()
     gs.ground_items.clear()
+    gs.known_enemy_spots.clear()
+    gs.seen_item_uids.clear()
+    gs.tile_last_seen.clear()
     occupied: Set[Pos] = {fmap.spawn, fmap.stairs}
 
     # Relocate surviving minions cleanly around player spawn
@@ -222,6 +225,32 @@ def refresh_fov(gs: GameState, tick: int = 0) -> None:
         extra_lights=extras,
         tick=tick,
     )
+    # Update player's true sensory memory (ONLY what is currently visible in FOV!)
+    vis = gs.floor.visible
+    now_t = gs.turn
+    for y in range(gs.floor.height):
+        vrow = vis[y]
+        for x in range(gs.floor.width):
+            if vrow[x]:
+                gs.tile_last_seen[(x, y)] = now_t
+
+    living_ids = {e.uid for e in gs.enemies if e.alive}
+    # Drop memories of enemies we saw die or spots we can currently see are empty
+    for uid in list(gs.known_enemy_spots.keys()):
+        spot = gs.known_enemy_spots[uid]
+        if uid not in living_ids:
+            if vis[spot[1]][spot[0]]:
+                del gs.known_enemy_spots[uid]
+        elif vis[spot[1]][spot[0]]:
+            # We can see that spot; if the enemy isn't there anymore, clear stale memory
+            del gs.known_enemy_spots[uid]
+    for e in gs.enemies:
+        if e.alive and vis[e.y][e.x]:
+            gs.known_enemy_spots[e.uid] = e.pos
+
+    for it in gs.ground_items:
+        if it.pos is not None and vis[it.pos[1]][it.pos[0]]:
+            gs.seen_item_uids.add(it.uid)
 
 
 def create_new_game(cls: ClassSpec, seed: Optional[int] = None) -> Tuple[GameState, random.Random]:
@@ -592,15 +621,14 @@ def advance_world_turn(gs: GameState, rng: random.Random) -> None:
 # --- Proximity Auto-Battle AI ------------------------------------------------
 
 def nearby_threats(gs: GameState) -> List[Actor]:
-    """Return visible living enemies inside the player's proximity Auto-Battle radius."""
+    """Return enemies currently visible in player's FOV inside the Auto-Battle proximity radius."""
     rad = gs.auto_battle_radius
+    vis = gs.floor.visible
     out: List[Actor] = []
     for e in gs.enemies:
         if not e.alive:
             continue
-        if chebyshev(gs.player.pos, e.pos) <= rad and (
-            gs.floor.visible[e.y][e.x] or has_line_of_sight(gs.floor, gs.player.x, gs.player.y, e.x, e.y)
-        ):
+        if vis[e.y][e.x] and chebyshev(gs.player.pos, e.pos) <= rad:
             out.append(e)
     out.sort(key=lambda e: (e.tier not in ("boss", "miniboss"), chebyshev(gs.player.pos, e.pos)))
     return out
