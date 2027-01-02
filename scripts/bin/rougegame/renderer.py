@@ -89,24 +89,51 @@ def bar_str(val: int, max_val: int, width: int) -> str:
 
 # --- Class Selection Menu ----------------------------------------------------
 
-def render_class_select(classes: List[ClassSpec], selected: int, auto_battle: bool, auto_equip: bool) -> str:
+def render_class_select(
+    classes: List[ClassSpec],
+    selected: int,
+    auto_battle: bool,
+    auto_equip: bool,
+    active_pack: str = "ALL",
+    packs: Optional[List[str]] = None,
+    total_loaded: Optional[int] = None,
+) -> str:
     cols, rows = get_term_size()
+    tot_n = total_loaded if total_loaded is not None else len(classes)
     out: List[str] = ["\033[H\033[2J"]
-    hdr = f" ✦ ROUGE — PLUGIN ROGUELIKE ({len(classes)} Classes Loaded)"
-    out.append(f"{bg((14, 18, 32))}{BOLD}{fg((85, 245, 255))}{hdr}{RESET}{bg((14, 18, 32))}{fg((150, 175, 210))}  [↑↓/WS] Pick  [Enter] Play  [f] AutoBattle:{'ON' if auto_battle else 'OFF'}  [e] AutoEquip:{'ON' if auto_equip else 'OFF'}  [q] Quit{' ' * max(0, cols - len(hdr) - 82)}{RESET}\n")
+    hdr = f" ✦ ROUGE — PLUGIN ROGUELIKE ({tot_n} Classes)"
+    controls = f" [↑↓] Pick  [←→/Tab] Pack  [r] Random  [Enter] Play  [f] Auto:{'ON' if auto_battle else 'OFF'}  [e] Equip:{'ON' if auto_equip else 'OFF'}  [q] Quit"
+    hdr_full, hw = clip_vis(hdr + controls, cols)
+    out.append(f"{bg((14, 18, 32))}{BOLD}{fg((85, 245, 255))}{hdr}{RESET}{bg((14, 18, 32))}{fg((150, 175, 210))}{hdr_full[len(hdr):]}{' ' * max(0, cols - hw)}{RESET}\n")
+
+    # Pack filter bar
+    pack_list = packs or ["ALL"]
+    tab_parts: List[str] = [" "]
+    tab_w = 1
+    for pk in pack_list:
+        tag = f" {pk} "
+        if tab_w + len(tag) + 1 >= cols:
+            break
+        if pk == active_pack:
+            tab_parts.append(f"{bg((40, 95, 145))}{BOLD}{fg((255, 255, 255))}{tag}{RESET} ")
+        else:
+            tab_parts.append(f"{bg((18, 24, 38))}{fg((140, 165, 200))}{tag}{RESET} ")
+        tab_w += len(tag) + 1
+    out.append("".join(tab_parts) + "\033[K\n")
     out.append(f"{fg((65, 95, 150))}{'─' * cols}{RESET}\n")
 
     list_w = max(36, min(46, cols // 2 - 2))
     detail_w = max(34, cols - list_w - 3)
-    body_h = max(14, rows - 5)
+    body_h = max(13, rows - 6)
 
     # Scrollable class list on the left
-    win_start = max(0, min(len(classes) - body_h, selected - body_h // 2))
+    selected = max(0, min(selected, max(0, len(classes) - 1)))
+    win_start = max(0, min(max(0, len(classes) - body_h), selected - body_h // 2))
     left_lines: List[str] = []
     for idx in range(win_start, min(len(classes), win_start + body_h)):
         c = classes[idx]
         pack_tag = f"[{c.pack[:10]}]"
-        label = f" {c.name:<18} {pack_tag}"
+        label = f" {idx + 1:>2}. {c.name:<18} {pack_tag}"
         clipped, vw = clip_vis(label, list_w - 3)
         pad = " " * max(0, (list_w - 3) - vw)
         if idx == selected:
@@ -125,7 +152,7 @@ def render_class_select(classes: List[ClassSpec], selected: int, auto_battle: bo
         pad = " " * max(0, inner_w - vis_len)
         right_lines.append(f"{fg((70, 105, 165))}│{RESET}{bg((14, 18, 30))}{content}{pad}{RESET}{fg((70, 105, 165))}│{RESET}")
 
-    t_s, t_w = clip_vis(f" {cur.name}  [{cur.pack}]  ({cur.source_plugin})", inner_w)
+    t_s, t_w = clip_vis(f" {cur.name}  [{cur.pack}]  ({selected + 1}/{len(classes)})", inner_w)
     r_row(f"{BOLD}{fg(cur.color)}{t_s}{RESET}", t_w)
     tg, tg_w = clip_vis(f" {cur.tagline}", inner_w)
     r_row(f"{fg((205, 220, 240))}{tg}", tg_w)

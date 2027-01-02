@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import random
 import signal
 import sys
 import termios
@@ -109,10 +110,21 @@ def run_cli(argv: Optional[List[str]] = None) -> int:
     auto_radius = max(1, min(12, args.auto_radius))
 
     screen = "select"  # "select", "game", "inventory"
+    pack_names: List[str] = ["ALL"]
+    for c in classes:
+        if c.pack not in pack_names:
+            pack_names.append(c.pack)
+    pack_idx = 0
     sel_idx = 0
     inv_cursor = 0
     gs = None
     rng = None
+
+    def filtered_classes() -> List[ClassSpec]:
+        pk = pack_names[pack_idx]
+        if pk == "ALL":
+            return classes
+        return [c for c in classes if c.pack == pk]
 
     if args.class_id:
         if args.class_id not in reg:
@@ -163,19 +175,28 @@ def run_cli(argv: Optional[List[str]] = None) -> int:
 
                 # 1. Class Selection Screen
                 if screen == "select":
+                    cur_list = filtered_classes()
                     if key in ("q", "Q", "ESC"):
                         running = False
                         break
                     elif key in ("UP", "w", "W", "k", "K"):
-                        sel_idx = (sel_idx - 1) % len(classes)
+                        sel_idx = (sel_idx - 1) % len(cur_list)
                     elif key in ("DOWN", "s", "S", "j", "J"):
-                        sel_idx = (sel_idx + 1) % len(classes)
+                        sel_idx = (sel_idx + 1) % len(cur_list)
+                    elif key in ("LEFT", "a", "A", "h", "H", "SHIFT_TAB"):
+                        pack_idx = (pack_idx - 1) % len(pack_names)
+                        sel_idx = 0
+                    elif key in ("RIGHT", "d", "D", "l", "L", "\t"):
+                        pack_idx = (pack_idx + 1) % len(pack_names)
+                        sel_idx = 0
+                    elif key in ("r", "R"):
+                        sel_idx = random.randrange(len(cur_list))
                     elif key in ("f", "F"):
                         auto_battle_pref = not auto_battle_pref
                     elif key in ("e", "E"):
                         auto_equip_pref = not auto_equip_pref
                     elif key in ("\r", "\n", " "):
-                        gs, rng = create_new_game(classes[sel_idx], seed=args.seed)
+                        gs, rng = create_new_game(cur_list[sel_idx], seed=args.seed)
                         gs.auto_battle = auto_battle_pref
                         gs.auto_equip = auto_equip_pref
                         gs.auto_battle_radius = auto_radius
@@ -329,7 +350,8 @@ def run_cli(argv: Optional[List[str]] = None) -> int:
 
             if is_tty and dirty:
                 if screen == "select":
-                    sys.stdout.write(render_class_select(classes, sel_idx, auto_battle_pref, auto_equip_pref))
+                    cur_list = filtered_classes()
+                    sys.stdout.write(render_class_select(cur_list, sel_idx, auto_battle_pref, auto_equip_pref, pack_names[pack_idx], pack_names, len(classes)))
                 elif screen == "inventory" and gs is not None:
                     sys.stdout.write(render_inventory(gs, inv_cursor))
                 elif gs is not None:

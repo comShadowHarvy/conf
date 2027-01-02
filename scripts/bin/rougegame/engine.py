@@ -360,7 +360,7 @@ def perform_attack(gs: GameState, attacker: Actor, defender: Actor, is_ranged: b
         if defender.faction == "player":
             gs.add_log(f"{attacker.name} hits you for {dmg} dmg!", (255, 110, 115))
 
-    # Lich Lord Phylactery Rebirth passive!
+    # Lich Lord Phylactery Rebirth & Shonen Hero Plot Armor passives!
     if defender.faction == "player" and defender.hp <= 0:
         if gs.cls.class_id == "lich_lord" and not defender.phylactery_used:
             defender.phylactery_used = True
@@ -370,6 +370,13 @@ def perform_attack(gs: GameState, attacker: Actor, defender: Actor, is_ranged: b
                 if e.alive and chebyshev(defender.pos, e.pos) <= 3:
                     deal_ability_damage(gs, e, 30 + gs.total_stats()["spell_pwr"], (195, 110, 255), "#")
             gs.add_log("☠ PHYLACTERY REBIRTH! You cheat death at 60% HP with a necrotic blast!", (205, 125, 255))
+        elif gs.cls.class_id == "anime_protagonist" and not defender.phylactery_used:
+            defender.phylactery_used = True
+            defender.hp = max(1, int(defender.max_hp * 0.80))
+            defender.buffs["rage"] = max(defender.buffs.get("rage", 0), 6)
+            defender.buffs["shield"] = max(defender.buffs.get("shield", 0), 4)
+            gs.add_flash(defender.x, defender.y, (255, 235, 75), "!", 4)
+            gs.add_log("★ PLOT ARMOR! Theme music kicks in — revived at 80% HP + Rage!", (255, 235, 75))
         else:
             gs.game_over = True
             gs.add_log(f"✗ You were slain by {attacker.name} on Floor {gs.floor.level}!", (255, 75, 85))

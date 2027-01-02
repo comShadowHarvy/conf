@@ -240,9 +240,12 @@ def ordered_classes(extra_plugin_dirs: Optional[List[str]] = None) -> List[Class
     pack_rank = {
         "Necromancy": 0,
         "Vampire": 1,
-        "D&D": 2,
-        "Pathfinder": 3,
-        "Meme": 4,
-        "Overpowered": 5,
+        "Dark Fantasy": 2,
+        "D&D": 3,
+        "Pathfinder": 4,
+        "Elemental": 5,
+        "Sci-Fi": 6,
+        "Meme": 7,
+        "Overpowered": 8,
     }
     return sorted(reg.values(), key=lambda c: (pack_rank.get(c.pack, 99), c.pack, c.name))
