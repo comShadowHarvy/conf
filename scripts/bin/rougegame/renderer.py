@@ -119,23 +119,39 @@ def render_class_select(
         f"{h_bg}{fg((150, 175, 210))}{rest_visible}{' ' * max(0, cols - hw)}{RESET}\n"
     )
 
-    # Pack filter bar
+    # Horizontally scrollable Pack filter bar (keeps active_pack centered & visible even with 16+ packs!)
     pack_list = packs or ["ALL"]
-    tab_parts: List[str] = [" "]
-    tab_w = 1
-    for pk in pack_list:
-        tag = f" {pk} "
-        if tab_w + len(tag) + 1 >= cols:
+    active_i = pack_list.index(active_pack) if active_pack in pack_list else 0
+    # Greedily expand window around active_i until we fill terminal width
+    lo = hi = active_i
+    used_w = len(pack_list[active_i]) + 3 + 6  # reserve space for ◀ / ▶ indicators
+    while True:
+        grew = False
+        if lo > 0 and used_w + len(pack_list[lo - 1]) + 3 < cols:
+            lo -= 1
+            used_w += len(pack_list[lo]) + 3
+            grew = True
+        if hi + 1 < len(pack_list) and used_w + len(pack_list[hi + 1]) + 3 < cols:
+            hi += 1
+            used_w += len(pack_list[hi]) + 3
+            grew = True
+        if not grew:
             break
+    tab_parts: List[str] = [" "]
+    if lo > 0:
+        tab_parts.append(f"{fg((135, 195, 245))}◀ {RESET}")
+    for pk in pack_list[lo: hi + 1]:
+        tag = f" {pk} "
         if pk == active_pack:
             tab_parts.append(f"{bg((40, 95, 145))}{BOLD}{fg((255, 255, 255))}{tag}{RESET} ")
         else:
             tab_parts.append(f"{bg((18, 24, 38))}{fg((140, 165, 200))}{tag}{RESET} ")
-        tab_w += len(tag) + 1
+    if hi + 1 < len(pack_list):
+        tab_parts.append(f"{fg((135, 195, 245))}▶{RESET}")
     out.append("".join(tab_parts) + "\033[K\n")
     out.append(f"{fg((65, 95, 150))}{'─' * cols}{RESET}\n")
 
-    list_w = max(36, min(46, cols // 2 - 2))
+    list_w = max(38, min(48, cols // 2 - 2))
     detail_w = max(34, cols - list_w - 3)
     body_h = max(13, rows - 6)
 
@@ -146,7 +162,7 @@ def render_class_select(
     for idx in range(win_start, min(len(classes), win_start + body_h)):
         c = classes[idx]
         pack_tag = f"[{c.pack[:10]}]"
-        label = f" {idx + 1:>2}. {c.name:<18} {pack_tag}"
+        label = f" {idx + 1:>3}. {c.name:<19} {pack_tag}"
         clipped, vw = clip_vis(label, list_w - 3)
         pad = " " * max(0, (list_w - 3) - vw)
         if idx == selected:

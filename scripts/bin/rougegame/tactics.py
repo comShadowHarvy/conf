@@ -77,7 +77,7 @@ def _is_aoe_radius_around_player(ab: AbilitySpec) -> Optional[int]:
 
 def _is_pure_heal(ab: AbilitySpec) -> bool:
     dl = ab.description.lower()
-    if ab.key in _FULL_RESTORE_KEYS:
+    if ab.key in _FULL_RESTORE_KEYS or "full hp" in dl:
         return True
     if ab.ai_tag == "heal" and not any(w in dl for w in ("drain", "lifesteal", "blast", "dmg", "smite", "claw", "bite", "nuke")):
         return True
@@ -177,9 +177,10 @@ def score_ability(
         living = [m for m in gs.minions if m.alive]
         cap = max(1, st["minion_cap"])
         has_tank = any(m.ai_role == "tank" and m.hp > m.max_hp * 0.3 for m in living)
+        is_tank_sum = ab.key in _TANK_SUMMON_KEYS or "tank" in ab.description.lower()
         if len(living) >= cap:
             # Only replace if a tank minion is missing in a boss fight and we can summon a tank
-            if has_boss and ab.key in _TANK_SUMMON_KEYS and not has_tank:
+            if has_boss and is_tank_sum and not has_tank:
                 score += 65.0
                 reason = f"Replace frontline tank ({ab.name})"
             else:
@@ -191,7 +192,7 @@ def score_ability(
                 score += 82.0 + (22.0 if has_boss else 0.0)
                 reason = f"Deploy frontline ({ab.name})"
             else:
-                tank_need = 14.0 if (ab.key in _TANK_SUMMON_KEYS and not has_tank) else 0.0
+                tank_need = 14.0 if (is_tank_sum and not has_tank) else 0.0
                 score += 36.0 + (14.0 if high_stakes else 0.0) + tank_need
                 reason = f"Reinforce army ({ab.name})"
             # Hybrid summon+buff (e.g. Power of Friendship!) scores even higher when minions are wounded
@@ -200,7 +201,7 @@ def score_ability(
         return score, reason
 
     # --- 4. MINION BUFFS (Evolution Surge, Bardic Anthem, Demonic Pact) ---
-    if ab.key in _MINION_BUFF_KEYS:
+    if ab.key in _MINION_BUFF_KEYS or ("surge" in ab.description.lower() and ab.ai_tag == "buff"):
         living = [m for m in gs.minions if m.alive]
         if not living:
             # Wait until a minion is summoned first!
@@ -215,26 +216,31 @@ def score_ability(
     if ab.ai_tag == "buff":
         if trivial_fight:
             return -1.0, ""
+        dl_b = ab.description.lower()
+        is_stealth = ab.key in _STEALTH_BUFF_KEYS or "stealth" in dl_b
+        is_muta = ab.key in _MUTAGEN_BUFF_KEYS or "mutagen" in dl_b
+        is_rage = ab.key in _RAGE_BUFF_KEYS or "rage" in dl_b
+        is_shield = ab.key in _SHIELD_BUFF_KEYS or "shield" in dl_b
         # Don't waste overlapping active buffs!
-        if ab.key in _STEALTH_BUFF_KEYS and gs.player.buffs.get("stealth", 0) >= 2:
+        if is_stealth and gs.player.buffs.get("stealth", 0) >= 2:
             return -1.0, ""
-        if ab.key in _MUTAGEN_BUFF_KEYS and gs.player.buffs.get("mutagen", 0) >= 2:
+        if is_muta and gs.player.buffs.get("mutagen", 0) >= 2:
             return -1.0, ""
-        if ab.key in _RAGE_BUFF_KEYS and ab.key not in _SHIELD_BUFF_KEYS and gs.player.buffs.get("rage", 0) >= 2:
+        if is_rage and not is_shield and gs.player.buffs.get("rage", 0) >= 2:
             return -1.0, ""
-        if ab.key in _SHIELD_BUFF_KEYS and ab.key not in _RAGE_BUFF_KEYS and gs.player.buffs.get("shield", 0) >= 2:
+        if is_shield and not is_rage and gs.player.buffs.get("shield", 0) >= 2:
             return -1.0, ""
 
-        if ab.key in _SHIELD_BUFF_KEYS and (hp_ratio < 0.72 or high_stakes):
+        if is_shield and (hp_ratio < 0.72 or high_stakes):
             score += 64.0 + (22.0 if hp_ratio < 0.50 else 0.0) + (14.0 if has_boss else 0.0)
             reason = f"Defensive ward ({ab.name})"
-        elif ab.key in _RAGE_BUFF_KEYS or ab.key in _MUTAGEN_BUFF_KEYS:
+        elif is_rage or is_muta:
             if high_stakes or nearest.hp > est_basic_dmg * 2:
                 score += 62.0 + (20.0 if has_boss else 0.0)
                 reason = f"Power burst ({ab.name})"
             else:
                 return -1.0, ""
-        elif ab.key in _STEALTH_BUFF_KEYS:
+        elif is_stealth:
             if hp_ratio < 0.55 or len(threats) >= 3:
                 score += 68.0
                 reason = f"Break aggro ({ab.name})"
@@ -282,7 +288,8 @@ def score_ability(
             reason = f"Lifesteal sustain ({ab.name})"
 
     # Stun / Crowd-Control bonus ONLY on unstunned threats!
-    if ab.key in _STUN_KEYS:
+    dl_off = ab.description.lower()
+    if ab.key in _STUN_KEYS or "stun" in dl_off or "freeze" in dl_off:
         unstunned = [e for e in in_range_foes if e.buffs.get("stun", 0) <= 0]
         if not unstunned:
             # Don't chain-waste stuns on already frozen enemies!
@@ -294,14 +301,14 @@ def score_ability(
                 reason = f"Lock down boss ({ab.name})"
 
     # Armor-Shred / Debuff opener against high-DEF or Boss targets!
-    if ab.key in _SHRED_KEYS:
+    if ab.key in _SHRED_KEYS or "def" in dl_off and ("-" in dl_off or "shred" in dl_off or "0 def" in dl_off):
         armored = [e for e in in_range_foes if e.defense >= 4 or e.tier in ("major_boss", "boss", "miniboss", "elite")]
         if armored:
             score += 28.0 + (22.0 if has_boss else 0.0)
             reason = f"Shred armor ({ab.name})"
 
     # Execute bonus (e.g. Soul Reaper's 3.8x Scythe Execute under 50% HP!)
-    if ab.key in _EXECUTE_KEYS:
+    if ab.key in _EXECUTE_KEYS or "execute" in dl_off:
         if any(e.hp <= e.max_hp // 2 for e in in_range_foes):
             score += 54.0
             reason = f"EXECUTE target ({ab.name})"
